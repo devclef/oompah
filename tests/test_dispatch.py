@@ -1141,6 +1141,15 @@ class OneRunAtATime(unittest.TestCase):
         prs = [pr_item(5, "status:qa-running"), pr_item(6, "needs-qa")]
         self.assertEqual(d.active_runs(issues, prs, {}), 2)
 
+    def test_active_runs_counts_only_this_crews_in_progress_prs(self):
+        ours = pr_item(5, "status:in-progress")
+        theirs = pr_item(6, "status:in-progress")
+        mine = lambda item: item["number"] == ours["number"]
+        self.assertEqual(d.active_runs([], [ours, theirs], {}, mine), 1)
+        self.assertEqual(d.active_runs([], [theirs], {}, mine), 0)
+        running = {"TASK_a": {"running": True, "status": "running"}}
+        self.assertEqual(d.active_runs([], [ours], running, mine), 1)  # one run, not two
+
     # 2. Task Runner runs count too, and the larger of label and run counts wins.
 
     def test_run_without_its_label_blocks_qa(self):

@@ -81,6 +81,8 @@ TARGETED_CHECKS = ""  # e.g. "`cargo test <filter>`, `npx vitest run <file>`"
 GUIDE = "CLAUDE.md"
 # Task Runner runs this Crew may have in flight, across dev, fix and review.
 MAX_DEV_RUNS = 1
+# Task Runner runs this Crew may have in flight on any one project.
+MAX_RUNS_PER_PROJECT = 1
 # Kill switch for tests and emergencies; the per-item policy decides otherwise.
 AUTO_MERGE = True
 MAX_FIX_ATTEMPTS = 3  # the built-in default for a policy's fix_runs
@@ -198,9 +200,34 @@ def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
     mine = mine or (lambda _item: True)  # items another Crew is running don't hold this one
     by_label = (sum(L_PROGRESS in label_names(i) and mine(i) for i in issues)
                 + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs))
-    by_run = sum(1 for r in runs.values()
-                 if run_state(r) == "running" or str(r.get("status", "")).lower() in ("cancelling", "pausing"))
-    return max(by_label, by_run)
+    return max(by_label, live_runs(runs))
+
+
+def live_runs(runs: dict[str, dict]) -> int:
+    """Runs Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
+    return sum(1 for r in runs.values()
+               if run_state(r) == "running" or str(r.get("status", "")).lower() in ("cancelling", "pausing"))
+
+
+def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
+    """The Task Runner runs that belong to the project whose folder is `home`.
+
+    A run belongs to a project when its `work_dir` is `home` itself or a path under
+    it. Task Runner's run list reports `work_dir`, not the `workspace_dir` that
+    Crew.start sends: first that folder (the project's DEV_CLONE or QA_CLONE), then
+    the run's worktree under `<HOME>/.kirocrew-work/`; all of them are under HOME.
+    `workspace_dir` is read too, in case a Crew release reports it. Paths are
+    compared part by part, so `~/kiro/a-crew-2` is not under `~/kiro/a-crew`. A run
+    that reports neither can't be placed, so it counts for every project: counting it too often only delays a start, while
+    missing it could start one run too many."""
+    root = Path(os.path.normpath(str(home)))
+    kept = {}
+    for task_id, r in runs.items():
+        ws = r.get("work_dir") or r.get("workspace_dir")
+        if not ws or Path(os.path.normpath(os.path.expanduser(str(ws)))).is_relative_to(root):
+            kept[task_id] = r
+    return kept
 
 
 def issue_role(issue: dict) -> str | None:
@@ -1725,6 +1752,10 @@ class Tick:
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    # Shared by every project's Tick in one dispatcher tick: {"total": live Crew runs}.
+    # Set from Task Runner's run list once, then raised by each start, so a later
+    # project sees a slot taken earlier in the same tick.
+    crew_total: dict = field(default_factory=dict)
     pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
 
     def pull(self, n: int) -> dict:
@@ -1791,6 +1822,18 @@ class Tick:
     def active(self, issues: list[dict], prs: list[dict]) -> int:
         return active_runs(issues, prs, self.runs, self._inflight_mine)
 
+    def at_limit(self, issues: list[dict], prs: list[dict]) -> bool:
+        """True when no run may start: this project has MAX_RUNS_PER_PROJECT in flight,
+        or the whole Crew has MAX_DEV_RUNS in flight across all projects."""
+        total = self.crew_total.get("total", live_runs(self.runs))
+        return self.active(issues, prs) >= MAX_RUNS_PER_PROJECT or total >= MAX_DEV_RUNS
+
+    def start_run(self, spec: str, *, agent: str, workspace: Path, name: str) -> str:
+        """Start a Task Runner run. The slot is counted in the tick-wide total before
+        the start, so it stays taken even when the start fails after the run began."""
+        self.crew_total["total"] = self.crew_total.get("total", live_runs(self.runs)) + 1
+        return self.crew.start(spec, agent=agent, workspace=workspace, name=name)
+
     def auto_merge(self, policy: dict) -> bool:
         return AUTO_MERGE and policy["merge"] == "auto"
 
@@ -1843,7 +1886,9 @@ class Tick:
         if not ROLES:
             ROLES = load_roles()
         runs = self.crew.runs()
-        self.runs = runs
+        self.crew_total.setdefault("total", live_runs(runs))
+        # The limits count only this project's runs; finishing looks runs up by id.
+        self.runs = project_runs(runs, HOME)
         open_items = self.gh.issues("open")
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
@@ -2223,7 +2268,7 @@ class Tick:
         the cap, because all QA runs share QA_CLONE."""
         if any(L_QA_RUNNING in label_names(p) and self._inflight_mine(p) for p in prs):
             return False
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return False
         for pr in prs:
             names = label_names(pr)
@@ -2321,7 +2366,7 @@ class Tick:
         if self.taken(pr["number"], L_QA_RUNNING, L_QA_PASSED, L_CHANGES, L_BLOCKED):
             return False
         model = self.model_of(policy or self.pr_policy(pr))
-        task_id = self.crew.start(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
+        task_id = self.start_run(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
         self.gh.add_labels(pr["number"], L_QA_RUNNING)
         data = {"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}
@@ -2336,7 +2381,7 @@ class Tick:
     def start_fixes(self, prs: list[dict], issues: list[dict]) -> bool:
         """Start a fix run on one PR with changes requested. Returns True when this tick
         should stop: a run started, or a start failed after the run may have begun."""
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return False
         for pr in prs:
             if L_CHANGES not in label_names(pr):
@@ -2390,7 +2435,7 @@ class Tick:
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
             return
         model = self.model_of(self.policy(issue, pr))
-        task_id = self.crew.start(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
+        task_id = self.start_run(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
                                   workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
@@ -2403,7 +2448,7 @@ class Tick:
     # 6 ─ claim new work
     def claim(self, issues: list[dict], prs: list[dict]) -> None:
         self.note_waiting(issues, prs)
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
@@ -2423,7 +2468,7 @@ class Tick:
             if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
                 return
             model = self.model_of(self.policy(issue))
-            task_id = self.crew.start(dev_spec(issue, role), agent=self.agent_for(role, model),
+            task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
             self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
             self.gh.set_status(n, L_PROGRESS, L_READY)
@@ -2579,6 +2624,9 @@ def check_routing(cfg: Any) -> dict:
     for name, harness in cfg["harnesses"].items():
         if not isinstance(harness, dict) or not _count(harness.get("max_runs", 1)):
             raise ValueError(f"harnesses.{name} must be an object, with max_runs a whole number")
+        per_project = harness.get("max_runs_per_project", 1)
+        if not _count(per_project) or per_project < 1:
+            raise ValueError(f"harnesses.{name}.max_runs_per_project must be a whole number of at least 1")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():
@@ -2718,7 +2766,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
 # ── Crew entry point ─────────────────────────────────────────────────────────
 
 def run(ctx: Any) -> None:
-    global MAX_DEV_RUNS
+    global MAX_DEV_RUNS, MAX_RUNS_PER_PROJECT
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
         raise RuntimeError(f"{TOKEN_ENV} is not set; approve the secret grant on the Schedule page")
@@ -2729,6 +2777,7 @@ def run(ctx: Any) -> None:
     if me not in (cfg.get("harnesses") or {}):
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")
     MAX_DEV_RUNS = int((cfg["harnesses"][me] or {}).get("max_runs", 1))
+    MAX_RUNS_PER_PROJECT = int((cfg["harnesses"][me] or {}).get("max_runs_per_project", 1))
     state, now = read_state(), _now()
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
@@ -2739,6 +2788,13 @@ def run(ctx: Any) -> None:
         # heartbeat on their next tick; start work only from the tick after.
         log.append(f"`{me}` was silent; heartbeat sent, starting work from the next tick")
     failed: list[str] = []
+    # One count of live Crew runs for the whole tick, shared by every project's Tick and
+    # raised by each start, so two projects can't both take the last slot.
+    budget: dict = {}
+    try:
+        budget["total"] = live_runs(Crew(ctx).runs())
+    except Exception:  # noqa: BLE001 - the first project's Tick counts them instead
+        pass
     try:
         for repo, project in cfg["projects"].items():
             if project.get("enabled") is False:
@@ -2746,7 +2802,7 @@ def run(ctx: Any) -> None:
             activate(repo, project)
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, cfg=cfg, health=health,
-                        standing_down=standing_down or waiting_a_tick)
+                        standing_down=standing_down or waiting_a_tick, crew_total=budget)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -2823,6 +2879,10 @@ def _explain(argv: list[str]) -> int:
     to = policy["fallback"].get("to") or []
     print("if down: " + (f"after {policy['fallback'].get('after_minutes')} min -> {', '.join(to)}"
                         if to else "wait and tell the owner"))
+    print("limits:  " + "; ".join(
+        f"{name}: max_runs {harness.get('max_runs', 1)}, "
+        f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"
+        for name, harness in cfg["harnesses"].items()))
     return 0
 
 

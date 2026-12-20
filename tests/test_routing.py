@@ -9,6 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# `python3 -m unittest tests.test_routing` runs from the repo root, where the
+# shared helpers in test_dispatch are not on the path; discover adds tests/ itself.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
@@ -552,6 +555,7 @@ class Review(Base):
     def test_no_review_pr_is_seen_through_by_the_work_harness(self):
         routing = cfg(roles={"spec-author": {"harness": "kiro", "review": False}})
         d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
+        self.addCleanup(d.activate, REPO, PROJECT)
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
         local_gh, kiro_gh = RecGH(), RecGH()
         local_gh.pr_role = kiro_gh.pr_role = "spec-author"  # issue #101 is a spec-author ticket
@@ -647,6 +651,16 @@ class RoutingFile(unittest.TestCase):
                 d.check_routing(cfg(**bad))
         with self.assertRaises(ValueError):
             d.check_routing({**cfg(), "harnesses": {"local": {"max_runs": "2"}}})
+
+    def test_check_refuses_a_bad_max_runs_per_project(self):
+        for bad in ("2", 0, 1.5, True):
+            routing = cfg()
+            routing["harnesses"]["local"] = {"max_runs_per_project": bad}
+            with self.assertRaisesRegex(ValueError, r"harnesses\.local\.max_runs_per_project", msg=bad):
+                d.check_routing(routing)
+        routing = cfg()
+        routing["harnesses"]["local"] = {"max_runs": 3, "max_runs_per_project": 2}
+        self.assertIs(d.check_routing(routing), routing)
 
     def test_a_bad_or_unreadable_file_uses_the_last_good_copy(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "BASE", Path(tmp)), \
@@ -876,6 +890,13 @@ class ModelCheckAndExplain(unittest.TestCase):
         text = self.run_explain(routing, "model:opus")
         self.assertIn("claude on sonnet (1 fix runs)", text)
         self.assertIn("review:  by claude on opus", text)
+
+    def test_explain_prints_both_run_limits_for_each_harness(self):
+        routing = self.routing()
+        routing["harnesses"]["claude"].update(max_runs=3, max_runs_per_project=2)
+        text = self.run_explain(routing)
+        self.assertIn("claude: max_runs 3, max_runs_per_project 2", text)
+        self.assertIn("local: max_runs 1, max_runs_per_project 1", text)
 
 
 class SyncLabels(unittest.TestCase):

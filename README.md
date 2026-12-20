@@ -111,6 +111,54 @@ that the first harness accepts may not exist on the next. A `model:` label holds
 for review and fix runs too, but each run recomputes the model for the harness it
 runs on, so the label drops out where that harness does not accept it.
 
+## Dependabot pull requests
+
+The dispatcher can merge green Dependabot PRs and start fix runs on red ones.
+This is off unless `routing.json` has a `dependabot` object. Put it under
+`defaults` or `projects.<repo>`; the keys a project names replace the same keys
+in `defaults.dependabot`. `check_routing` refuses a `dependabot` object under any
+`roles` layer, and any key not in the table below.
+
+| Key | Values | Default | What it does |
+|---|---|---|---|
+| `merge` | `"off"`, `"opt-in"`, `"on"` | `"off"` | Merge a Dependabot PR when its checks pass. |
+| `fix` | `"off"`, `"opt-in"`, `"on"` | `"off"` | Start a fix run when its checks fail. |
+| `authors` | non-empty list of logins | `["dependabot[bot]"]` | Bot accounts whose PRs count as Dependabot PRs. |
+| `major` | `true`, `false` | `false` | Also merge and fix major-version bumps. |
+
+`merge` and `fix` are read separately: `merge: "on"` with `fix: "off"` merges
+green PRs and leaves red ones alone. A PR counts as a Dependabot PR only when
+GitHub reports its author in `authors` with account type `Bot` and its branch in
+the project's own repository; its title, body, branch name and labels never make
+it one.
+
+Two labels choose per pull request:
+
+- `dependabot:auto` opts a PR in. A mode set to `"opt-in"` acts only on PRs with
+  this label.
+- `dependabot:skip` opts a PR out. A mode set to `"on"` acts on every Dependabot
+  PR except those with this label. `dependabot:skip` wins when a PR has both.
+
+With a mode `"off"`, neither label does anything for it.
+
+Example, matching `routing.example.json`:
+
+```json
+"projects": {
+  "your-org/your-repo": {
+    "dependabot": {
+      "merge": "opt-in",
+      "fix": "opt-in",
+      "major": false
+    }
+  }
+}
+```
+
+`explain` prints the merged settings for the repo, for example
+`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no`, or
+`dependabot: off` when no layer has a `dependabot` object.
+
 ## How the Crews stay out of each other's way
 
 State is on GitHub: status labels and hidden marker comments. Every run's marker

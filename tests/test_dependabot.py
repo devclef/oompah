@@ -8,15 +8,23 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
+from test_dispatch import RecGH  # noqa: E402
 
 TOOL = Path(__file__).resolve().parent.parent / "tools" / "sync_labels.py"
 _spec = importlib.util.spec_from_file_location("sync_labels_dependabot_test", TOOL)
 sl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sl)
+
+POLICY = Path(__file__).resolve().parent.parent / "tools" / "pr_policy.py"
+_policy_spec = importlib.util.spec_from_file_location("pr_policy_dependabot_test", POLICY)
+pp = importlib.util.module_from_spec(_policy_spec)
+_policy_spec.loader.exec_module(pp)
 
 REPO = "example-org/example-repo"
 
@@ -468,6 +476,140 @@ class Major(unittest.TestCase):
                                         login="someone-else")]):
             with self.subTest(commits=commits):
                 self.assertTrue(d.is_major_bump(commits, self.authors))
+
+
+class Globs(unittest.TestCase):
+    """R7: the dispatcher's path rules are the `policy` check's path rules."""
+
+    PATTERNS = [
+        "**/*.py",      # **/ and **, then *
+        "src/**",       # ** to the end
+        "src/*",        # * stops at /
+        "a/**/b",       # **/ matches no directory at all
+        "file?.txt",    # ? is one character, not /
+        "literal.txt",
+        "**/",
+    ]
+    PATHS = [
+        "", "x.py", "pkg/x.py", "pkg/sub/x.py", "src/x.py", "src/a/b.py",
+        "src/a/b", "a/b", "a/x/b", "a/x/y/b", "file1.txt", "file12.txt",
+        "file/.txt", "literal.txt", "literal.txtx", ".github/workflows/ci.yml",
+        "README.md", "src/", "a/",
+    ]
+
+    def test_owner_only_paths_are_the_policy_list(self):
+        self.assertEqual(d.OWNER_ONLY_PATHS, pp.OWNER_ONLY)
+
+    def test_regex_is_the_same_as_policy(self):
+        for pattern in self.PATTERNS:
+            with self.subTest(pattern=pattern):
+                self.assertEqual(d.glob_regex(pattern).pattern,
+                                 pp.glob_to_regex(pattern).pattern)
+
+    def test_matches_agree_with_policy(self):
+        for pattern in self.PATTERNS:
+            for path in self.PATHS:
+                with self.subTest(pattern=pattern, path=path):
+                    self.assertEqual(d.path_matches(path, [pattern]),
+                                     pp.matches(path, [pattern]))
+
+    def test_glob_forms(self):
+        self.assertTrue(d.path_matches("a/c.py", ["a/**/*.py"]))
+        self.assertTrue(d.path_matches("a/b/c.py", ["a/**/*.py"]))
+        self.assertFalse(d.path_matches("a/b/c.py", ["a/*.py"]))
+        self.assertTrue(d.path_matches("a/b/c.py", ["a/**"]))
+        self.assertTrue(d.path_matches("file1.txt", ["file?.txt"]))
+        self.assertFalse(d.path_matches("file12.txt", ["file?.txt"]))
+        self.assertTrue(d.path_matches("a/b", ["a/?"]))
+        self.assertFalse(d.path_matches("a/b/c", ["a/?"]))
+
+    def test_patterns_are_anchored(self):
+        self.assertTrue(d.path_matches("src/a.py", ["src/*.py"]))
+        self.assertFalse(d.path_matches("x/src/a.py", ["src/*.py"]))
+        self.assertFalse(d.path_matches("src/a.py/extra", ["src/*.py"]))
+        self.assertFalse(d.path_matches("src/a.pyc", ["src/*.py"]))
+
+    def test_path_matches_any_pattern(self):
+        self.assertTrue(d.path_matches("src/a.py", ["docs/**", "src/**"]))
+        self.assertFalse(d.path_matches("src/a.py", ["docs/**", "tests/**"]))
+        self.assertFalse(d.path_matches("src/a.py", []))
+
+    def test_read_agents_json_valid_missing_and_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "agents.json"
+            good.write_text(json.dumps({"roles": {"dev": ["src/**"]}}))
+            self.assertEqual(d.read_agents_json(good), {"roles": {"dev": ["src/**"]}})
+            broken = root / "broken.json"
+            broken.write_text('{"roles":')
+            self.assertEqual(d.read_agents_json(broken), {})
+            self.assertEqual(d.read_agents_json(root / "missing.json"), {})
+
+    def test_read_agents_json_defaults_to_dev_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp)
+            (clone / ".github").mkdir()
+            (clone / ".github" / "agents.json").write_text('{"shared": ["README.md"]}')
+            with mock.patch.object(d, "DEV_CLONE", clone):
+                self.assertEqual(d.read_agents_json(), {"shared": ["README.md"]})
+            with mock.patch.object(d, "DEV_CLONE", clone / "missing"):
+                self.assertEqual(d.read_agents_json(), {})
+
+
+class FixRole(unittest.TestCase):
+    AGENTS = {
+        "shared": ["README.md"],
+        "roles": {
+            "backend-dev": ["src/**", "tests/**", "pyproject.toml"],
+            "frontend-dev": ["web/**", "package.json"],
+        },
+    }
+
+    def test_one_matching_role(self):
+        files = ["src/app.py", "tests/test_app.py", "pyproject.toml"]
+        self.assertEqual(d.fix_role_for(files, self.AGENTS), ("backend-dev", ""))
+
+    def test_no_role_owns_every_file(self):
+        for files in (["docs/guide.md"], ["src/app.py", "web/app.js"]):
+            with self.subTest(files=files):
+                self.assertEqual(d.fix_role_for(files, self.AGENTS), (None, "no-role"))
+
+    def test_two_matching_roles_give_no_role(self):
+        agents = {"roles": {"dev": ["src/**"], "qa": ["**/*.py"]}}
+        self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+    def test_shared_paths_are_not_role_paths(self):
+        self.assertEqual(d.fix_role_for(["README.md"], self.AGENTS), (None, "no-role"))
+
+    def test_github_workflow_is_owner_only_even_when_a_role_matches(self):
+        agents = {"roles": {"dev": [".github/**"]}}
+        self.assertEqual(d.fix_role_for([".github/workflows/ci.yml"], agents),
+                         (None, "owner-only"))
+
+    def test_project_owner_only_overrides_a_role_match(self):
+        agents = {"roles": {"dev": ["src/**", "generated/**"]},
+                  "owner_only": ["generated/**"]}
+        self.assertEqual(d.fix_role_for(["generated/api.py"], agents),
+                         (None, "owner-only"))
+
+    def test_empty_agents_or_missing_roles_give_no_role(self):
+        for agents in ({}, {"shared": ["README.md"]}, {"roles": {}}, {"roles": None}):
+            with self.subTest(agents=agents):
+                self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+
+class PullRequestFiles(unittest.TestCase):
+    def test_pr_files_uses_the_files_endpoint(self):
+        class FilesGH(RecGH):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == "/pulls/7/files":
+                    self.events.append((method, path))
+                    return [{"filename": "src/app.py"}, {"filename": "README.md"}]
+                return super().call(method, path, body)
+
+        gh = FilesGH()
+        self.assertEqual(d.GitHub.pr_files(gh, 7), ["src/app.py", "README.md"])
+        self.assertEqual(gh.events, [("GET", "/pulls/7/files")])
 
 
 if __name__ == "__main__":

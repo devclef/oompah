@@ -277,7 +277,8 @@ class PerRoleConfig(unittest.TestCase):
     def test_mcp_servers_render_full_and_minimal_entries(self):
         data = dict(self.data)
         data["mcp"] = {"dev": {
-            "full": {"command": "uvx", "args": ["mcp-server-fetch"], "timeout": 30},
+            "full": {"command": "uvx", "args": ["mcp-server-fetch"], "timeout": 30,
+                    "deny": ["fetch"]},
             "minimal": {"command": "run-server"},
         }}
         dev = project.build(self.root, "dev", data)
@@ -298,23 +299,59 @@ class PerRoleConfig(unittest.TestCase):
         self.assertEqual(dev["tools"][-2:], ["@first", "@second"])
         self.assertEqual(dev["allowedTools"][-2:], ["@first", "@second"])
         self.assertEqual(dev["permissions"]["rules"][-2:], [
-            {"capability": "mcp", "match": ["first/*", "second/*"], "effect": "allow"},
-            {"capability": "mcp", "match": ["*"],
-             "exclude": ["first/*", "second/*"], "effect": "deny"},
+            {"capability": "mcp", "match": ["first/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["second/*"], "effect": "allow"},
         ])
 
-    def test_mcp_rules_never_have_an_empty_match(self):
+    def test_an_mcp_deny_must_be_a_list_of_tool_names(self):
+        for deny in ("browser_close", ["ok", 3], [None], None):
+            with self.subTest(deny=deny):
+                data = dict(self.data)
+                data["mcp"] = {"dev": {"srv": {"command": "run", "deny": deny}}}
+                with self.assertRaises(ValueError) as caught:
+                    project.build(self.root, "dev", data)
+                message = str(caught.exception)
+                for text in ("mcp", "srv", "dev", "deny"):
+                    self.assertIn(text, message)
+
+    def test_mcp_deny_rules_follow_their_server_allow_rule(self):
         data = dict(self.data)
-        data["mcp"] = {"dev": {"srv": {"command": "run"}}}
+        data["mcp"] = {"dev": {
+            "first": {"command": "one", "deny": ["danger", "worse"]},
+            "second": {"command": "two"},
+            "third": {"command": "three", "deny": ["nope"]},
+        }}
+        rules = project.build(self.root, "dev", data)["permissions"]["rules"]
+        self.assertEqual([rule for rule in rules if rule["capability"] == "mcp"], [
+            {"capability": "mcp", "match": ["first/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["first/danger", "first/worse"],
+             "effect": "deny"},
+            {"capability": "mcp", "match": ["second/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["third/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["third/nope"], "effect": "deny"},
+        ])
+
+    def test_mcp_deny_is_omitted_when_empty(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {
+            "plain": {"command": "one"},
+            "empty": {"command": "two", "deny": []},
+        }}
+        rules = project.build(self.root, "dev", data)["permissions"]["rules"]
+        self.assertEqual([rule for rule in rules if rule["capability"] == "mcp"], [
+            {"capability": "mcp", "match": ["plain/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["empty/*"], "effect": "allow"},
+        ])
+
+    def test_mcp_rules_have_a_match_and_never_an_exclude(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {"srv": {"command": "run", "deny": ["danger"]}}}
         rules = project.build(self.root, "dev", data)["permissions"]["rules"]
         mcp_rules = [rule for rule in rules if rule["capability"] == "mcp"]
         self.assertTrue(mcp_rules)
         for rule in mcp_rules:
             self.assertTrue(rule.get("match"))
-        deny_rules = [rule for rule in mcp_rules if rule["effect"] == "deny"]
-        self.assertTrue(deny_rules)
-        for rule in deny_rules:
-            self.assertTrue(rule.get("exclude"))
+            self.assertNotIn("exclude", rule)
         data["mcp"] = {"dev": {}}
         rules = project.build(self.root, "dev", data)["permissions"]["rules"]
         self.assertFalse([rule for rule in rules if rule["capability"] == "mcp"])
@@ -451,8 +488,8 @@ class ReadmeAgentsExample(unittest.TestCase):
         self.assertEqual(qa["allowedTools"][-1], "@playwright")
         self.assertEqual(qa["permissions"]["rules"][-2:], [
             {"capability": "mcp", "match": ["playwright/*"], "effect": "allow"},
-            {"capability": "mcp", "match": ["*"],
-             "exclude": ["playwright/*"], "effect": "deny"},
+            {"capability": "mcp", "match": ["playwright/browser_close"],
+             "effect": "deny"},
         ])
 
     def test_example_hooks_and_role_shell_reach_only_their_role(self):

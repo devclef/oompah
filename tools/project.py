@@ -18,7 +18,8 @@ agents.json keys read here, besides `roles` and `shared`:
   descriptions  {role: one line}; a default is used when missing
   shell         commands every role may run, e.g. ["cargo *", "npm *"]
   owner_only    extra paths no role may change
-  mcp           {role: {server: {command, args, timeout}}}; MCP servers a role gets
+  mcp           {role: {server: {command, args, timeout, deny}}}; MCP servers
+                a role gets; deny lists tool names of that server it may not call
   hooks         {role: hooks object}; emitted into that role's agent file as is
   role_shell    {role: [command patterns]}; extra shell for one role
 """
@@ -64,6 +65,15 @@ def validate(ownership: dict) -> None:
                 for name, server in config.items():
                     if not isinstance(server, dict) or "command" not in server:
                         raise ValueError(f"mcp: server {name!r} for role {role!r} has no command")
+                    deny = server.get("deny")
+                    if "deny" in server and (
+                        not isinstance(deny, list)
+                        or not all(isinstance(tool, str) for tool in deny)
+                    ):
+                        raise ValueError(
+                            f"mcp: server {name!r} for role {role!r} deny must be "
+                            "a list of tool names"
+                        )
             elif key == "hooks":
                 if not isinstance(config, dict):
                     raise ValueError(f"hooks: role {role!r} must be an object")
@@ -132,12 +142,18 @@ def build(root: Path, role: str, ownership: dict) -> dict:
         {"capability": "shell", "match": DENY_SHELL, "effect": "deny"},
     ]
     if servers:
-        allow = [f"{name}/*" for name in servers]
-        rules += [
-            {"capability": "mcp", "match": allow, "effect": "allow"},
-            # A deny beats an allow, so keep the configured servers out of it.
-            {"capability": "mcp", "match": ["*"], "exclude": allow, "effect": "deny"},
-        ]
+        configured = (ownership.get("mcp") or {}).get(role) or {}
+        for name in servers:
+            rules.append({"capability": "mcp", "match": [f"{name}/*"], "effect": "allow"})
+            denied = configured[name].get("deny") or []
+            if denied:
+                # A deny beats an allow, so list the refused tools right after
+                # the server's allow rule.
+                rules.append({
+                    "capability": "mcp",
+                    "match": [f"{name}/{tool}" for tool in denied],
+                    "effect": "deny",
+                })
     spec["permissions"] = {"rules": rules}
     return spec
 

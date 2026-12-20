@@ -239,7 +239,16 @@ publishes the file and its checksum.
      each failed job's step and log tail, and leaves the tag. With `rollout`
      off, once the run is green and the release exists, it posts one
      `Released <tag>: <url>` comment, drops `status:in-progress` and closes
-     the request as completed.
+     the request as completed. With `rollout` on, it first checks that the
+     SHA-256 of `oompah_dispatch.py` at the tag matches the release asset of
+     that name, then opens one rollout PR on the control repository
+     (`OOMPAH_CONTROL_REPO` or `~/kiro/oompah/control`) from `oompah/rollout-<tag>`. The PR sets
+     `oompah.version` and `oompah.sha256` in its `routing.json`, which must
+     pass `check_routing` first. A missing or differing asset or a failing
+     check blocks the request and writes nothing. The dispatcher never
+     merges the rollout PR; a human does. It opens it at most once: a
+     `release-rollout` marker on the request, or an existing branch or PR,
+     means it only records it and closes the request.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

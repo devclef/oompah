@@ -970,24 +970,33 @@ class ControlGH:
         self.repo = "devclef/deploy"
         self.routing = routing_text.encode()
         self.events = []  # (method, path, body) of every call
+        self.branches = set()  # branches made by POST /git/refs
+        self.pulls = []  # PRs made by POST /pulls
 
     def r(self, p):
         return f"/repos/{self.repo}{p}"
 
     def ref(self, name):
         self.events.append(("ref", name))
-        return {"object": {"sha": "e" * 40}} if name == "heads/main" else None
+        if name == "heads/main":
+            return {"object": {"sha": "e" * 40}}
+        return {"object": {"sha": "e" * 40}} if name.removeprefix("heads/") in self.branches else None
 
     def call(self, method, path, body=None):
         self.events.append((method, path, body))
         if method == "GET" and path == self.r("/contents/routing.json?ref=main"):
             return {"sha": "routing-blob", "content": base64.encodebytes(self.routing).decode()}
+        if method == "GET" and path.startswith(self.r("/pulls?state=all&head=devclef:")):
+            head = path.partition("&head=devclef:")[2]
+            return [p for p in self.pulls if p["head"]["ref"] == head]
         if method == "POST" and path == self.r("/git/refs"):
+            self.branches.add(body["ref"].removeprefix("refs/heads/"))
             return {"ref": body["ref"]}
         if method == "PUT" and path == self.r("/contents/routing.json"):
             return {"commit": {"sha": "f" * 40}}
         if method == "POST" and path == self.r("/pulls"):
-            return {"number": 9}
+            self.pulls.append({"number": 9 + len(self.pulls), "head": {"ref": body["head"]}})
+            return self.pulls[-1]
         raise AssertionError(f"unexpected control call {method} {path}")
 
     def writes(self):
@@ -1090,7 +1099,40 @@ class Rollout(unittest.TestCase):
                 gh, tick, notes = self.make(**kw)
                 self.tick_once(tick)
                 self.assert_refused(gh, notes, "No rollout PR.")
-                self.assertFalse([e for e in self.control.events if e[0] == "GET"])
+                self.assertFalse([e for e in self.control.events if "routing.json" in e[1]])
+
+    def test_rollout_opened_at_most_once(self):
+        branch = f"oompah/rollout-{self.TAG}"
+        marker = d.make_marker({"kind": "release-rollout", "tag": self.TAG, "pr": 9})
+        posts = {"/pulls": 0, "/git/refs": 0}
+        comments = 0
+        for name in ("marker", "branch and PR", "twice"):
+            with self.subTest(name):
+                self.control = ControlGH(self.control.routing.decode())
+                gh, tick, notes = self.make()
+                if name == "marker":
+                    gh.comments_by[20].append({"body": marker, "_trusted": True})
+                if name == "branch and PR":
+                    self.control.branches.add(branch)
+                    self.control.pulls.append({"number": 12, "head": {"ref": branch}})
+                self.tick_once(tick)
+                if name == "twice":
+                    self.tick_once(tick)
+                for path in posts:
+                    posts[path] += len([w for w in self.control.writes()
+                                        if w[:2] == ("POST", self.control.r(path))])
+                found = d.all_markers(gh.comments_by.get(20, []), "release-rollout")
+                comments += len(gh.has("comment", 20))
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["pr"], {"marker": 9, "branch and PR": 12, "twice": 9}[name])
+                self.assertIn(("PATCH", "/issues/20", {"state": "closed", "state_reason": "completed"}),
+                              gh.bodies)
+                if name != "twice":
+                    self.assertEqual(self.control.writes(), [])
+                    self.assertNotIn(("asset", 31), gh.events)
+                self.assertEqual(notes, [])
+        self.assertEqual(posts, {"/pulls": 1, "/git/refs": 1})
+        self.assertEqual(comments, 2)  # the branch-found marker and the one real opening
 
     def test_rollout_refused_when_new_routing_fails_check(self):
         bad = json.loads(self.control.routing)

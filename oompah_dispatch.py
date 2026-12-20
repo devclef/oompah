@@ -2720,11 +2720,27 @@ class Tick:
         pass check_routing; else block once with no write. Then one branch
         `oompah/rollout-<tag>` from main, one routing.json commit on it and one PR
         to main, never merged here. The request gets one `release-rollout` marker,
-        loses status:in-progress and is closed as completed."""
+        loses status:in-progress and is closed as completed. At most once per tag
+        (R6.6): before any SHA or write work, a trusted marker only closes the
+        request, and an existing branch or PR gets the marker and the close but
+        no new ref, file or PR."""
         n, names, tag = issue["number"], label_names(issue), release["tag_name"]
+        if all_markers(self.gh.comments(n), "release-rollout"):
+            self._close_request(issue)
+            return
         control = GitHub(self.token, control_repo())
         branch = f"oompah/rollout-{tag}"
-        data = self.gh.raw(self.gh.r(f"/contents/{ROLLOUT_FILE}?ref={tag}"))
+        owner = control.repo.split("/")[0]
+        pulls = control.call("GET", control.r(f"/pulls?state=all&head={owner}:{branch}")) or []
+        if pulls or control.ref(f"heads/{branch}") is not None:
+            pr = pulls[0]["number"] if pulls else None
+            where = f"{control.repo}#{pr}" if pr else f"branch {branch} on {control.repo}"
+            self.gh.comment(n, f"Rollout PR already exists: {where}\n\n"
+                               + make_marker({"kind": "release-rollout", "tag": tag, "pr": pr}))
+            self.say(f"#{n}: rollout for {tag} already exists ({where}); opened nothing")
+            self._close_request(issue)
+            return
+        data =self.gh.raw(self.gh.r(f"/contents/{ROLLOUT_FILE}?ref={tag}"))
         sha = hashlib.sha256(data).hexdigest()
         asset = next((a for a in release.get("assets") or [] if a.get("name") == ROLLOUT_FILE), None)
         if asset is None:
@@ -2757,9 +2773,17 @@ class Tick:
                            + make_marker({"kind": "release-rollout", "tag": tag,
                                           "sha256": sha, "pr": pr["number"]}))
         self.say(f"#{n}: rollout PR {control.repo}#{pr['number']} opened for {tag}")
-        if L_PROGRESS in names:
+        self._close_request(issue)
+
+    def _close_request(self, issue: dict) -> None:
+        """Drop status:in-progress if present and close the request as completed
+        unless it is already closed. Posts nothing."""
+        n = issue["number"]
+        if L_PROGRESS in label_names(issue):
             self.gh.remove_label(n, L_PROGRESS)
-        self.gh.call("PATCH", self.gh.r(f"/issues/{n}"), {"state": "closed", "state_reason": "completed"})
+        if issue.get("state") != "closed":
+            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
+                         {"state": "closed", "state_reason": "completed"})
 
     def _close_released(self, issue: dict, tag: str, release: dict) -> None:
         """With rollout off, finish the request once its release exists (R5.5): one
@@ -2771,11 +2795,7 @@ class Tick:
             self.gh.comment(n, f"Released {tag}: {release.get('html_url')}\n\n"
                                + make_marker({"kind": "release-done", "tag": tag}))
             self.say(f"#{n}: released {tag}")
-        if L_PROGRESS in label_names(issue):
-            self.gh.remove_label(n, L_PROGRESS)
-        if issue.get("state") != "closed":
-            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
-                         {"state": "closed", "state_reason": "completed"})
+        self._close_request(issue)
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

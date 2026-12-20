@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 __version__ = "0.2.0"
@@ -120,6 +120,20 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
+L_RELEASE = "release"
+RELEASE_BUMPS = ("patch", "minor", "major")
+RELEASE_WORKFLOW = "Release"
+RELEASE_KEYS = ("allowed", "version_file", "version_pattern", "tag_format", "auto_after_merge", "rollout")
+RELEASE_DEFAULTS = {
+    "allowed": False,
+    "version_file": "oompah_dispatch.py",
+    "version_pattern": r'^__version__ = "(\d+\.\d+\.\d+)"$',
+    "tag_format": "v{version}",
+    "auto_after_merge": False,
+    "rollout": False,
+}
+ROLLOUT_FILE = "oompah_dispatch.py"
+DEFAULT_RELEASE_REPO = "devclef/oompah"
 
 _MARKER_RE = re.compile("")
 NOTES_START = NOTES_END = WORKTREE_RULE = ""
@@ -2403,6 +2417,8 @@ def check_routing(cfg: Any) -> dict:
         if not isinstance(project, dict):
             raise ValueError(f"projects.{repo} must be an object")
         layers.append((f"projects.{repo}", project))
+        if "release" in project:
+            _check_release(f"projects.{repo}.release", project["release"], repo, cfg)
         layers += [(f"projects.{repo}.roles.{r}", v) for r, v in (project.get("roles") or {}).items()
                    if isinstance(project.get("roles"), dict)]
     for where, layer in layers:
@@ -2423,6 +2439,50 @@ def check_routing(cfg: Any) -> dict:
             if not any(accepts_model(cfg, h, model) for h in known):
                 raise ValueError(f"{path} names model {model!r}, which no harness accepts")
     return cfg
+
+
+def release_config(cfg: dict | None, repo: str) -> dict | None:
+    """The project's `release` block with defaults filled in, or None when the
+    project has no block or its `allowed` is not true."""
+    project = ((cfg or {}).get("projects") or {}).get(repo) if isinstance(cfg, dict) else None
+    block = project.get("release") if isinstance(project, dict) else None
+    if not isinstance(block, dict) or block.get("allowed") is not True:
+        return None
+    return {**RELEASE_DEFAULTS, **block}
+
+
+def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
+    """Every key of a project's `release` block has the type and shape it is read as."""
+    if not isinstance(release, dict):
+        raise ValueError(f"{where} must be an object")
+    for key in release:
+        if key not in RELEASE_KEYS:
+            raise ValueError(f"{where}.{key} is not a release key")
+    for key in ("allowed", "auto_after_merge", "rollout"):
+        if key in release and not isinstance(release[key], bool):
+            raise ValueError(f"{where}.{key} must be true or false")
+    if "version_file" in release:
+        v = release["version_file"]
+        if not isinstance(v, str) or not v or v.startswith("/") or ".." in PurePosixPath(v).parts:
+            raise ValueError(f"{where}.version_file must be a path inside the repository")
+    if "version_pattern" in release:
+        v = release["version_pattern"]
+        try:
+            ok = isinstance(v, str) and re.compile(v, re.M).groups == 1
+        except re.error:
+            ok = False
+        if not ok:
+            raise ValueError(f"{where}.version_pattern must be a regex with exactly one group")
+    if "tag_format" in release:
+        v = release["tag_format"]
+        if (not isinstance(v, str) or v.count("{version}") != 1
+                or not re.fullmatch(r"[A-Za-z0-9._/-]*", v.replace("{version}", ""))):
+            raise ValueError(f"{where}.tag_format must contain {{version}} once")
+    if release.get("rollout") is True:
+        if release.get("tag_format", RELEASE_DEFAULTS["tag_format"]) != "v{version}":
+            raise ValueError(f"{where}.rollout needs tag_format v{{version}}")
+        if repo != ((cfg.get("oompah") or {}).get("repo") or DEFAULT_RELEASE_REPO):
+            raise ValueError(f"{where}.rollout is only for the oompah release repository")
 
 
 def _count(value: Any) -> bool:

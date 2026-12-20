@@ -971,6 +971,11 @@ APPROVALS = {  # the approval:<mode> label
     "review": {"review": True, "merge": "auto"},
     "human": {"merge": "human"},
 }
+# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool}
+#              under defaults or projects.<repo>; never under roles.
+DEPENDABOT_MODES = ("off", "opt-in", "on")
+DEPENDABOT_KEYS = ("merge", "fix", "authors", "major")
+DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False}
 
 
 def _policy_layer(layer: Any) -> dict:
@@ -1082,6 +1087,27 @@ def resolve_policy(cfg: dict | None, repo: str, role: str | None, labels: set[st
         fallback["to"] = to
     policy["fallback"] = fallback
     return policy
+
+
+def dependabot_settings(cfg: dict | None, repo: str) -> dict | None:
+    """The Dependabot settings for `repo`: built-in defaults, then
+    defaults.dependabot, then projects.<repo>.dependabot. None when neither layer
+    has a dependabot object. Roles layers are never read."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    defaults = cfg.get("defaults") if isinstance(cfg.get("defaults"), dict) else {}
+    projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
+    project = projects.get(repo) if isinstance(projects.get(repo), dict) else {}
+    layers = [layer for layer in (defaults.get("dependabot"), project.get("dependabot")) if isinstance(layer, dict)]
+    if not layers:
+        return None
+    out = dict(DEPENDABOT_DEFAULT)
+    out["authors"] = list(DEPENDABOT_DEFAULT["authors"])
+    for layer in layers:
+        for key in DEPENDABOT_KEYS:
+            if key in layer:
+                value = layer[key]
+                out[key] = list(value) if key == "authors" and isinstance(value, list) else value
+    return out
 
 
 def tiers(policy: dict) -> list[tuple[str, int]]:

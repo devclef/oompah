@@ -1,5 +1,6 @@
 """Tests for the release functions in oompah_dispatch: the pure version functions
 and rollout_routing, which sets only oompah.version and oompah.sha256."""
+import base64
 import json
 import sys
 import unittest
@@ -319,19 +320,44 @@ class ReleaseGH(td.RecGH):
     """RecGH with the reads _release_one makes held in memory: main's sha, the
     version file's bytes, existing refs and posted comments. No network."""
 
-    def __init__(self, version_text, refs=()):
+    def __init__(self, version_text, refs=(), pulls=()):
         super().__init__()
         self.main_sha = "a" * 40
         self.files = {("oompah_dispatch.py", self.main_sha): version_text.encode()}
         self.refs = {r: {"ref": f"refs/{r}", "object": {"sha": "b" * 40}} for r in refs}
+        self.pull_list = list(pulls)
+        self.bodies = []  # (method, path, body) of every write
 
     def login(self):
         return "bot"
 
     def call(self, method, path, body=None):
         self.events.append((method, path))
+        if method != "GET":
+            self.bodies.append((method, path, body))
         if method == "GET" and path == "/git/ref/heads/main":
             return {"object": {"sha": self.main_sha}}
+        if method == "POST" and path == "/git/refs":
+            name = body["ref"].removeprefix("refs/")
+            self.refs[name] = {"ref": body["ref"], "object": {"sha": body["sha"]}}
+            self.files[("oompah_dispatch.py", name.removeprefix("heads/"))] = \
+                self.files[("oompah_dispatch.py", body["sha"])]
+            return self.refs[name]
+        if method == "GET" and path.startswith("/contents/oompah_dispatch.py?ref="):
+            ref = path.partition("?ref=")[2]
+            data = self.files[("oompah_dispatch.py", ref)]
+            return {"sha": f"blob-{len(data)}", "content": base64.encodebytes(data).decode()}
+        if method == "PUT" and path == "/contents/oompah_dispatch.py":
+            self.files[("oompah_dispatch.py", body["branch"])] = base64.b64decode(body["content"])
+            return {"commit": {"sha": "c" * 40}}
+        if method == "GET" and path.startswith("/pulls?state=all&head="):
+            head = path.partition("&head=")[2].partition(":")[2]
+            return [p for p in self.pull_list if p["head"]["ref"] == head]
+        if method == "POST" and path == "/pulls":
+            pr = {"number": 40 + len(self.pull_list), "head": {"ref": body["head"]},
+                  "user": {"login": "bot"}}
+            self.pull_list.append(pr)
+            return pr
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -359,8 +385,8 @@ class ReleaseOne(unittest.TestCase):
         d.activate(REPO, PROJECT)
         self.rel = d.release_config(routing(), REPO)
 
-    def run_one(self, version_text, labels=(), title="Cut a release", refs=()):
-        gh = ReleaseGH(version_text, refs)
+    def run_one(self, version_text, labels=(), title="Cut a release", refs=(), pulls=()):
+        gh = ReleaseGH(version_text, refs, pulls)
         tick, _ = td.make_tick(gh)
         tick.me = "local"
         issue = {**rel_issue(20, "release", "status:ready", *labels), "title": title,
@@ -400,6 +426,55 @@ class ReleaseOne(unittest.TestCase):
         tick, _ = td.make_tick(gh)
         tick._release_one(rel_issue(20, "release"), self.rel, [])
         self.assertEqual(gh.events, [])
+
+    def test_accepted_request_opens_branch_commit_and_pr(self):
+        text = '# top\n__version__ = "1.4.2"\nX = 1\n'
+        gh = self.run_one(text, labels=("release:minor",))
+        self.assertEqual(gh.events, [
+            ("GET", "/git/ref/heads/main"),
+            ("raw", f"/contents/oompah_dispatch.py?ref={gh.main_sha}"),
+            ("ref", "tags/v1.5.0"),
+            ("ref", "heads/release/v1.5.0"),
+            ("POST", "/git/refs"),
+            ("GET", "/contents/oompah_dispatch.py?ref=release/v1.5.0"),
+            ("PUT", "/contents/oompah_dispatch.py"),
+            ("GET", "/pulls?state=all&head=devclef:release/v1.5.0"),
+            ("POST", "/pulls"),
+            ("label+", 40, ("release",)),
+            ("comment", 20, gh.events[10][2]),
+            ("status", 20, "status:in-progress", ("status:ready",)),
+        ])
+        ref, put, pull = gh.bodies
+        self.assertEqual(ref[2], {"ref": "refs/heads/release/v1.5.0", "sha": gh.main_sha})
+        self.assertEqual(put[2], {
+            "message": "chore: release v1.5.0",
+            "content": base64.b64encode(b'# top\n__version__ = "1.5.0"\nX = 1\n').decode(),
+            "sha": f"blob-{len(text)}", "branch": "release/v1.5.0"})
+        body = pull[2]
+        self.assertEqual((body["title"], body["head"], body["base"]),
+                         ("Release v1.5.0", "release/v1.5.0", "main"))
+        self.assertEqual(body["body"],
+                         "Bumps the version in oompah_dispatch.py to 1.5.0.\n\nPart of #20")
+        self.assertNotIn("Closes", body["body"])
+        self.assertIsNone(d.closes_issue(body["body"]))
+        comment = gh.events[10][2]
+        self.assertTrue(comment.startswith(
+            "Release v1.5.0: bump PR #40 opened from release/v1.5.0. Merge it when it is green."))
+        marker = d.all_markers(gh.comments_by[20], "release")
+        self.assertEqual(marker, [{"kind": "release", "version": "1.5.0", "tag": "v1.5.0",
+                                   "branch": "release/v1.5.0", "pr": 40, "crew": "local"}])
+
+    def test_bump_pr_by_another_login_blocks_with_one_comment(self):
+        other = {"number": 33, "head": {"ref": "release/v1.4.3"}, "user": {"login": "someone"}}
+        gh = self.run_one('__version__ = "1.4.2"\n', pulls=[other])
+        comments = gh.has("comment", 20)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("PR #33", comments[0][2])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release"), [])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:ready",))])
+        self.assertEqual([b[:2] for b in gh.bodies if b[1] == "/pulls"], [])
+        self.assertEqual(gh.has("label+"), [])
 
 
 if __name__ == "__main__":

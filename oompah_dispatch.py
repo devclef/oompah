@@ -2312,7 +2312,9 @@ class Tick:
         it: read the version file on main's head commit, work out the new version
         from the labels and title (the body is never read, nothing is run) and
         refuse with one comment plus status:blocked when the file, the request or
-        an existing tag says no. Opening the bump PR comes later."""
+        an existing tag says no. An accepted request gets branch release/<tag>,
+        the bump commit and the bump PR, each made only when not there yet, then
+        one comment with the `release` marker."""
         n = issue["number"]
         if all_markers(self.gh.comments(n), "release"):
             return None
@@ -2330,7 +2332,50 @@ class Tick:
         if self.gh.ref(f"tags/{tag}") is not None:
             self.block(n, f"Release refused: Tag {tag} already exists.", names)
             return None
+        self._open_bump_pr(issue, rel, main_sha, current, version, tag)
         return None
+
+    def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
+                      version: str, tag: str) -> None:
+        """Branch, bump commit and PR for an accepted request (design R3). Each step
+        looks first, so a tick that stopped halfway creates nothing twice."""
+        n, names = issue["number"], label_names(issue)
+        branch = f"release/{tag}"
+        vfile, pattern = rel["version_file"], rel["version_pattern"]
+        if self.gh.ref(f"heads/{branch}") is None:
+            self.gh.call("POST", self.gh.r("/git/refs"),
+                         {"ref": f"refs/heads/{branch}", "sha": main_sha})
+        path = urllib.parse.quote(vfile)
+        blob = self.gh.call("GET", self.gh.r(f"/contents/{path}?ref={urllib.parse.quote(branch)}"))
+        text = base64.b64decode(blob["content"]).decode()
+        if read_version(text, pattern)[0] == current:
+            new = replace_version(text, pattern, version)
+            self.gh.call("PUT", self.gh.r(f"/contents/{path}"),
+                         {"message": f"chore: release {tag}",
+                          "content": base64.b64encode(new.encode()).decode(),
+                          "sha": blob["sha"], "branch": branch})
+        owner = REPO.split("/", 1)[0]
+        found = self.gh.call("GET", self.gh.r(f"/pulls?state=all&head={owner}:{branch}")) or []
+        me = self.gh.login()
+        foreign = [p for p in found if (p.get("user") or {}).get("login") != me]
+        if foreign:
+            self.block(n, f"Release refused: PR #{foreign[0]['number']} from {branch} was not "
+                          "opened by the dispatcher. It acts only on its own PR.", names)
+            return
+        if found:
+            pr = found[0]["number"]
+        else:
+            pr = self.gh.call("POST", self.gh.r("/pulls"),
+                              {"title": f"Release {tag}", "head": branch, "base": "main",
+                               "body": f"Bumps the version in {vfile} to {version}.\n\nPart of #{n}"}
+                              )["number"]
+            self.gh.add_labels(pr, L_RELEASE)
+        self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "
+                           "Merge it when it is green.\n\n"
+                           + make_marker({"kind": "release", "version": version, "tag": tag,
+                                          "branch": branch, "pr": pr, "crew": self.me}))
+        self.gh.set_status(n, L_PROGRESS, L_READY)
+        self.say(f"#{n}: release {tag} bump PR #{pr}")
 
     def _close_merged_issue(self, pr: dict) -> None:
         """Close the issue a merged PR names with "Closes #n". GitHub's own auto-close

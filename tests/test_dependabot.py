@@ -296,6 +296,12 @@ class Major(unittest.TestCase):
                    self.commit("update-type: version-update:semver-minor")]
         self.assertFalse(d.is_major_bump(commits, self.authors))
 
+    def test_no_listed_author_commits_is_major(self):
+        for commits in ([], [self.commit("update-type: version-update:semver-major",
+                                        login="someone-else")]):
+            with self.subTest(commits=commits):
+                self.assertTrue(d.is_major_bump(commits, self.authors))
+
 
 if __name__ == "__main__":
     unittest.main()

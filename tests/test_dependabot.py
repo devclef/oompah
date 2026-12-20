@@ -1,6 +1,9 @@
 """Dependabot routing keys: how a project's settings are read."""
+import contextlib
+import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -152,6 +155,66 @@ class CheckRouting(unittest.TestCase):
         self.assertIs(d.check_routing(cfg), cfg)
         self.assertEqual(d.dependabot_settings(cfg, "your-org/your-repo"),
                          {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False})
+
+
+class Explain(unittest.TestCase):
+    def routing(self, defaults=None, project=None):
+        """The smallest routing check_routing accepts, plus any extra keys."""
+        return {"harnesses": {"local": {}},
+                "defaults": {"harness": "local", **(defaults or {})},
+                "projects": {REPO: dict(project or {})}}
+
+    def run_explain(self, routing):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(routing))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = d._explain([str(path), REPO, "dev"])
+        return code, out.getvalue()
+
+    def lines(self, routing):
+        code, text = self.run_explain(routing)
+        self.assertEqual(code, 0)
+        return text.splitlines()
+
+    def test_no_dependabot_object_prints_off(self):
+        self.assertIn("dependabot: off", self.lines(self.routing()))
+
+    def test_defaults_object_prints_every_setting(self):
+        bot = {"merge": "opt-in", "fix": "on", "authors": ["a-bot", "b-bot"], "major": True}
+        self.assertIn("dependabot: merge opt-in, fix on, authors a-bot, b-bot, major yes",
+                      self.lines(self.routing(defaults={"dependabot": bot})))
+
+    def test_major_false_or_missing_prints_no_and_default_authors(self):
+        for bot in ({"merge": "on", "major": False}, {"merge": "on"}):
+            with self.subTest(bot=bot):
+                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no",
+                              self.lines(self.routing(defaults={"dependabot": bot})))
+
+    def test_project_layer_overrides_defaults(self):
+        routing = self.routing(defaults={"dependabot": {"merge": "on", "fix": "on", "major": True}},
+                               project={"dependabot": {"merge": "off", "authors": ["c-bot"]}})
+        self.assertIn("dependabot: merge off, fix on, authors c-bot, major yes", self.lines(routing))
+
+    def test_dependabot_line_comes_after_if_down(self):
+        lines = self.lines(self.routing(defaults={"dependabot": {"fix": "opt-in"}}))
+        down = next(i for i, line in enumerate(lines) if line.startswith("if down: "))
+        bot = next(i for i, line in enumerate(lines) if line.startswith("dependabot: "))
+        self.assertEqual(bot, down + 1)
+        self.assertTrue(lines[bot + 1].startswith("limits:  "))
+
+    def test_policy_json_is_the_same_with_and_without_dependabot(self):
+        base = self.routing(defaults={"fix_runs": 2})
+        with_bot = self.routing(defaults={"fix_runs": 2, "dependabot": {"merge": "on"}},
+                                project={"dependabot": {"fix": "on"}})
+        policy = json.dumps(d.resolve_policy(d.check_routing(self.routing(defaults={"fix_runs": 2})),
+                                             REPO, "dev", set()), indent=2)
+        for routing in (base, with_bot):
+            with self.subTest(routing=routing):
+                code, text = self.run_explain(routing)
+                self.assertEqual(code, 0)
+                self.assertTrue(text.startswith(policy + "\n"), text)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -1769,6 +1770,205 @@ class ModelAgents(unittest.TestCase):
                 (home / "qa--m1.json").write_text(d.render_agent(self.SPEC, "qa", "m1", tagged=True))
                 self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), [])
                 self.assertIsNone(d.global_agents_warning(home, "tok", "m0", ["m1"]))
+
+
+class FakeCrew:
+    """Task Runner double shared by every project's Tick: a start adds a running run
+    whose work_dir is the folder it was started in, as the real gateway reports."""
+
+    def __init__(self, runs=None):
+        self.run_list = dict(runs or {})
+        self.started = []
+
+    def runs(self):
+        return dict(self.run_list)
+
+    def start(self, spec, *, agent, workspace, name):
+        task_id = f"TASK_{len(self.started) + 1}"
+        self.started.append((name, Path(workspace)))
+        self.run_list[task_id] = {"task_id": task_id, "running": True, "status": "running",
+                                  "work_dir": str(workspace)}
+        return task_id
+
+
+class RunsPerProject(unittest.TestCase):
+    """run() works every project in one tick: each project may have up to
+    max_runs_per_project runs in flight, and the Crew up to max_runs in all."""
+
+    REPOS = ("devclef/alpha", "devclef/beta")
+
+    def setUp(self):
+        import os
+        import shutil
+        from datetime import datetime, timezone
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # activate() rewrites the project globals; put the test project back afterwards.
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        self.crew = FakeCrew()
+        self.ghs = {repo: RecGH() for repo in self.REPOS}
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        patches = [
+            mock.patch.object(d, "MAX_DEV_RUNS", d.MAX_DEV_RUNS),
+            mock.patch.object(d, "MAX_RUNS_PER_PROJECT", d.MAX_RUNS_PER_PROJECT),
+            mock.patch.object(d, "ROLES", d.ROLES),
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", self.github),
+            mock.patch.object(d, "Crew", lambda ctx: self.crew),
+            mock.patch.object(d, "load_routing", lambda *a: self.cfg),
+            mock.patch.object(d, "read_state", lambda: {}),
+            mock.patch.object(d, "write_state", lambda state: None),
+            mock.patch.object(d, "sync_heartbeat", lambda *a, **k: {}),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+            mock.patch.object(d, "_now", lambda: now),
+            mock.patch.object(d, "ensure_clone", lambda *a: None),
+            mock.patch.object(d, "global_agents_warning", lambda *a: None),
+            mock.patch.object(d, "checkout_base", lambda *a: None),
+            mock.patch.object(d, "dev_spec", lambda *a: "s"),
+            # No real git and no real sleep: a call to either fails the tick loudly.
+            mock.patch.object(d, "git", self.no_git),
+            mock.patch.object(d, "_sleep", lambda *_a: None),
+            # run() ends a tick with nothing to log in kiro_crew's Skip; give it a
+            # stand-in so the test doesn't depend on kiro_crew being installed.
+            mock.patch.dict(sys.modules, {"kiro_crew": types.ModuleType("kiro_crew"),
+                                          "kiro_crew.cron_script": self.cron_script}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    class Skip(Exception):
+        pass
+
+    cron_script = types.SimpleNamespace(Skip=Skip)
+
+    @staticmethod
+    def no_git(*args, **kwargs):
+        raise AssertionError(f"real git called: {args}")
+
+    def github(self, token, repo=None):
+        # The control repo is only read through load_routing, which is faked.
+        return self.ghs.get(repo or d.REPO) or RecGH()
+
+    def home(self, repo):
+        return self.tmp / repo.rsplit("/", 1)[1]
+
+    def configure(self, max_runs, per_project, ready):
+        """`ready`: repo -> issue numbers labelled status:ready."""
+        self.cfg = {
+            "harnesses": {"local": {"model": None, "max_runs": max_runs,
+                                    "max_runs_per_project": per_project}},
+            "defaults": {"harness": "local", "review": False},
+            "projects": {repo: {"home": str(self.home(repo)), "role_names": ["backend-dev"]}
+                         for repo in self.REPOS},
+        }
+        for repo, numbers in ready.items():
+            self.ghs[repo].issue_list = [issue(n, ["status:ready", "agent:backend-dev"]) for n in numbers]
+
+    def run_tick(self):
+        from unittest import mock
+        with mock.patch("builtins.print"):
+            try:
+                d.run(mock.Mock())
+            except self.Skip:  # a tick with nothing to log
+                pass
+
+    def started_in(self, repo):
+        return [name for name, ws in self.crew.started if ws.is_relative_to(self.home(repo))]
+
+    def test_two_projects_each_start_one_run(self):
+        self.configure(2, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.started_in("devclef/alpha"), ["issue-1"])
+        self.assertEqual(self.started_in("devclef/beta"), ["issue-2"])
+        self.assertEqual(len(self.crew.started), 2)
+
+    def test_one_project_with_two_tickets_starts_one_run(self):
+        self.configure(2, 1, {"devclef/alpha": [1, 3], "devclef/beta": []})
+        self.run_tick()
+        self.assertEqual(self.started_in("devclef/alpha"), ["issue-1"])
+        self.assertEqual(len(self.crew.started), 1)
+        # The second ticket is left for a later tick, untouched.
+        self.assertEqual(self.ghs["devclef/alpha"].has("status", 3), [])
+
+    def test_crew_limit_of_one_starts_one_run_in_total(self):
+        self.configure(1, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [("issue-1", self.home("devclef/alpha") / "dev")])
+        self.assertEqual(self.ghs["devclef/beta"].has("status"), [])
+
+    def test_run_in_another_project_counts_only_toward_the_crew_total(self):
+        self.crew.run_list["TASK_a"] = {"task_id": "TASK_a", "running": True, "status": "running",
+                                        "workspace_dir": str(self.home("devclef/alpha") / "dev")}
+        # Crew room for two: alpha is full on its own, beta still starts its ticket.
+        self.configure(2, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.started_in("devclef/alpha"), [])
+        self.assertEqual(self.started_in("devclef/beta"), ["issue-2"])
+        # Crew room for one: alpha's run takes it, so beta starts nothing.
+        self.crew = FakeCrew({"TASK_a": self.crew.run_list["TASK_a"]})
+        self.ghs = {repo: RecGH() for repo in self.REPOS}
+        self.configure(1, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [])
+
+    def test_run_without_workspace_dir_holds_every_project(self):
+        # It can't be placed, so it counts for each project: no second run beside it.
+        self.crew.run_list["TASK_x"] = {"task_id": "TASK_x", "running": True, "status": "running"}
+        self.configure(3, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [])
+
+    def test_failed_start_still_holds_its_crew_slot(self):
+        alpha = self.home("devclef/alpha")
+
+        class FailingCrew(FakeCrew):
+            # The run begins (Task Runner lists it), then the start call raises.
+            def start(self, spec, *, agent, workspace, name):
+                task_id = super().start(spec, agent=agent, workspace=workspace, name=name)
+                if Path(workspace).is_relative_to(alpha):
+                    raise RuntimeError(f"gateway dropped the reply for {task_id}")
+                return task_id
+
+        # Crew room for one: alpha's failed start takes it, so beta starts nothing.
+        self.crew = FailingCrew()
+        self.configure(1, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [("issue-1", alpha / "dev")])
+        self.assertEqual(self.ghs["devclef/beta"].has("status"), [])
+        # Crew room for two: alpha's failed start takes one, beta starts exactly one.
+        self.crew = FailingCrew()
+        self.ghs = {repo: RecGH() for repo in self.REPOS}
+        self.configure(2, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.started_in("devclef/alpha"), ["issue-1"])
+        self.assertEqual(self.started_in("devclef/beta"), ["issue-2"])
+        self.assertEqual(len(self.crew.started), 2)
+
+    def test_project_runs_matches_by_workspace_dir(self):
+        alpha, beta = self.home("devclef/alpha"), self.home("devclef/beta")
+        runs = {
+            "TASK_dev": {"running": True, "workspace_dir": str(alpha / "dev")},
+            "TASK_qa": {"running": True, "workspace_dir": str(alpha / "qa")},
+            "TASK_home": {"running": True, "workspace_dir": str(alpha)},
+            "TASK_beta": {"running": True, "workspace_dir": str(beta / "dev")},
+            "TASK_lookalike": {"running": True, "workspace_dir": str(alpha) + "-2/dev"},
+            "TASK_unknown": {"running": True},
+            # What the gateway's run list really reports: `work_dir`, the clone at
+            # first and then the run's worktree beside the clones.
+            "TASK_work": {"running": True, "work_dir": str(alpha / "dev")},
+            "TASK_worktree": {"running": True, "work_dir": str(alpha / ".kirocrew-work" / "TASK_worktree")},
+            "TASK_beta_work": {"running": True, "work_dir": str(beta / ".kirocrew-work" / "TASK_beta_work")},
+            "TASK_empty": {"running": True, "work_dir": ""},
+        }
+        self.assertEqual(set(d.project_runs(runs, alpha)),
+                         {"TASK_dev", "TASK_qa", "TASK_home", "TASK_unknown",
+                          "TASK_work", "TASK_worktree", "TASK_empty"})
+        self.assertEqual(set(d.project_runs(runs, beta)),
+                         {"TASK_beta", "TASK_unknown", "TASK_beta_work", "TASK_empty"})
+        self.assertEqual(d.project_runs({}, alpha), {})
 
 
 if __name__ == "__main__":

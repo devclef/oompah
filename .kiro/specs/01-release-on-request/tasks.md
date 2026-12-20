@@ -24,7 +24,7 @@
   `tools/pr_policy.py`, `oompah_loader.py` or `__version__`. Those are listed
   under `## For the owner` in `requirements.md`.
 
-- [ ] 1. Read and check the `release` block in routing.json
+- [x] 1. Read and check the `release` block in routing.json
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_routing.py`
   - Design: "Overview" (constants only), "R1 A `release` block per project, off by default" > "Reading the block", "`check_routing`"; "Tests" (`ReleaseRouting`)
@@ -35,7 +35,7 @@
     - Tests added in `tests/test_routing.py` class `ReleaseRouting`: `test_no_release_block_is_off`, `test_allowed_false_is_off`, `test_defaults_fill_missing_keys`, `test_check_refuses_release_not_an_object`, `test_check_refuses_unknown_key`, `test_check_refuses_non_bool_flags`, `test_check_refuses_bad_version_file`, `test_check_refuses_bad_pattern`, `test_check_refuses_tag_format_without_one_version`, `test_check_refuses_rollout_with_other_tag_format`, `test_check_refuses_rollout_outside_the_oompah_repo`, `test_check_accepts_rollout_on_the_oompah_repo`.
   - _Requirements: R1.1, R1.2, R1.3, R1.4, R1.5_
 
-- [ ] 2. Print the release line in explain
+- [x] 2. Print the release line in explain
   - Agent: `dev` · Depends on: 1
   - Scope: `oompah_dispatch.py`, `tests/test_routing.py`
   - Design: "R1 A `release` block per project, off by default" > "`explain`"
@@ -46,7 +46,7 @@
     - Tests added in `tests/test_routing.py`: `test_explain_prints_release_off`, `test_explain_prints_release_on` (captured stdout).
   - _Requirements: R1.7_
 
-- [ ] 3. Show a release block in routing.example.json
+- [x] 3. Show a release block in routing.example.json
   - Agent: `dev` · Depends on: 1, 2
   - Scope: `routing.example.json`, `tests/test_routing.py`
   - Design: "R1 A `release` block per project, off by default" > "`routing.example.json`"
@@ -89,7 +89,7 @@
     - Tests added in `tests/test_dispatch.py`: `test_raw_sends_the_raw_accept_header`, `test_ref_returns_none_on_404`, `test_ci_state_with_names_checks_only_those`.
   - _Requirements: R2.3, R2.4, R4.1_
 
-- [ ] 7. Queue release requests in Tick.release
+- [x] 7. Queue release requests in Tick.release
   - Agent: `dev` · Depends on: 1, 5, 6
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "Overview"; "R2 A release request" > "Where it runs", "Claim stays away (R2.7)"
@@ -101,7 +101,7 @@
     - Tests added in `tests/test_release.py` with a recording double: `test_release_off_makes_no_call`, `test_request_by_another_account_is_ignored_once`, `test_only_the_routed_crew_works_the_request`, `test_the_oldest_request_is_worked_and_others_wait_once`, `test_claim_skips_release_requests_when_on`.
   - _Requirements: R1.2, R2.1, R2.5, R2.6, R2.7_
 
-- [ ] 8. Open the bump PR for an accepted request
+- [x] 8. Open the bump PR for an accepted request
   - Agent: `dev` · Depends on: 7
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 A release request" > "Accepting the request"; "R3 The version bump as a pull request" > "GitHub calls, in order"
@@ -151,7 +151,7 @@
     - Tests added in `tests/test_release.py`: `test_failed_release_run_is_rerun_once_then_blocks_with_log`, `test_no_rollout_while_the_run_is_pending_or_failed`, `test_success_without_rollout_closes_the_request`.
   - _Requirements: R5.1, R5.2, R5.3, R5.4, R5.5_
 
-- [ ] 12. Add rollout_routing to set version and sha256
+- [x] 12. Add rollout_routing to set version and sha256
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R6 The rollout PR on the deployment repository" (`rollout_routing`)

@@ -1,4 +1,7 @@
-"""Tests for the pure release version functions in oompah_dispatch."""
+"""Tests for the release functions in oompah_dispatch: the pure version functions
+and rollout_routing, which sets only oompah.version and oompah.sha256."""
+import base64
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -6,6 +9,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import oompah_dispatch as d  # noqa: E402
+
+# RecGH, FakeCrew and make_tick. Imported at load time, by the name `unittest
+# discover -s tests` gives it: a later import could pick up the stand-in module
+# test_loader puts in sys.modules["oompah_dispatch"].
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_dispatch as td  # noqa: E402
 
 PATTERN = r'^__version__ = "([^"]+)"'
 
@@ -129,6 +138,404 @@ class ReleaseTag(unittest.TestCase):
 
     def test_no_placeholder_unchanged(self):
         self.assertEqual(d.release_tag("latest", "1.2.3"), "latest")
+
+
+class RolloutRouting(unittest.TestCase):
+    def test_rollout_routing_changes_only_two_values(self):
+        cfg = {
+            "harnesses": {"local": {}, "kiro": {}},
+            "oompah": {"repo": "example/oompah", "version": "v0.1.0", "sha256": "a" * 64,
+                       "crews": ["crew-one", "crew-two"]},
+            "projects": {"example/app": {"labels": {"dev": "agent:dev"},
+                                         "note": "Grüße, café ✓"}},
+            "defaults": {"harness": "local"},
+        }
+        text = json.dumps(cfg, indent=2)
+
+        out = d.rollout_routing(text, "v0.2.0", "b" * 64)
+
+        self.assertTrue(out.endswith("\n"))
+        got = json.loads(out)
+        self.assertEqual(got["oompah"]["version"], "v0.2.0")
+        self.assertEqual(got["oompah"]["sha256"], "b" * 64)
+        self.assertEqual(got["oompah"]["crews"], ["crew-one", "crew-two"])
+        self.assertEqual(got["oompah"]["repo"], "example/oompah")
+        expected = json.loads(text)
+        expected["oompah"]["version"] = "v0.2.0"
+        expected["oompah"]["sha256"] = "b" * 64
+        self.assertEqual(got, expected)
+        self.assertEqual(list(got), list(cfg))
+        self.assertEqual(list(got["oompah"]), ["repo", "version", "sha256", "crews"])
+        self.assertIn("Grüße, café ✓", out)
+        self.assertNotIn("\\u", out)
+
+    def test_rollout_routing_without_oompah_raises(self):
+        no_oompah = json.dumps({"harnesses": {"local": {}}, "projects": {}}, indent=2)
+        with self.assertRaises(ValueError):
+            d.rollout_routing(no_oompah, "v0.2.0", "b" * 64)
+        not_object = json.dumps({"oompah": "v0.1.0", "projects": {}}, indent=2)
+        with self.assertRaises(ValueError):
+            d.rollout_routing(not_object, "v0.2.0", "b" * 64)
+
+
+REPO = "devclef/relapp"
+PROJECT = {"name": "relapp", "marker": "relapp-dispatch", "role_names": ["dev"]}
+
+
+def rel_issue(n, *labels, login="bot"):
+    return {"number": n, "title": f"Release {n}", "body": "",
+            "labels": [{"name": lbl} for lbl in labels], "user": {"login": login}}
+
+
+def routing(allowed=True, harness=None):
+    project = {"release": {"allowed": True}} if allowed else {}
+    if harness:
+        project["harness"] = harness
+    return {"harnesses": {"local": {}, "other": {}}, "projects": {REPO: project}}
+
+
+class TickRelease(unittest.TestCase):
+    """Tick.release queues the open release requests; claim leaves them alone."""
+
+    def setUp(self):
+        from unittest import mock
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+
+        class LogGH(td.RecGH):
+            """RecGH that also logs reads, and keeps posted comments so a
+            second tick sees the markers the first one wrote."""
+
+            def login(self):
+                self.events.append(("login",))
+                return "bot"
+
+            def comments(self, n):
+                self.events.append(("comments", n))
+                return list(self.comments_by.get(n, []))
+
+            def comment(self, n, body):
+                super().comment(n, body)
+                self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+        self.gh = LogGH()
+        self.tick, _ = td.make_tick(self.gh)
+        self.tick.me = "local"
+        self.worked = []
+        patcher = mock.patch.object(d.Tick, "_release_one",
+                                    lambda tick, issue, rel, prs: self.worked.append(issue["number"]))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def comments_of(self, kind):
+        return [e for e in self.gh.events if e[0] == "comment" and f'"kind": "{kind}"' in e[2]]
+
+    def writes(self):
+        return [e for e in self.gh.events if e[0] not in ("login", "comments")]
+
+    def test_release_off_makes_no_call(self):
+        from unittest import mock
+        self.tick.cfg = routing(allowed=False)
+        self.tick.release([rel_issue(1, "release"), rel_issue(2, "release", login="someone")], [])
+        self.assertEqual(self.gh.events, [])
+        self.assertEqual(self.worked, [])
+
+        # run() calls release right after close_human_merged.
+        order = []
+        tick, _ = td.make_tick(self.gh)
+        tick.crew = td.FakeCrew()
+        tick.standing_down = True  # stop after release: no run starts
+        steps = ("finish_dev_runs", "finish_qa_runs", "merge_ready", "close_human_merged", "release")
+        patches = [mock.patch.object(d, "ensure_clone", lambda *a: None),
+                   mock.patch.object(d, "global_agents_warning", lambda *a: None)]
+        patches += [mock.patch.object(tick, s, lambda *a, s=s: order.append(s)) for s in steps]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        tick.run()
+        self.assertEqual(order, list(steps))
+
+    def test_request_by_another_account_is_ignored_once(self):
+        self.tick.cfg = routing()
+        issues = [rel_issue(5, "release", login="someone")]
+        self.tick.release(issues, [])
+        self.tick.release(issues, [])
+        ignored = self.comments_of("release-ignored")
+        self.assertEqual(len(ignored), 1)
+        self.assertEqual(ignored[0][1], 5)
+        self.assertEqual(self.writes(), ignored)  # no label, no other call
+        self.assertEqual(self.worked, [])
+
+    def test_only_the_routed_crew_works_the_request(self):
+        self.tick.cfg = routing(harness="other")
+        issues = [rel_issue(3, "release"), rel_issue(4, "release", login="someone")]
+        self.tick.release(issues, [])
+        self.assertEqual(self.gh.events, [])
+        self.assertEqual(self.worked, [])
+
+        self.tick.me = "other"
+        self.tick.release(issues, [])
+        self.assertEqual(self.worked, [3])
+        self.assertEqual(len(self.comments_of("release-ignored")), 1)
+
+    def test_the_oldest_request_is_worked_and_others_wait_once(self):
+        self.tick.cfg = routing()
+        issues = [rel_issue(9, "release"), rel_issue(7, "release"), rel_issue(8, "release")]
+        self.tick.release(issues, [])
+        self.tick.release(issues, [])
+        self.assertEqual(self.worked, [7, 7])
+        waits = self.comments_of("release-wait")
+        self.assertEqual(sorted(e[1] for e in waits), [8, 9])
+        self.assertTrue(all("#7" in e[2] for e in waits))
+        self.assertEqual(self.writes(), waits)
+
+        # A blocked oldest request is not worked and still holds the queue.
+        self.worked.clear()
+        self.gh.events.clear()
+        self.gh.comments_by.clear()
+        blocked = [rel_issue(7, "release", "status:blocked"), rel_issue(8, "release")]
+        self.tick.release(blocked, [])
+        self.assertEqual(self.worked, [])
+        waits = self.comments_of("release-wait")
+        self.assertEqual([e[1] for e in waits], [8])
+        self.assertIn("#7", waits[0][2])
+
+    def test_claim_skips_release_requests_when_on(self):
+        from unittest import mock
+        request = rel_issue(11, "release", "agent:dev", "status:ready")
+        with mock.patch.object(d, "checkout_base", lambda *a: None), \
+                mock.patch.object(d, "dev_spec", lambda *a: "s"):
+            self.tick.cfg = routing()
+            self.tick.claim([request], [])
+            self.tick.crew.start.assert_not_called()
+            self.assertEqual(self.gh.has("status", 11), [])
+
+            self.tick.cfg = routing(allowed=False)
+            self.tick.claim([request], [])
+            self.tick.crew.start.assert_called_once()
+            self.assertIn(("status", 11, "status:in-progress", ("status:ready",)), self.gh.events)
+
+
+class ReleaseGH(td.RecGH):
+    """RecGH with the reads _release_one makes held in memory: main's sha, the
+    version file's bytes, existing refs and posted comments. No network."""
+
+    def __init__(self, version_text, refs=(), pulls=()):
+        super().__init__()
+        self.main_sha = "a" * 40
+        self.files = {("oompah_dispatch.py", self.main_sha): version_text.encode()}
+        self.refs = {r: {"ref": f"refs/{r}", "object": {"sha": "b" * 40}} for r in refs}
+        self.pull_list = list(pulls)
+        self.bodies = []  # (method, path, body) of every write
+
+    def login(self):
+        return "bot"
+
+    def call(self, method, path, body=None):
+        self.events.append((method, path))
+        if method != "GET":
+            self.bodies.append((method, path, body))
+        if method == "GET" and path == "/git/ref/heads/main":
+            return {"object": {"sha": self.main_sha}}
+        if method == "POST" and path == "/git/refs":
+            name = body["ref"].removeprefix("refs/")
+            self.refs[name] = {"ref": body["ref"], "object": {"sha": body["sha"]}}
+            self.files[("oompah_dispatch.py", name.removeprefix("heads/"))] = \
+                self.files[("oompah_dispatch.py", body["sha"])]
+            return self.refs[name]
+        if method == "GET" and path.startswith("/contents/oompah_dispatch.py?ref="):
+            ref = path.partition("?ref=")[2]
+            data = self.files[("oompah_dispatch.py", ref)]
+            return {"sha": f"blob-{len(data)}", "content": base64.encodebytes(data).decode()}
+        if method == "PUT" and path == "/contents/oompah_dispatch.py":
+            self.files[("oompah_dispatch.py", body["branch"])] = base64.b64decode(body["content"])
+            return {"commit": {"sha": "c" * 40}}
+        if method == "GET" and path.startswith("/pulls?state=all&head="):
+            head = path.partition("&head=")[2].partition(":")[2]
+            return [p for p in self.pull_list if p["head"]["ref"] == head]
+        if method == "POST" and path == "/pulls":
+            pr = {"number": 40 + len(self.pull_list), "head": {"ref": body["head"]},
+                  "user": {"login": "bot"}}
+            self.pull_list.append(pr)
+            return pr
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def raw(self, path):
+        self.events.append(("raw", path))
+        name, _, ref = path.removeprefix("/contents/").partition("?ref=")
+        return self.files[(name, ref)]
+
+    def ref(self, name):
+        self.events.append(("ref", name))
+        return self.refs.get(name)
+
+    def comments(self, n):
+        return list(self.comments_by.get(n, []))
+
+    def comment(self, n, body):
+        super().comment(n, body)
+        self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+
+class ReleaseOne(unittest.TestCase):
+    """_release_one plans the request and refuses bad ones."""
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        self.rel = d.release_config(routing(), REPO)
+
+    def run_one(self, version_text, labels=(), title="Cut a release", refs=(), pulls=()):
+        gh = ReleaseGH(version_text, refs, pulls)
+        tick, _ = td.make_tick(gh)
+        tick.me = "local"
+        issue = {**rel_issue(20, "release", "status:ready", *labels), "title": title,
+                 "body": "Release v9.9.9 instead"}
+        tick._release_one(issue, self.rel, [])
+        return gh
+
+    def test_refusals_block_with_one_comment(self):
+        one = '__version__ = "1.4.2"\n'
+        cases = {
+            "no match": dict(version_text="X = 1\n"),
+            "two matches": dict(version_text=one + one),
+            "not X.Y.Z": dict(version_text='__version__ = "1.4"\n'),
+            "two bump labels": dict(version_text=one, labels=("release:minor", "release:major")),
+            "bump label and title version": dict(version_text=one, labels=("release:minor",),
+                                                 title="Release v2.0.0"),
+            "title version not greater": dict(version_text=one, title="Release v1.4.2"),
+            "tag exists": dict(version_text=one, refs=("tags/v1.4.3",)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                gh = self.run_one(**kw)
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                self.assertTrue(comments[0][2].startswith("Release refused: "))
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:ready",))])
+                writes = [e for e in gh.events if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+                self.assertEqual(writes, [])
+                if name == "tag exists":
+                    self.assertIn("Tag v1.4.3 already exists.", comments[0][2])
+
+    def test_a_planned_request_with_a_release_marker_reads_nothing(self):
+        gh = ReleaseGH('__version__ = "1.4.2"\n')
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "tag": "v1.4.3"}),
+                               "_trusted": True}]
+        tick, _ = td.make_tick(gh)
+        tick._release_one(rel_issue(20, "release"), self.rel, [])
+        self.assertEqual(gh.events, [])
+
+    def test_accepted_request_opens_branch_commit_and_pr(self):
+        text = '# top\n__version__ = "1.4.2"\nX = 1\n'
+        gh = self.run_one(text, labels=("release:minor",))
+        self.assertEqual(gh.events, [
+            ("GET", "/git/ref/heads/main"),
+            ("raw", f"/contents/oompah_dispatch.py?ref={gh.main_sha}"),
+            ("ref", "tags/v1.5.0"),
+            ("ref", "heads/release/v1.5.0"),
+            ("POST", "/git/refs"),
+            ("GET", "/contents/oompah_dispatch.py?ref=release/v1.5.0"),
+            ("PUT", "/contents/oompah_dispatch.py"),
+            ("GET", "/pulls?state=all&head=devclef:release/v1.5.0"),
+            ("POST", "/pulls"),
+            ("label+", 40, ("release",)),
+            ("comment", 20, gh.events[10][2]),
+            ("status", 20, "status:in-progress", ("status:ready",)),
+        ])
+        ref, put, pull = gh.bodies
+        self.assertEqual(ref[2], {"ref": "refs/heads/release/v1.5.0", "sha": gh.main_sha})
+        self.assertEqual(put[2], {
+            "message": "chore: release v1.5.0",
+            "content": base64.b64encode(b'# top\n__version__ = "1.5.0"\nX = 1\n').decode(),
+            "sha": f"blob-{len(text)}", "branch": "release/v1.5.0"})
+        body = pull[2]
+        self.assertEqual((body["title"], body["head"], body["base"]),
+                         ("Release v1.5.0", "release/v1.5.0", "main"))
+        self.assertEqual(body["body"],
+                         "Bumps the version in oompah_dispatch.py to 1.5.0.\n\nPart of #20")
+        self.assertNotIn("Closes", body["body"])
+        self.assertIsNone(d.closes_issue(body["body"]))
+        comment = gh.events[10][2]
+        self.assertTrue(comment.startswith(
+            "Release v1.5.0: bump PR #40 opened from release/v1.5.0. Merge it when it is green."))
+        marker = d.all_markers(gh.comments_by[20], "release")
+        self.assertEqual(marker, [{"kind": "release", "version": "1.5.0", "tag": "v1.5.0",
+                                   "branch": "release/v1.5.0", "pr": 40, "crew": "local"}])
+
+    def test_bump_pr_by_another_login_blocks_with_one_comment(self):
+        other = {"number": 33, "head": {"ref": "release/v1.4.3"}, "user": {"login": "someone"}}
+        gh = self.run_one('__version__ = "1.4.2"\n', pulls=[other])
+        comments = gh.has("comment", 20)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("PR #33", comments[0][2])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release"), [])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:ready",))])
+        self.assertEqual([b[:2] for b in gh.bodies if b[1] == "/pulls"], [])
+        self.assertEqual(gh.has("label+"), [])
+
+    WRITES = ("POST", "PUT", "PATCH", "DELETE", "comment", "status", "label+", "label-")
+
+    def test_a_second_tick_creates_nothing_again(self):
+        gh = ReleaseGH('__version__ = "1.4.2"\n')
+        tick, _ = td.make_tick(gh)
+        issue = {**rel_issue(20, "release", "status:ready"), "title": "Cut a release"}
+        tick._release_one(issue, self.rel, [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        first = len(gh.events)
+        tick._release_one(issue, self.rel, [])
+        again = [e for e in gh.events[first:] if e[0] in self.WRITES]
+        self.assertEqual(again, [])
+        self.assertEqual(len(gh.pull_list), 1)
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def half_done(self, pulls=()):
+        """Branch release/v1.4.3 made and bumped by an earlier tick, no marker yet."""
+        gh = ReleaseGH('__version__ = "1.4.2"\n', refs=("heads/release/v1.4.3",), pulls=pulls)
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        tick, _ = td.make_tick(gh)
+        tick._release_one({**rel_issue(20, "release", "status:ready"), "title": "Cut a release"},
+                          self.rel, [])
+        return gh, [e for e in gh.events if e[0] in self.WRITES]
+
+    def test_half_done_branch_and_commit_only_add_pr_label_and_marker(self):
+        gh, writes = self.half_done()
+        self.assertEqual([e[:2] for e in writes],
+                         [("POST", "/pulls"), ("label+", 40), ("comment", 20), ("status", 20)])
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def test_half_done_with_own_pr_only_adds_the_marker(self):
+        own = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "bot"}}
+        gh, writes = self.half_done(pulls=[own])
+        self.assertEqual([e[:2] for e in writes], [("comment", 20), ("status", 20)])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release")[0]["pr"], 41)
+
+    def test_issue_text_is_never_used_as_a_command(self):
+        import os
+        import subprocess
+        from unittest import mock
+        shell = "$(rm -rf /); `id`"
+        cases = {"accept": (), "refuse": ("release:minor", "release:major")}
+        for name, labels in cases.items():
+            with self.subTest(name), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError) as run, \
+                    mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as popen, \
+                    mock.patch.object(os, "system", side_effect=AssertionError) as system:
+                gh = ReleaseGH('__version__ = "1.4.2"\n')
+                tick, _ = td.make_tick(gh)
+                issue = {**rel_issue(20, "release", "status:ready", *labels),
+                         "title": f"Release {shell}", "body": f"{shell}\n```\n{shell}\n```"}
+                tick._release_one(issue, self.rel, [])
+                for fake in (run, popen, system):
+                    fake.assert_not_called()
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                self.assertEqual(comments[0][2].startswith("Release refused: "), name == "refuse")
+                sent = json.dumps([b[2] for b in gh.bodies]) + comments[0][2]
+                self.assertNotIn("rm -rf", sent)
+                self.assertNotIn("`id`", sent)
 
 
 if __name__ == "__main__":

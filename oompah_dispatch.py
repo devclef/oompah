@@ -41,10 +41,10 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # ── This Crew ────────────────────────────────────────────────────────────────
 
@@ -81,6 +81,8 @@ TARGETED_CHECKS = ""  # e.g. "`cargo test <filter>`, `npx vitest run <file>`"
 GUIDE = "CLAUDE.md"
 # Task Runner runs this Crew may have in flight, across dev, fix and review.
 MAX_DEV_RUNS = 1
+# Task Runner runs this Crew may have in flight on any one project.
+MAX_RUNS_PER_PROJECT = 1
 # Kill switch for tests and emergencies; the per-item policy decides otherwise.
 AUTO_MERGE = True
 MAX_FIX_ATTEMPTS = 3  # the built-in default for a policy's fix_runs
@@ -120,7 +122,20 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
+L_RELEASE = "release"
 RELEASE_BUMPS = ("patch", "minor", "major")      # release:<bump> labels
+RELEASE_WORKFLOW = "Release"
+RELEASE_KEYS = ("allowed", "version_file", "version_pattern", "tag_format", "auto_after_merge", "rollout")
+RELEASE_DEFAULTS = {
+    "allowed": False,
+    "version_file": "oompah_dispatch.py",
+    "version_pattern": r'^__version__ = "(\d+\.\d+\.\d+)"$',
+    "tag_format": "v{version}",
+    "auto_after_merge": False,
+    "rollout": False,
+}
+ROLLOUT_FILE = "oompah_dispatch.py"
+DEFAULT_RELEASE_REPO = "devclef/oompah"
 
 _MARKER_RE = re.compile("")
 NOTES_START = NOTES_END = WORKTREE_RULE = ""
@@ -198,9 +213,34 @@ def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
     mine = mine or (lambda _item: True)  # items another Crew is running don't hold this one
     by_label = (sum(L_PROGRESS in label_names(i) and mine(i) for i in issues)
                 + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs))
-    by_run = sum(1 for r in runs.values()
-                 if run_state(r) == "running" or str(r.get("status", "")).lower() in ("cancelling", "pausing"))
-    return max(by_label, by_run)
+    return max(by_label, live_runs(runs))
+
+
+def live_runs(runs: dict[str, dict]) -> int:
+    """Runs Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
+    return sum(1 for r in runs.values()
+               if run_state(r) == "running" or str(r.get("status", "")).lower() in ("cancelling", "pausing"))
+
+
+def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
+    """The Task Runner runs that belong to the project whose folder is `home`.
+
+    A run belongs to a project when its `work_dir` is `home` itself or a path under
+    it. Task Runner's run list reports `work_dir`, not the `workspace_dir` that
+    Crew.start sends: first that folder (the project's DEV_CLONE or QA_CLONE), then
+    the run's worktree under `<HOME>/.kirocrew-work/`; all of them are under HOME.
+    `workspace_dir` is read too, in case a Crew release reports it. Paths are
+    compared part by part, so `~/kiro/a-crew-2` is not under `~/kiro/a-crew`. A run
+    that reports neither can't be placed, so it counts for every project: counting it too often only delays a start, while
+    missing it could start one run too many."""
+    root = Path(os.path.normpath(str(home)))
+    kept = {}
+    for task_id, r in runs.items():
+        ws = r.get("work_dir") or r.get("workspace_dir")
+        if not ws or Path(os.path.normpath(os.path.expanduser(str(ws)))).is_relative_to(root):
+            kept[task_id] = r
+    return kept
 
 
 def issue_role(issue: dict) -> str | None:
@@ -1725,6 +1765,10 @@ class Tick:
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    # Shared by every project's Tick in one dispatcher tick: {"total": live Crew runs}.
+    # Set from Task Runner's run list once, then raised by each start, so a later
+    # project sees a slot taken earlier in the same tick.
+    crew_total: dict = field(default_factory=dict)
     pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
 
     def pull(self, n: int) -> dict:
@@ -1791,6 +1835,18 @@ class Tick:
     def active(self, issues: list[dict], prs: list[dict]) -> int:
         return active_runs(issues, prs, self.runs, self._inflight_mine)
 
+    def at_limit(self, issues: list[dict], prs: list[dict]) -> bool:
+        """True when no run may start: this project has MAX_RUNS_PER_PROJECT in flight,
+        or the whole Crew has MAX_DEV_RUNS in flight across all projects."""
+        total = self.crew_total.get("total", live_runs(self.runs))
+        return self.active(issues, prs) >= MAX_RUNS_PER_PROJECT or total >= MAX_DEV_RUNS
+
+    def start_run(self, spec: str, *, agent: str, workspace: Path, name: str) -> str:
+        """Start a Task Runner run. The slot is counted in the tick-wide total before
+        the start, so it stays taken even when the start fails after the run began."""
+        self.crew_total["total"] = self.crew_total.get("total", live_runs(self.runs)) + 1
+        return self.crew.start(spec, agent=agent, workspace=workspace, name=name)
+
     def auto_merge(self, policy: dict) -> bool:
         return AUTO_MERGE and policy["merge"] == "auto"
 
@@ -1843,7 +1899,9 @@ class Tick:
         if not ROLES:
             ROLES = load_roles()
         runs = self.crew.runs()
-        self.runs = runs
+        self.crew_total.setdefault("total", live_runs(runs))
+        # The limits count only this project's runs; finishing looks runs up by id.
+        self.runs = project_runs(runs, HOME)
         open_items = self.gh.issues("open")
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
@@ -1853,6 +1911,7 @@ class Tick:
         self.finish_qa_runs(prs, runs)
         self.merge_ready(prs)
         self.close_human_merged(issues, prs)
+        self.release(issues, prs)
         if self.standing_down or self.stand_down:
             self.say(f"harness `{self.me}` is standing down; no runs started")
             return
@@ -2199,6 +2258,125 @@ class Tick:
                 except RuntimeError as exc:
                     self.say(f"PR #{pr['number']}: could not close its issue: {http_reason(exc)}")
 
+    # Release requests ─ issues labelled `release`, worked one at a time
+    def release(self, issues: list[dict], prs: list[dict]) -> None:
+        """Queue the open release requests this Crew handles. Off (no GitHub call)
+        unless the project's `release` block allows it. Only requests opened by the
+        dispatcher's account count; the oldest is worked, the rest wait."""
+        rel = release_config(self.cfg, REPO)
+        if rel is None:
+            return
+        queue = []
+        for issue in sorted((i for i in issues if L_RELEASE in label_names(i)),
+                            key=lambda i: i["number"]):
+            policy = self.policy(issue)
+            if not self.takes(policy["harness"], policy):
+                continue
+            n = issue["number"]
+            try:
+                if (issue.get("user") or {}).get("login") == self.gh.login():
+                    queue.append(issue)
+                    continue
+                if not all_markers(self.gh.comments(n), "release-ignored"):
+                    self.gh.comment(n, "Ignored: only issues opened by the dispatcher's account "
+                                       "start a release.\n\n" + make_marker({"kind": "release-ignored"}))
+                    self.say(f"#{n}: release request ignored (not opened by the dispatcher)")
+            except RuntimeError as exc:
+                self._release_failed(issue, exc)
+        if not queue:
+            return
+        first, later = queue[0], queue[1:]
+        if L_BLOCKED not in label_names(first):
+            try:
+                self._release_one(first, rel, prs)
+            except RuntimeError as exc:
+                self._release_failed(first, exc)
+        for issue in later:
+            n = issue["number"]
+            try:
+                if not all_markers(self.gh.comments(n), "release-wait"):
+                    self.gh.comment(n, f"Waiting for the release in #{first['number']} to finish.\n\n"
+                                    + make_marker({"kind": "release-wait", "first": first["number"]}))
+                    self.say(f"#{n}: release waits for #{first['number']}")
+            except RuntimeError as exc:
+                self._release_failed(issue, exc)
+
+    def _release_failed(self, issue: dict, exc: RuntimeError) -> None:
+        n = issue["number"]
+        if not self.transient(f"#{n}: release", exc):
+            self.block(n, f"The dispatcher could not work this release: {http_reason(exc)}. Needs a human.",
+                       label_names(issue))
+
+    def _release_one(self, issue: dict, rel: dict, prs: list[dict]) -> None:
+        """Work the oldest release request. Before the `release` marker exists, plan
+        it: read the version file on main's head commit, work out the new version
+        from the labels and title (the body is never read, nothing is run) and
+        refuse with one comment plus status:blocked when the file, the request or
+        an existing tag says no. An accepted request gets branch release/<tag>,
+        the bump commit and the bump PR, each made only when not there yet, then
+        one comment with the `release` marker."""
+        n = issue["number"]
+        if all_markers(self.gh.comments(n), "release"):
+            return None
+        names = label_names(issue)
+        main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
+        path = urllib.parse.quote(rel["version_file"])
+        text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={main_sha}")).decode()
+        current, reason = read_version(text, rel["version_pattern"])
+        if reason is None:
+            version, reason = plan_release(current, names, issue.get("title") or "")
+        if reason is not None:
+            self.block(n, f"Release refused: {reason}", names)
+            return None
+        tag = release_tag(rel["tag_format"], version)
+        if self.gh.ref(f"tags/{tag}") is not None:
+            self.block(n, f"Release refused: Tag {tag} already exists.", names)
+            return None
+        self._open_bump_pr(issue, rel, main_sha, current, version, tag)
+        return None
+
+    def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
+                      version: str, tag: str) -> None:
+        """Branch, bump commit and PR for an accepted request (design R3). Each step
+        looks first, so a tick that stopped halfway creates nothing twice."""
+        n, names = issue["number"], label_names(issue)
+        branch = f"release/{tag}"
+        vfile, pattern = rel["version_file"], rel["version_pattern"]
+        if self.gh.ref(f"heads/{branch}") is None:
+            self.gh.call("POST", self.gh.r("/git/refs"),
+                         {"ref": f"refs/heads/{branch}", "sha": main_sha})
+        path = urllib.parse.quote(vfile)
+        blob = self.gh.call("GET", self.gh.r(f"/contents/{path}?ref={urllib.parse.quote(branch)}"))
+        text = base64.b64decode(blob["content"]).decode()
+        if read_version(text, pattern)[0] == current:
+            new = replace_version(text, pattern, version)
+            self.gh.call("PUT", self.gh.r(f"/contents/{path}"),
+                         {"message": f"chore: release {tag}",
+                          "content": base64.b64encode(new.encode()).decode(),
+                          "sha": blob["sha"], "branch": branch})
+        owner = REPO.split("/", 1)[0]
+        found = self.gh.call("GET", self.gh.r(f"/pulls?state=all&head={owner}:{branch}")) or []
+        me = self.gh.login()
+        foreign = [p for p in found if (p.get("user") or {}).get("login") != me]
+        if foreign:
+            self.block(n, f"Release refused: PR #{foreign[0]['number']} from {branch} was not "
+                          "opened by the dispatcher. It acts only on its own PR.", names)
+            return
+        if found:
+            pr = found[0]["number"]
+        else:
+            pr = self.gh.call("POST", self.gh.r("/pulls"),
+                              {"title": f"Release {tag}", "head": branch, "base": "main",
+                               "body": f"Bumps the version in {vfile} to {version}.\n\nPart of #{n}"}
+                              )["number"]
+            self.gh.add_labels(pr, L_RELEASE)
+        self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "
+                           "Merge it when it is green.\n\n"
+                           + make_marker({"kind": "release", "version": version, "tag": tag,
+                                          "branch": branch, "pr": pr, "crew": self.me}))
+        self.gh.set_status(n, L_PROGRESS, L_READY)
+        self.say(f"#{n}: release {tag} bump PR #{pr}")
+
     def _close_merged_issue(self, pr: dict) -> None:
         """Close the issue a merged PR names with "Closes #n". GitHub's own auto-close
         sometimes never fires, which leaves the issue open in status:in-review and holds
@@ -2223,7 +2401,7 @@ class Tick:
         the cap, because all QA runs share QA_CLONE."""
         if any(L_QA_RUNNING in label_names(p) and self._inflight_mine(p) for p in prs):
             return False
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return False
         for pr in prs:
             names = label_names(pr)
@@ -2321,7 +2499,7 @@ class Tick:
         if self.taken(pr["number"], L_QA_RUNNING, L_QA_PASSED, L_CHANGES, L_BLOCKED):
             return False
         model = self.model_of(policy or self.pr_policy(pr))
-        task_id = self.crew.start(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
+        task_id = self.start_run(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
         self.gh.add_labels(pr["number"], L_QA_RUNNING)
         data = {"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}
@@ -2336,7 +2514,7 @@ class Tick:
     def start_fixes(self, prs: list[dict], issues: list[dict]) -> bool:
         """Start a fix run on one PR with changes requested. Returns True when this tick
         should stop: a run started, or a start failed after the run may have begun."""
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return False
         for pr in prs:
             if L_CHANGES not in label_names(pr):
@@ -2390,7 +2568,7 @@ class Tick:
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
             return
         model = self.model_of(self.policy(issue, pr))
-        task_id = self.crew.start(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
+        task_id = self.start_run(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
                                   workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
@@ -2403,11 +2581,17 @@ class Tick:
     # 6 ─ claim new work
     def claim(self, issues: list[dict], prs: list[dict]) -> None:
         self.note_waiting(issues, prs)
-        if self.active(issues, prs) >= MAX_DEV_RUNS:
+        if self.at_limit(issues, prs):
             return
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
+        # A release request belongs to Tick.release, never to a Task Runner
+        # run, even with an agent:<role> label (R2.7).
+        release_on = release_config(self.cfg, REPO) is not None
+
         def mine(issue: dict) -> bool:
+            if release_on and L_RELEASE in label_names(issue):
+                return False
             policy = self.policy(issue)
             return self.takes(policy["harness"], policy)
 
@@ -2423,7 +2607,7 @@ class Tick:
             if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
                 return
             model = self.model_of(self.policy(issue))
-            task_id = self.crew.start(dev_spec(issue, role), agent=self.agent_for(role, model),
+            task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
             self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
             self.gh.set_status(n, L_PROGRESS, L_READY)
@@ -2543,6 +2727,24 @@ def check_pin(where: str, pin: Any) -> None:
         raise ValueError(f"{where}.repo must be owner/repo")
 
 
+def rollout_routing(text: str, tag: str, sha256: str) -> str:
+    """routing.json text with oompah.version and oompah.sha256 set; every other key and
+    value as it was. Raises ValueError when there is no `oompah` object."""
+    cfg = json.loads(text)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("oompah"), dict):
+        raise ValueError("routing.json has no top-level oompah object")
+    original = json.loads(text)
+    cfg["oompah"]["version"] = tag
+    cfg["oompah"]["sha256"] = sha256
+    new = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    expected = original
+    expected["oompah"]["version"] = tag
+    expected["oompah"]["sha256"] = sha256
+    if json.loads(new) != expected:
+        raise ValueError("rollout changed routing.json beyond oompah.version and oompah.sha256")
+    return new
+
+
 def check_dependabot(where: str, value: Any) -> None:
     """The `dependabot` object under defaults or a project: known keys, each of its type."""
     if not isinstance(value, dict):
@@ -2579,12 +2781,17 @@ def check_routing(cfg: Any) -> dict:
     for name, harness in cfg["harnesses"].items():
         if not isinstance(harness, dict) or not _count(harness.get("max_runs", 1)):
             raise ValueError(f"harnesses.{name} must be an object, with max_runs a whole number")
+        per_project = harness.get("max_runs_per_project", 1)
+        if not _count(per_project) or per_project < 1:
+            raise ValueError(f"harnesses.{name}.max_runs_per_project must be a whole number of at least 1")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():
         if not isinstance(project, dict):
             raise ValueError(f"projects.{repo} must be an object")
         layers.append((f"projects.{repo}", project))
+        if "release" in project:
+            _check_release(f"projects.{repo}.release", project["release"], repo, cfg)
         layers += [(f"projects.{repo}.roles.{r}", v) for r, v in (project.get("roles") or {}).items()
                    if isinstance(project.get("roles"), dict)]
     tops = [("defaults", defaults)] + [(f"projects.{repo}", p) for repo, p in cfg["projects"].items()]
@@ -2614,6 +2821,60 @@ def check_routing(cfg: Any) -> dict:
             if not any(accepts_model(cfg, h, model) for h in known):
                 raise ValueError(f"{path} names model {model!r}, which no harness accepts")
     return cfg
+
+
+def release_config(cfg: dict | None, repo: str) -> dict | None:
+    """The project's `release` block with defaults filled in, or None when the
+    project has no block or its `allowed` is not true."""
+    project = ((cfg or {}).get("projects") or {}).get(repo) if isinstance(cfg, dict) else None
+    block = project.get("release") if isinstance(project, dict) else None
+    if not isinstance(block, dict) or block.get("allowed") is not True:
+        return None
+    return {**RELEASE_DEFAULTS, **block}
+
+
+def release_line(cfg: dict, repo: str) -> str:
+    """The `release:` line `explain` prints for this project."""
+    release = release_config(cfg, repo)
+    if release is None:
+        return "release: off"
+    return (f"release: on (version in {release['version_file']}, tag {release['tag_format']}, "
+            f"tag after merge: {'yes' if release['auto_after_merge'] is True else 'no'}, "
+            f"rollout: {'yes' if release['rollout'] is True else 'no'})")
+
+
+def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
+    """Every key of a project's `release` block has the type and shape it is read as."""
+    if not isinstance(release, dict):
+        raise ValueError(f"{where} must be an object")
+    for key in release:
+        if key not in RELEASE_KEYS:
+            raise ValueError(f"{where}.{key} is not a release key")
+    for key in ("allowed", "auto_after_merge", "rollout"):
+        if key in release and not isinstance(release[key], bool):
+            raise ValueError(f"{where}.{key} must be true or false")
+    if "version_file" in release:
+        v = release["version_file"]
+        if not isinstance(v, str) or not v or v.startswith("/") or ".." in PurePosixPath(v).parts:
+            raise ValueError(f"{where}.version_file must be a path inside the repository")
+    if "version_pattern" in release:
+        v = release["version_pattern"]
+        try:
+            ok = isinstance(v, str) and re.compile(v, re.M).groups == 1
+        except re.error:
+            ok = False
+        if not ok:
+            raise ValueError(f"{where}.version_pattern must be a regex with exactly one group")
+    if "tag_format" in release:
+        v = release["tag_format"]
+        if (not isinstance(v, str) or v.count("{version}") != 1
+                or not re.fullmatch(r"[A-Za-z0-9._/-]*", v.replace("{version}", ""))):
+            raise ValueError(f"{where}.tag_format must contain {{version}} once")
+    if release.get("rollout") is True:
+        if release.get("tag_format", RELEASE_DEFAULTS["tag_format"]) != "v{version}":
+            raise ValueError(f"{where}.rollout needs tag_format v{{version}}")
+        if repo != ((cfg.get("oompah") or {}).get("repo") or DEFAULT_RELEASE_REPO):
+            raise ValueError(f"{where}.rollout is only for the oompah release repository")
 
 
 def _count(value: Any) -> bool:
@@ -2718,7 +2979,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
 # ── Crew entry point ─────────────────────────────────────────────────────────
 
 def run(ctx: Any) -> None:
-    global MAX_DEV_RUNS
+    global MAX_DEV_RUNS, MAX_RUNS_PER_PROJECT
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
         raise RuntimeError(f"{TOKEN_ENV} is not set; approve the secret grant on the Schedule page")
@@ -2729,6 +2990,7 @@ def run(ctx: Any) -> None:
     if me not in (cfg.get("harnesses") or {}):
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")
     MAX_DEV_RUNS = int((cfg["harnesses"][me] or {}).get("max_runs", 1))
+    MAX_RUNS_PER_PROJECT = int((cfg["harnesses"][me] or {}).get("max_runs_per_project", 1))
     state, now = read_state(), _now()
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
@@ -2739,6 +3001,13 @@ def run(ctx: Any) -> None:
         # heartbeat on their next tick; start work only from the tick after.
         log.append(f"`{me}` was silent; heartbeat sent, starting work from the next tick")
     failed: list[str] = []
+    # One count of live Crew runs for the whole tick, shared by every project's Tick and
+    # raised by each start, so two projects can't both take the last slot.
+    budget: dict = {}
+    try:
+        budget["total"] = live_runs(Crew(ctx).runs())
+    except Exception:  # noqa: BLE001 - the first project's Tick counts them instead
+        pass
     try:
         for repo, project in cfg["projects"].items():
             if project.get("enabled") is False:
@@ -2746,7 +3015,7 @@ def run(ctx: Any) -> None:
             activate(repo, project)
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, cfg=cfg, health=health,
-                        standing_down=standing_down or waiting_a_tick)
+                        standing_down=standing_down or waiting_a_tick, crew_total=budget)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -2823,6 +3092,15 @@ def _explain(argv: list[str]) -> int:
     to = policy["fallback"].get("to") or []
     print("if down: " + (f"after {policy['fallback'].get('after_minutes')} min -> {', '.join(to)}"
                         if to else "wait and tell the owner"))
+    bot = dependabot_settings(cfg, argv[1])
+    print("dependabot: " + (
+        f"merge {bot['merge']}, fix {bot['fix']}, authors {', '.join(bot['authors'])}, "
+        f"major {'yes' if bot['major'] is True else 'no'}" if bot is not None else "off"))
+    print("limits:  " + "; ".join(
+        f"{name}: max_runs {harness.get('max_runs', 1)}, "
+        f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"
+        for name, harness in cfg["harnesses"].items()))
+    print(release_line(cfg, argv[1]))
     return 0
 
 

@@ -9,6 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# `python3 -m unittest tests.test_routing` runs from the repo root, where the
+# shared helpers in test_dispatch are not on the path; discover adds tests/ itself.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
@@ -552,6 +555,7 @@ class Review(Base):
     def test_no_review_pr_is_seen_through_by_the_work_harness(self):
         routing = cfg(roles={"spec-author": {"harness": "kiro", "review": False}})
         d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
+        self.addCleanup(d.activate, REPO, PROJECT)
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
         local_gh, kiro_gh = RecGH(), RecGH()
         local_gh.pr_role = kiro_gh.pr_role = "spec-author"  # issue #101 is a spec-author ticket
@@ -647,6 +651,16 @@ class RoutingFile(unittest.TestCase):
                 d.check_routing(cfg(**bad))
         with self.assertRaises(ValueError):
             d.check_routing({**cfg(), "harnesses": {"local": {"max_runs": "2"}}})
+
+    def test_check_refuses_a_bad_max_runs_per_project(self):
+        for bad in ("2", 0, 1.5, True):
+            routing = cfg()
+            routing["harnesses"]["local"] = {"max_runs_per_project": bad}
+            with self.assertRaisesRegex(ValueError, r"harnesses\.local\.max_runs_per_project", msg=bad):
+                d.check_routing(routing)
+        routing = cfg()
+        routing["harnesses"]["local"] = {"max_runs": 3, "max_runs_per_project": 2}
+        self.assertIs(d.check_routing(routing), routing)
 
     def test_a_bad_or_unreadable_file_uses_the_last_good_copy(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "BASE", Path(tmp)), \
@@ -877,6 +891,13 @@ class ModelCheckAndExplain(unittest.TestCase):
         self.assertIn("claude on sonnet (1 fix runs)", text)
         self.assertIn("review:  by claude on opus", text)
 
+    def test_explain_prints_both_run_limits_for_each_harness(self):
+        routing = self.routing()
+        routing["harnesses"]["claude"].update(max_runs=3, max_runs_per_project=2)
+        text = self.run_explain(routing)
+        self.assertIn("claude: max_runs 3, max_runs_per_project 2", text)
+        self.assertIn("local: max_runs 1, max_runs_per_project 1", text)
+
 
 class SyncLabels(unittest.TestCase):
     def test_one_model_label_per_accepted_model(self):
@@ -918,6 +939,153 @@ class Pin(unittest.TestCase):
         self.assertIn(f"oompah {d.__version__}", body)
         self.assertIn(f'"version": "{d.__version__}"', body)
         self.assertIn("kiro", d.parse_health([{"body": body, "_trusted": True, "updated_at": "2026-12-20T10:00:00Z"}]))
+
+
+class ReleaseRouting(unittest.TestCase):
+    """A project's `release` block: read by release_config, checked by check_routing."""
+
+    def routing(self, release=None, repo=REPO, pin_repo=None):
+        """A fresh minimal routing dict; `release` (if given) goes under projects.<repo>.release."""
+        project = dict(PROJECT)
+        if release is not None:
+            project["release"] = release
+        out = {"harnesses": {"local": {}, "kiro": {}, "claude": {}}, "defaults": {}, "projects": {repo: project}}
+        if pin_repo:
+            out["oompah"] = {"version": "v0.2.0", "sha256": "a" * 64, "repo": pin_repo}
+        return out
+
+    def refused(self, cfg, prefix):
+        with self.assertRaises(ValueError) as ctx:
+            d.check_routing(cfg)
+        self.assertTrue(str(ctx.exception).startswith(prefix), str(ctx.exception))
+
+    def test_no_release_block_is_off(self):
+        cfg = self.routing()
+        self.assertIsNone(d.release_config(cfg, REPO))
+        self.assertIsNone(d.release_config(cfg, "devclef/unknown"))
+        self.assertIsNone(d.release_config(None, REPO))
+        d.check_routing(cfg)
+
+    def test_allowed_false_is_off(self):
+        self.assertIsNone(d.release_config(self.routing({"allowed": False}), REPO))
+        self.assertIsNone(d.release_config(self.routing({"version_file": "x.py"}), REPO))
+
+    def test_defaults_fill_missing_keys(self):
+        cfg = self.routing({"allowed": True, "version_file": "pkg/version.py"})
+        d.check_routing(cfg)
+        self.assertEqual(d.release_config(cfg, REPO),
+                         {**d.RELEASE_DEFAULTS, "allowed": True, "version_file": "pkg/version.py"})
+
+    def test_check_refuses_release_not_an_object(self):
+        for bad in ("yes", True, ["allowed"]):
+            with self.subTest(bad=bad):
+                self.refused(self.routing(bad), f"projects.{REPO}.release must be an object")
+
+    def test_check_refuses_unknown_key(self):
+        self.refused(self.routing({"allowed": True, "bump": "minor"}), f"projects.{REPO}.release.bump")
+
+    def test_check_refuses_non_bool_flags(self):
+        for key in ("allowed", "auto_after_merge", "rollout"):
+            with self.subTest(key=key):
+                self.refused(self.routing({key: "true"}), f"projects.{REPO}.release.{key}")
+
+    def test_check_refuses_bad_version_file(self):
+        for bad in ("", "/abs", "a/../b", 3):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"version_file": bad}), f"projects.{REPO}.release.version_file")
+
+    def test_check_refuses_bad_pattern(self):
+        for bad in ("(unclosed", r"^\d+$", r"^(\d+)\.(\d+)$", None):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"version_pattern": bad}), f"projects.{REPO}.release.version_pattern")
+
+    def test_check_refuses_tag_format_without_one_version(self):
+        for bad in ("release", "{version}-{version}", "v {version}", 1):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"tag_format": bad}), f"projects.{REPO}.release.tag_format")
+        d.check_routing(self.routing({"tag_format": "release/{version}"}))
+
+    def test_check_refuses_rollout_with_other_tag_format(self):
+        self.refused(self.routing({"rollout": True, "tag_format": "release-{version}"}, repo=d.DEFAULT_RELEASE_REPO),
+                     f"projects.{d.DEFAULT_RELEASE_REPO}.release.rollout")
+
+    def test_check_refuses_rollout_outside_the_oompah_repo(self):
+        self.refused(self.routing({"rollout": True}), f"projects.{REPO}.release.rollout")
+        self.refused(self.routing({"rollout": True}, repo=d.DEFAULT_RELEASE_REPO, pin_repo="me/fork"),
+                     f"projects.{d.DEFAULT_RELEASE_REPO}.release.rollout")
+
+    def test_check_accepts_rollout_on_the_oompah_repo(self):
+        d.check_routing(self.routing({"allowed": True, "rollout": True}, repo=d.DEFAULT_RELEASE_REPO))
+        d.check_routing(self.routing({"allowed": True, "rollout": True}, repo="me/fork", pin_repo="me/fork"))
+        d.check_routing(self.routing({"rollout": False}))
+
+    def test_example_release_block_is_valid_and_off(self):
+        example = json.loads(json.dumps(ROUTING))
+        blocks = {repo: p["release"] for repo, p in example["projects"].items() if "release" in p}
+        self.assertTrue(blocks, "routing.example.json shows no release block")
+        d.check_routing(example)
+        for repo, block in blocks.items():
+            with self.subTest(repo=repo):
+                self.assertLessEqual(set(block), set(d.RELEASE_KEYS))
+                self.assertIs(block["allowed"], False)
+                self.assertIsNone(d.release_config(example, repo))
+
+    def test_example_routing_file_has_release_off(self):
+        import contextlib
+        import io
+        path = Path(__file__).resolve().parents[1] / "routing.example.json"
+        example = json.loads(json.dumps(ROUTING))
+        self.assertEqual(example["projects"]["your-org/your-repo"]["release"],
+                         {"allowed": False, "version_file": "oompah_dispatch.py", "tag_format": "v{version}"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = d.main(["check", str(path)])
+        self.assertEqual(code, 0)
+        self.assertIn("routing.example.json: OK", out.getvalue())
+        self.assertIsNone(d.release_config(example, "your-org/your-repo"))
+
+    def test_release_line(self):
+        self.assertEqual(d.release_line(self.routing(), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": False}), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": True}), "devclef/unknown"), "release: off")
+        self.assertEqual(
+            d.release_line(self.routing({"allowed": True}), REPO),
+            "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: no)")
+        custom = self.routing({"allowed": True, "version_file": "pkg/version.py", "tag_format": "release-{version}",
+                               "auto_after_merge": True, "rollout": True})
+        self.assertEqual(
+            d.release_line(custom, REPO),
+            "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: yes)")
+
+    def explain_lines(self, routing):
+        """Run explain for REPO/dev on its own routing.json; return the stdout lines."""
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(routing))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = d._explain([str(path), REPO, "dev"])
+        self.assertEqual(code, 0)
+        return out.getvalue().splitlines()
+
+    def test_explain_prints_release_off(self):
+        cases = {"no block": self.routing(),
+                 "allowed false": self.routing({"allowed": False}),
+                 "repo not in projects": self.routing({"allowed": True}, repo="devclef/other-fake")}
+        for name, routing in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.explain_lines(routing)[-1], "release: off")
+
+    def test_explain_prints_release_on(self):
+        routing = self.routing({"allowed": True, "version_file": "pkg/version.py",
+                                "tag_format": "release-{version}", "auto_after_merge": True})
+        lines = self.explain_lines(routing)
+        want = "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: no)"
+        self.assertEqual(lines[-1], want)
+        limits = next(i for i, line in enumerate(lines) if line.startswith("limits:"))
+        self.assertGreater(lines.index(want), limits)
 
 
 if __name__ == "__main__":

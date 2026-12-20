@@ -92,6 +92,11 @@ Per-harness model: `harnesses.<name>.model` is written into the role agents
 installed on that Crew (`install-agents`, below). `null` leaves the harness's own
 default.
 
+Run limits: `harnesses.<name>.max_runs_per_project` (a whole number, at least 1,
+default 1) caps the dev, fix and QA runs that Crew has in flight for one project.
+`harnesses.<name>.max_runs` (default 1) caps the Crew's total across all enabled
+projects. A run starts only when both allow it. `explain` prints both.
+
 Models in more detail: a harness may list the models it accepts in `models`
 (no list: any). Each accepted model gets its own agent, named
 `<project>-<role>--<model>`. An escalation step may set `model` to run a stronger
@@ -200,7 +205,15 @@ publishes the file and its checksum.
    named `CI OK` (or name yours in `required_checks`), in a workflow named
    `CI` (or `ci_workflow`).
 4. Add it under `projects` in `routing.json`. Useful keys: `name`,
-   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`.
+   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`,
+   `release`.
+   - `projects.<repo>.release` is off unless it has `"allowed": true`. Keys
+     and defaults: `allowed` (`false`), `version_file` (`oompah_dispatch.py`),
+     `version_pattern` (`^__version__ = "(\d+\.\d+\.\d+)"$`, one group),
+     `tag_format` (`v{version}`), `auto_after_merge` (`false`), `rollout`
+     (`false`). `tag_format` must contain exactly one `{version}`. `rollout`
+     needs `tag_format` `v{version}` and works only on the oompah repo
+     (`oompah.repo`, default `devclef/oompah`). Any other key is refused.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

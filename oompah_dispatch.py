@@ -490,6 +490,28 @@ def read_agents_json(path: Path | None = None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def fix_role_for(files: list[str], agents: dict) -> tuple[str | None, str]:
+    """The one role that may fix a Dependabot PR from its changed files, and the
+    reason when there is none.
+
+    `agents` is .github/agents.json. A file on the owner-only list means no fix
+    run at all, even when a role owns it (R7.3). Otherwise every file must be
+    inside one role's own paths; `shared` is deliberately ignored, because a
+    bump touching a shared path has no single role to fix it.
+    """
+    roles = agents.get("roles") if isinstance(agents, dict) else None
+    if not isinstance(agents, dict) or not agents or not isinstance(roles, dict) or not roles:
+        return None, "no-role"
+    if any(path_matches(f, OWNER_ONLY_PATHS + list(agents.get("owner_only") or [])) for f in files):
+        return None, "owner-only"
+    matching = [r for r, paths in roles.items()
+                if isinstance(paths, list)
+                and all(path_matches(f, [p for p in paths if isinstance(p, str)]) for f in files)]
+    if len(matching) == 1:
+        return matching[0], ""
+    return None, "no-role"
+
+
 def owned_paths(role: str, agents_json: Path | None = None) -> list[str]:
     """The paths `role` may change, from .github/agents.json (role paths, then shared).
     The dispatcher's dev clone is synced to origin/main every tick, so its copy is
@@ -1634,6 +1656,9 @@ class GitHub:
 
     def pr_commits(self, n: int) -> list[dict]:
         return self.list(self.r(f"/pulls/{n}/commits"))
+
+    def pr_files(self, n: int) -> list[str]:
+        return [f["filename"] for f in self.list(self.r(f"/pulls/{n}/files"))]
 
     def comments(self, number: int) -> list[dict]:
         me = self.login()

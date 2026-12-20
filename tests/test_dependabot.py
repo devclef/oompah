@@ -1,4 +1,5 @@
 """Dependabot routing keys: how a project's settings are read."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -144,6 +145,13 @@ class CheckRouting(unittest.TestCase):
         cfg = self.cfg(defaults={"dependabot": {"merge": "on"}}, project={"harness": "nowhere"})
         with self.assertRaisesRegex(ValueError, "unknown harness"):
             d.check_routing(cfg)
+
+    def test_example_file_passes(self):
+        path = Path(__file__).resolve().parents[1] / "routing.example.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(d.check_routing(cfg), cfg)
+        self.assertEqual(d.dependabot_settings(cfg, "your-org/your-repo"),
+                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False})
 
 
 if __name__ == "__main__":

@@ -126,7 +126,7 @@
     - Tests added in `tests/test_release.py`: `test_bump_pr_green_is_announced_once_per_head`, `test_bump_pr_closed_unmerged_blocks`, `test_merge_one_never_merges_a_release_branch`.
   - _Requirements: R3.4, R3.6, R6.4_
 
-- [ ] 10. Tag the merge commit only when it is on main and green
+- [x] 10. Tag the merge commit only when it is on main and green
   - Agent: `dev` · Depends on: 9
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R4 The tag"

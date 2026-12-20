@@ -1,4 +1,4 @@
-"""agent-loop dispatcher: a Kiro Crew script cron that runs the agent loop.
+"""oompah dispatcher: a Kiro Crew script cron that runs the agent loop.
 
 The same script runs on every Crew (one Crew per agent harness). Each Crew
 knows its own name (``local``, ``kiro``, ``claude``, ...) and acts only on the
@@ -22,7 +22,7 @@ Self-contained by design: Crew pins a granted script's body, so it must not
 import project code. Everything that changes over time (which harness does
 what, escalation, fallback, the project list) is in routing.json, which is read
 from the control repository's main branch on every tick. Install with:
-    python3 agent_loop_dispatch.py install
+    python3 oompah_dispatch.py install
 State lives on GitHub (labels plus hidden marker comments), so a restart or a
 lost tick never loses work, and a different Crew can pick an item up.
 """
@@ -46,11 +46,11 @@ from typing import Any, Callable
 
 # ── This Crew ────────────────────────────────────────────────────────────────
 
-TOKEN_ENV = "AGENT_LOOP_GITHUB_TOKEN"
+TOKEN_ENV = "OOMPAH_GITHUB_TOKEN"
 # The repository that holds routing.json (and the heartbeat issue).
-CONTROL_REPO = os.environ.get("AGENT_LOOP_CONTROL_REPO", "devclef/agent-loop")
+CONTROL_REPO = os.environ.get("OOMPAH_CONTROL_REPO", "devclef/oompah")
 ROUTING_PATH = "routing.json"
-BASE = Path(os.environ.get("AGENT_LOOP_HOME", Path.home() / "kiro" / "agent-loop"))
+BASE = Path(os.environ.get("OOMPAH_HOME", Path.home() / "kiro" / "oompah"))
 CREW_FILE = BASE / "crew"  # one line: this Crew's harness name
 ROUTING_CACHE = BASE / "routing.cache.json"
 STATE_FILE = BASE / "state.json"
@@ -86,8 +86,13 @@ MAX_RUN_RETRIES = 2
 TRANSIENT_RUN_ERRORS = ("Failed to decompose spec into tasks",)
 # A failed run whose error holds one of these means the harness itself is out of
 # credits or over its limit. The item is queued again and this Crew stands down.
-UNAVAILABLE_ERRORS = ("rate limit", "usage limit", "quota", "out of credits",
-                      "insufficient credit", "credit balance", "429")
+UNAVAILABLE_RE = re.compile(
+    r"usage limit|rate limit (?:reached|exceeded|hit)|rate[- ]limited|quota (?:exceeded|exhausted)"
+    r"|out of credits|insufficient credits?|credit balance is too low|no credits (?:left|remaining)"
+    r"|too many requests", re.I)
+# A ticket is queued again this many times for an unavailable harness before the
+# failure is treated as the ticket's own.
+MAX_UNAVAILABLE_REQUEUES = 3
 COOLDOWN = timedelta(minutes=60)
 HEARTBEAT_EVERY = timedelta(minutes=4)
 HEARTBEAT_STALE = timedelta(minutes=10)
@@ -95,7 +100,7 @@ CI_CHECK = "CI OK"  # the gate job of ci.yml, which needs every other CI job
 REQUIRED_CHECKS: tuple[str, ...] = ("CI OK", "policy")
 # Text of the size error in pr_policy.evaluate; only a human can split a ticket.
 POLICY_SIZE_ERROR = "changed lines is over the"
-MARKER = "agent-loop"
+MARKER = "oompah"
 MAX_ANNOTATIONS = 30
 CI_WORKFLOW = "CI"  # the workflow name in ci.yml; its jobs hold the real failure logs
 LOG_TAIL_LINES = 60
@@ -134,9 +139,9 @@ def activate(repo: str, project: dict | None = None) -> None:
     REQUIRED_CHECKS = tuple(p.get("required_checks") or ("CI OK", "policy"))
     CI_CHECK = str(p.get("ci_check") or REQUIRED_CHECKS[0])
     CI_WORKFLOW = str(p.get("ci_workflow") or "CI")
-    MARKER = str(p.get("marker") or "agent-loop")
+    MARKER = str(p.get("marker") or "oompah")
     _MARKER_RE = re.compile(r"<!--\s*" + re.escape(MARKER) + r"\s+(\{.*?\})\s*-->", re.S)
-    notes = str(p.get("notes_marker") or "agent-loop-notes")
+    notes = str(p.get("notes_marker") or "oompah-notes")
     NOTES_START, NOTES_END = f"<!-- {notes} -->", f"<!-- /{notes} -->"
     # The Task Runner plans in the dispatcher's clone before it creates the run's
     # worktree, so the planner tends to write that clone's path into each step as
@@ -808,6 +813,32 @@ def fix_attempts(comments: list[dict]) -> int:
     return sum(1 for t in started if t not in empty)
 
 
+def fix_attempts_by(comments: list[dict]) -> dict[str, int]:
+    """fix_attempts, split by the harness each fix run was for: the marker's `tier`
+    (the harness the policy named), else its `crew`, else the local one. A run a
+    fallback Crew made for a harness that was down counts for that harness."""
+    started, empty = [], set()
+    for c in comments:
+        if not c.get("_trusted"):
+            continue
+        for m in _MARKER_RE.finditer(c.get("body") or ""):
+            try:
+                data = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if data.get("kind") == "fix-reset":
+                started = []
+            elif data.get("kind") == "dev" and data.get("fix") is True:
+                started.append((data.get("task_id"), data.get("tier") or data.get("crew") or LEGACY_CREW))
+            elif data.get("kind") == "dev-result" and data.get("commits") is False:
+                empty.add(data.get("task_id"))
+    out: dict[str, int] = {}
+    for task_id, harness in started:
+        if task_id not in empty:
+            out[harness] = out.get(harness, 0) + 1
+    return out
+
+
 def transient_run_failure(run: dict | None) -> bool:
     """True when the run failed inside the Task Runner (not in the agent's work), so a
     fresh run of the same spec is likely to go through."""
@@ -998,14 +1029,15 @@ def tiers(policy: dict) -> list[tuple[str, int]]:
     return out
 
 
-def fix_route(policy: dict, attempts: int) -> tuple[str, int, bool]:
-    """Who runs fix run number `attempts` + 1: (harness, tier index, used up).
-    Used up means every tier has spent its runs; the last tier's Crew then asks a human."""
-    spent = 0
+def fix_route(policy: dict, used: dict[str, int]) -> tuple[str, int, bool]:
+    """Who runs the next fix run: (harness, tier index, used up). `used` is
+    fix_attempts_by: the fix runs each harness has had. The first harness in the chain
+    with runs left takes it, so a harness a label brings in gets its full share
+    whatever was tried before. Used up means every tier has spent its runs; the last
+    tier's Crew then asks a human."""
     chain = tiers(policy)
     for index, (name, runs) in enumerate(chain):
-        spent += runs
-        if attempts < spent:
+        if used.get(name, 0) < runs:
             return name, index, False
     return chain[-1][0], len(chain) - 1, True
 
@@ -1041,9 +1073,13 @@ def harness_unavailable(run: dict | None) -> bool:
     """True when a failed run says the harness is out of credits or over its limit."""
     if not run:
         return False
+    # Only what the Task Runner itself reports: the run error and the error of the step
+    # that failed. An agent's own output (a failing test about a rate limiter, a line
+    # number with 429 in it) is in `result`, which is never read here.
     steps = [s for s in (run.get("task_details") or []) if isinstance(s, dict)]
-    text = " ".join([str(run.get("error") or "")] + [str(s.get("error") or "") for s in steps]).lower()
-    return any(t in text for t in UNAVAILABLE_ERRORS)
+    failed = next((s for s in reversed(steps) if str(s.get("status", "")).lower() == "failed"), None)
+    text = str(run.get("error") or "") + "\n" + str((failed or {}).get("error") or "")
+    return bool(UNAVAILABLE_RE.search(text))
 
 
 def rejoining(beat: dict | None, now: datetime) -> bool:
@@ -1061,14 +1097,16 @@ def parse_health(comments: list[dict]) -> dict[str, dict]:
     for c in comments:
         if not c.get("_trusted"):
             continue
-        m = re.search(r"<!--\s*agent-loop-heartbeat\s+(\{.*?\})\s*-->", c.get("body") or "", re.S)
+        m = re.search(r"<!--\s*oompah-heartbeat\s+(\{.*?\})\s*-->", c.get("body") or "", re.S)
         if not m:
             continue
         try:
             data = json.loads(m.group(1))
         except ValueError:
             continue
-        at = parse_github_time(data.get("at"))
+        # GitHub's own time of the last write, so a Crew whose clock is off is not
+        # judged by it; the time in the body is only a fallback.
+        at = parse_github_time(c.get("updated_at")) or parse_github_time(data.get("at"))
         if not data.get("crew") or at is None:
             continue
         out[data["crew"]] = {"at": at, "down_until": parse_github_time(data.get("down_until")),
@@ -1084,7 +1122,7 @@ def heartbeat_body(crew: str, now: datetime, down_until: datetime | None) -> str
         data["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
         state = f"standing down until {data['down_until']} (out of credits or over its limit)"
     return (f"Crew `{crew}`: {state}. Last tick {stamp}.\n\n"
-            f"<!-- agent-loop-heartbeat {json.dumps(data, sort_keys=True)} -->")
+            f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
 
 def render_agent(spec_text: str, role: str, model: str | None) -> str:
@@ -1141,7 +1179,7 @@ class GitHub:
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "agent-loop-dispatcher",
+            "User-Agent": "oompah-dispatcher",
         }
 
     def text(self, path: str) -> str:
@@ -1341,12 +1379,12 @@ def global_agents_warning(clone: Path, token: str, model: str | None = None) -> 
         git(clone, "fetch", "origin", "main", token=token)
         git(clone, "checkout", "-q", "origin/main", "--", ".github/agents.json", ".kiro/agents")
         stale = stale_agents(clone, model)
-    except (RuntimeError, OSError, ValueError) as exc:
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
         return f"global-agents check skipped: {exc}"
     if not stale:
         return None
     return (f"global agents need refreshing ({', '.join(stale)}). Crew lets only the operator "
-            "write them: run `python3 ~/.kiro/crew/crons/agent_loop_dispatch.py install-agents` "
+            "write them: run `python3 ~/.kiro/crew/crons/oompah_dispatch.py install-agents` "
             "from a terminal outside Crew's sandbox (e.g. kubectl exec).")
 
 
@@ -1457,7 +1495,14 @@ class Tick:
         return resolve_policy(self.cfg, REPO, role, labels)
 
     def pr_policy(self, pr: dict) -> dict:
-        return self.policy(self.issue_map.get(closes_issue(pr.get("body")) or -1), pr)
+        n = closes_issue(pr.get("body"))
+        if n is not None and n not in self.issue_map:
+            # Not among the open issues (closed by hand, say): its labels still decide.
+            try:
+                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
+            except RuntimeError:
+                self.issue_map[n] = {}
+        return self.policy(self.issue_map.get(n if n is not None else -1) or None, pr)
 
     def takes(self, harness: str, policy: dict) -> bool:
         """True when this Crew is the one that handles work routed to `harness` now."""
@@ -1559,6 +1604,8 @@ class Tick:
                 continue
             self.owned[issue["number"]] = marker.get("crew") or LEGACY_CREW
             if not self.is_mine(marker):
+                if self._speaks():
+                    self.note_stranded(issue["number"], self.owned[issue["number"]], self.policy(issue))
                 continue  # another Crew's run; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
             state = run_state(run)
@@ -1568,8 +1615,8 @@ class Tick:
             problem = resumed_agent_problem(run, resumed, agent_name(role))
             if state == "failed" and not problem and only_noop_review_failures(run):
                 state = "passed"  # nothing to change is not a failure; the branch holds the work
-            if state == "failed" and not problem and harness_unavailable(run):
-                self._requeue_unavailable(issue, marker, run, prs)
+            if (state == "failed" and not problem and harness_unavailable(run)
+                    and self._requeue_unavailable(issue, marker, run, prs)):
                 continue
             if state == "failed" and not problem and self._retry_transient_run(issue, marker, run, prs):
                 continue
@@ -1690,19 +1737,25 @@ class Tick:
             self.gh.comment(n, body)
             self.gh.set_status(n, L_READY, L_PROGRESS)
 
-    def _requeue_unavailable(self, issue: dict, marker: dict, run: dict | None, prs: list[dict]) -> None:
+    def _requeue_unavailable(self, issue: dict, marker: dict, run: dict | None, prs: list[dict]) -> bool:
         """The harness ran out of credits or hit its limit mid-run. That says nothing
         about the ticket: queue it again and stand this Crew down, so the ticket's
-        fallback (or a later tick, once the cooldown is over) picks it up."""
+        fallback (or a later tick, once the cooldown is over) picks it up. Returns False
+        once the ticket has been queued again MAX_UNAVAILABLE_REQUEUES times: the
+        failure is then handled as the ticket's own, so it cannot loop for ever."""
         n = issue["number"]
+        if len(all_markers(self.gh.comments(n), "unavailable")) >= MAX_UNAVAILABLE_REQUEUES:
+            return False
         reason = run_failure_reason(run, 600)
         self._requeue(issue, marker, prs,
                       f"Run `{marker['task_id']}` stopped because harness `{self.me}` is out of "
                       "credits or over its limit. It is queued again and does not count as an "
-                      f"attempt.\n\n````text\n{reason}\n````")
+                      f"attempt.\n\n````text\n{reason}\n````\n\n"
+                      + make_marker({"kind": "unavailable", "harness": self.me, "task_id": marker["task_id"]}))
         self.stand_down = True
         self.notify(f"{NAME} #{n}: harness {self.me} is out of credits or over its limit; standing down")
         self.say(f"#{n}: harness `{self.me}` unavailable, queued again")
+        return True
 
     def fix_made_no_commits(self, issue: dict, pr: dict, marker: dict) -> None:
         """A fix run that committed nothing. It is not an attempt (the dev-result marker
@@ -1742,6 +1795,8 @@ class Tick:
                 continue
             self.owned[pr["number"]] = marker.get("crew") or LEGACY_CREW
             if not self.is_mine(marker):
+                if self._speaks():
+                    self.note_stranded(pr["number"], self.owned[pr["number"]], self.pr_policy(pr))
                 continue  # another Crew's review; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
             state = run_state(run)
@@ -1824,6 +1879,9 @@ class Tick:
                 "merge_method": "squash", "sha": full["head"]["sha"]})
         except RuntimeError as exc:
             if re.search(r"-> (405|409)\b", str(exc)):
+                again = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}")) or {}
+                if again.get("merged") or again.get("state") == "closed":
+                    return  # merged or closed in the meantime; nothing is wrong
                 self.block_pr(pr, f"Can't merge: {http_reason(exc)}. Needs a rebase or a human.")
                 return
             raise
@@ -2015,7 +2073,7 @@ class Tick:
                 comments = self.gh.comments(issue_n)
                 attempts = fix_attempts(comments)
                 policy = self.policy(issue, pr)
-                harness, tier, used_up = fix_route(policy, attempts)
+                harness, tier, used_up = fix_route(policy, fix_attempts_by(comments))
                 if not self.takes(harness, policy):
                     continue  # this attempt belongs to another Crew
                 if used_up:
@@ -2026,13 +2084,15 @@ class Tick:
                                                   "Needs a human.")
                     self.notify(f"{NAME} #{issue_n} blocked after {attempts} fix attempts")
                     continue
-                if tier and attempts == sum(runs for _name, runs in tiers(policy)[:tier]):
+                if tier and not any(m.get("to") == harness for m in
+                                    all_markers(self.gh.comments(pr["number"]), "escalated")):
                     before = tiers(policy)[tier - 1][0]
-                    self.gh.comment(pr["number"], f"`{before}` did not get this through in "
-                                                  f"{attempts} fix runs. Escalated to `{harness}`.")
+                    self.gh.comment(pr["number"], f"`{before}` did not get this through in its "
+                                                  f"fix runs. Escalated to `{harness}`.\n\n"
+                                    + make_marker({"kind": "escalated", "to": harness}))
                     self.notify(f"{NAME} #{issue_n} escalated from {before} to {harness}")
                     self.say(f"#{issue_n}: escalated to {harness}")
-                self._start_fix_one(pr, issue, role)
+                self._start_fix_one(pr, issue, role, harness)
             except RuntimeError as exc:
                 if not self.transient(f"PR #{pr['number']}: fix start", exc):
                     self.block_pr(pr, f"The dispatcher could not start the fix run: {http_reason(exc)}. "
@@ -2040,7 +2100,7 @@ class Tick:
                 return True  # stop this tick; a run may be going without its label
             return True
         return False
-    def _start_fix_one(self, pr: dict, issue: dict, role: str) -> None:
+    def _start_fix_one(self, pr: dict, issue: dict, role: str, tier: str | None = None) -> None:
         issue_n = issue["number"]
         pr_comments = self.gh.comments(pr["number"])
         feedback = next((c["body"] for c in reversed(pr_comments)
@@ -2056,12 +2116,12 @@ class Tick:
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"
                         + make_marker({"kind": "dev", "task_id": task_id, "role": role, "fix": True,
-                                       "crew": self.me}))
+                                       "crew": self.me, "tier": tier or self.me}))
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
     def claim(self, issues: list[dict], prs: list[dict]) -> None:
-        self.note_waiting(issues)
+        self.note_waiting(issues, prs)
         if self.active(issues, prs) >= MAX_DEV_RUNS:
             return
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
@@ -2098,48 +2158,81 @@ class Tick:
             return  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
 
-    def note_waiting(self, issues: list[dict]) -> None:
-        """Tell the owner, once per ticket, that a ready ticket waits for a harness that
-        is down and has no fallback that is up. The harness's own Crew may be the one
-        that is silent, so the first Crew that is up (by name) says it."""
+    def _speaks(self) -> bool:
+        """One Crew speaks for a harness that is down, since its own Crew may be the one
+        that is silent: the first Crew that is up, by name."""
         if not self.health:
-            return
+            return False
         now = _now()
         up = sorted(name for name in self.health if harness_up(name, self.health, now, timedelta(0)))
-        if not up or up[0] != self.me:
+        return bool(up) and up[0] == self.me
+
+    def _down_without_cover(self, harness: str, policy: dict) -> bool:
+        now = _now()
+        if effective_harness(harness, policy, self.health, now) != harness:
+            return False  # a fallback takes it
+        grace = timedelta(minutes=float(policy["fallback"].get("after_minutes", 30)))
+        return not harness_up(harness, self.health, now, grace)
+
+    def _say_once(self, number: int, kind: str, harness: str, text: str, note: str) -> None:
+        """Comment and notify once per item, harness and kind (a marker remembers)."""
+        try:
+            if any(m.get("harness") == harness for m in all_markers(self.gh.comments(number), kind)):
+                return
+            self.gh.comment(number, text + "\n\n" + make_marker({"kind": kind, "harness": harness}))
+        except RuntimeError as exc:
+            self.transient(f"#{number}: {kind} note", exc)
             return
+        self.notify(note)
+        self.say(f"#{number}: {kind} on `{harness}`")
+
+    def note_waiting(self, issues: list[dict], prs: list[dict] | None = None) -> None:
+        """Tell the owner, once per item, that it waits for a harness that is down and
+        has no fallback that is up: a ready ticket for its work harness, a PR for the
+        harness that reviews and merges it."""
+        if not self._speaks():
+            return
+        waiting: list[tuple[int, str, dict]] = []
         for issue in issues:
             names = label_names(issue)
-            if L_READY not in names or names & {L_PROGRESS, L_REVIEW, L_BLOCKED} or not issue_role(issue):
-                continue
-            policy = self.policy(issue)
-            harness = policy["harness"]
-            if effective_harness(harness, policy, self.health, now) != harness:
-                continue  # a fallback takes it
-            grace = timedelta(minutes=float(policy["fallback"].get("after_minutes", 30)))
-            if harness_up(harness, self.health, now, grace):
-                continue
-            n = issue["number"]
-            try:
-                if any(m.get("harness") == harness for m in all_markers(self.gh.comments(n), "waiting")):
-                    continue
-                self.gh.comment(n, f"This ticket is routed to `{harness}`, which is out of credits "
-                                   "or not answering, and its policy names no fallback that is up. "
-                                   "It waits. To move it, add a `harness:<name>` label.\n\n"
-                                + make_marker({"kind": "waiting", "harness": harness}))
-            except RuntimeError as exc:
-                self.transient(f"#{n}: waiting note", exc)
-                continue
-            self.notify(f"{NAME} #{n} is waiting for harness {harness}, which is unavailable")
-            self.say(f"#{n}: waiting for `{harness}`")
+            if L_READY in names and not names & {L_PROGRESS, L_REVIEW, L_BLOCKED} and issue_role(issue):
+                policy = self.policy(issue)
+                waiting.append((issue["number"], policy["harness"], policy))
+        for pr in prs or []:
+            names = label_names(pr)
+            if names & {L_NEEDS_QA, L_QA_PASSED} and L_QA_RUNNING not in names and L_BLOCKED not in names:
+                policy = self.pr_policy(pr)
+                waiting.append((pr["number"], self.approver(policy), policy))
+        for n, harness, policy in waiting:
+            if self._down_without_cover(harness, policy):
+                self._say_once(n, "waiting", harness,
+                               f"This is routed to `{harness}`, which is out of credits or not "
+                               "answering, and its policy names no fallback that is up. It waits. "
+                               "To move it, add a `harness:<name>` or `reviewer:<name>` label to the issue.",
+                               f"{NAME} #{n} is waiting for harness {harness}, which is unavailable")
+
+    def note_stranded(self, number: int, crew: str, policy: dict) -> None:
+        """A run is in flight on a Crew that has gone silent. Nobody else can finish it
+        (its branch and verdict are on that machine), so the owner is told, once."""
+        if not self._speaks():
+            return
+        grace = timedelta(minutes=float(policy["fallback"].get("after_minutes", 30)))
+        beat = self.health.get(crew)
+        if beat and _now() - beat["at"] <= max(grace, HEARTBEAT_STALE):
+            return  # standing down for credits still finishes its own runs
+        self._say_once(number, "stranded", crew,
+                       f"A run for this is in flight on `{crew}`, whose Crew has stopped answering. "
+                       "It continues when that Crew is back. To hand it to another harness instead, "
+                       "cancel the run, set the status label back by hand and add a `harness:<name>` label.",
+                       f"{NAME} #{number} has a run on {crew}, which has stopped answering")
 
 
 # ── Routing file, heartbeat and this Crew's state ────────────────────────────
 
 def crew_name() -> str:
-    """This Crew's harness name: AGENT_LOOP_CREW, or the one line in ~/kiro/agent-loop/crew.
+    """This Crew's harness name: OOMPAH_CREW, or the one line in ~/kiro/oompah/crew.
     There is no default: two Crews that both think they are `local` would both claim."""
-    name = os.environ.get("AGENT_LOOP_CREW", "").strip()
+    name = os.environ.get("OOMPAH_CREW", "").strip()
     if not name and CREW_FILE.is_file():
         name = CREW_FILE.read_text().strip()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name or ""):
@@ -2157,6 +2250,11 @@ def check_routing(cfg: Any) -> dict:
         raise ValueError("routing.json needs a `harnesses` object")
     defaults = cfg.get("defaults") or {}
     layers = [("defaults", defaults)] + [(f"defaults.roles.{r}", v) for r, v in (defaults.get("roles") or {}).items()]
+    for name, harness in cfg["harnesses"].items():
+        if not isinstance(harness, dict) or not _count(harness.get("max_runs", 1)):
+            raise ValueError(f"harnesses.{name} must be an object, with max_runs a whole number")
+    if not isinstance(defaults, dict):
+        raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():
         if not isinstance(project, dict):
             raise ValueError(f"projects.{repo} must be an object")
@@ -2165,6 +2263,7 @@ def check_routing(cfg: Any) -> dict:
                    if isinstance(project.get("roles"), dict)]
     for where, layer in layers:
         layer = _policy_layer(layer)
+        _check_types(where, layer)
         named = [layer.get("harness"), layer.get("reviewer")]
         named += [step.get("harness") for step in layer.get("escalation") or [] if isinstance(step, dict)]
         named += list((layer.get("fallback") or {}).get("to") or [])
@@ -2176,13 +2275,45 @@ def check_routing(cfg: Any) -> dict:
     return cfg
 
 
+def _count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _check_types(where: str, layer: dict) -> None:
+    """Every key of a policy layer has the type the dispatcher reads it as. A wrong
+    type must be refused here: once cached as the last good copy it would fail every tick."""
+    for key in ("harness", "reviewer"):
+        if key in layer and not isinstance(layer[key], str):
+            raise ValueError(f"{where}.{key} must be a harness name")
+    if "review" in layer and not isinstance(layer["review"], bool):
+        raise ValueError(f"{where}.review must be true or false")
+    if "fix_runs" in layer and not _count(layer["fix_runs"]):
+        raise ValueError(f"{where}.fix_runs must be a whole number, 0 or more")
+    if "escalation" in layer:
+        steps = layer["escalation"]
+        if not isinstance(steps, list) or not all(
+                isinstance(step, dict) and isinstance(step.get("harness"), str)
+                and ("fix_runs" not in step or _count(step["fix_runs"])) for step in steps):
+            raise ValueError(f'{where}.escalation must be a list of {{"harness": name, "fix_runs": number}}')
+    if "fallback" in layer:
+        fallback = layer["fallback"]
+        if not isinstance(fallback, dict):
+            raise ValueError(f'{where}.fallback must be an object: {{"after_minutes": N, "to": [names]}}')
+        to = fallback.get("to", [])
+        if not isinstance(to, list) or not all(isinstance(name, str) for name in to):
+            raise ValueError(f"{where}.fallback.to must be a list of harness names")
+        minutes = fallback.get("after_minutes", 0)
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes < 0:
+            raise ValueError(f"{where}.fallback.after_minutes must be a number, 0 or more")
+
+
 def load_routing(control: Any, say: Callable[[str], None] = lambda _m: None) -> dict:
     """routing.json from the control repository's main branch. When it can't be read
     or is not valid, the last good copy is used, so a bad edit never stops the loop."""
     try:
         got = control.call("GET", control.r(f"/contents/{ROUTING_PATH}?ref=main"))
         cfg = check_routing(json.loads(base64.b64decode(got["content"])))
-    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong with it, keep the loop going
         if not ROUTING_CACHE.is_file():
             raise RuntimeError(f"routing.json could not be read and there is no earlier copy: {exc}") from exc
         say(f"routing.json not usable ({exc}); using the last good copy")
@@ -2214,8 +2345,11 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
         return {}
     try:
         health = parse_health(control.comments(number))
-        mine = health.get(me)
-        previous = mine["at"] if mine else None
+    except RuntimeError:
+        return {}
+    mine = health.get(me)
+    previous = mine["at"] if mine else None
+    try:
         changed = mine is None or (mine.get("down_until") or None) != (down_until if down_until and down_until > now else None)
         if force or changed or now - mine["at"] >= HEARTBEAT_EVERY:
             body = {"body": heartbeat_body(me, now, down_until)}
@@ -2223,11 +2357,16 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
                 control.call("PATCH", control.r(f"/issues/comments/{mine['comment_id']}"), body)
             else:
                 control.call("POST", control.r(f"/issues/{number}/comments"), body)
-        health[me] = {"at": now, "down_until": down_until if down_until and down_until > now else None,
-                      "comment_id": (mine or {}).get("comment_id"), "previous_at": previous}
-        return health
     except RuntimeError:
-        return {}
+        # The others' heartbeats were read; only this Crew's own could not be written.
+        # Keep what was read, so this Crew sees the same health as the others do.
+        if mine is None:
+            return {}
+        mine["previous_at"] = previous
+        return health
+    health[me] = {"at": now, "down_until": down_until if down_until and down_until > now else None,
+                  "comment_id": (mine or {}).get("comment_id"), "previous_at": previous}
+    return health
 
 
 # ── Crew entry point ─────────────────────────────────────────────────────────
@@ -2248,22 +2387,20 @@ def run(ctx: Any) -> None:
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
     health = sync_heartbeat(control, cfg, me, now, down_until)
-    if rejoining(health.get(me), now) and not standing_down:
+    waiting_a_tick = rejoining(health.get(me), now) and not standing_down
+    if waiting_a_tick:
         # The other Crews may still be covering for this one. They see the new
         # heartbeat on their next tick; start work only from the tick after.
-        standing_down = True
         log.append(f"`{me}` was silent; heartbeat sent, starting work from the next tick")
     failed: list[str] = []
     try:
         for repo, project in cfg["projects"].items():
             if project.get("enabled") is False:
                 continue
-            crews = project.get("crews")
-            if crews and me not in crews:
-                continue
             activate(repo, project)
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
-                        me=me, cfg=cfg, health=health, standing_down=standing_down)
+                        me=me, cfg=cfg, health=health,
+                        standing_down=standing_down or waiting_a_tick)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -2288,7 +2425,7 @@ def run(ctx: Any) -> None:
 def _install() -> None:
     dest = Path(os.environ.get("KIROCREW_HOME", Path.home() / ".kiro" / "crew")) / "crons"
     dest.mkdir(parents=True, exist_ok=True)
-    target = dest / "agent_loop_dispatch.py"
+    target = dest / "oompah_dispatch.py"
     shutil.copyfile(__file__, target)
     print(f"Installed {target}. Any change to this file needs the secret grant re-approved.")
 

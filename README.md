@@ -1,11 +1,14 @@
-# agent-loop
+# oompah
 
 One dispatcher that runs the ticket loop on several [Kiro Crew](https://kiro.dev/docs/crew.md)
 instances, one per agent harness, for any number of projects. Which harness
 does what is decided by `routing.json` in this repository and by labels on the
 ticket.
 
-- `agent_loop_dispatch.py`: the dispatcher. The same script is installed as a
+Named for the tuba's part: the steady beat underneath that keeps every section
+of the band in time and tells each one when to come in.
+
+- `oompah_dispatch.py`: the dispatcher. The same script is installed as a
   script cron on every Crew.
 - `routing.json`: the harnesses, the default policy, and the projects. Read from
   `main` on every tick: a change here takes effect within a tick, with nothing to
@@ -46,7 +49,7 @@ A label that names an unknown harness or mode is ignored.
 
 To see what a ticket would do without creating it:
 
-    python3 agent_loop_dispatch.py explain routing.json devclef/oxidize backend-dev harness:claude
+    python3 oompah_dispatch.py explain routing.json devclef/oxidize backend-dev harness:claude
 
 ### The three situations
 
@@ -85,7 +88,7 @@ All Crews use the same GitHub account's token, with access to this repository
 (Contents R, Issues RW) and to every project (Contents RW, Pull requests RW,
 Issues RW, Actions RW, Checks R, Metadata R).
 
-1. Name the Crew, in its pod: `mkdir -p ~/kiro/agent-loop && echo kiro > ~/kiro/agent-loop/crew`
+1. Name the Crew, in its pod: `mkdir -p ~/kiro/oompah && echo kiro > ~/kiro/oompah/crew`
    (the name must be a key of `harnesses` in `routing.json`).
 2. Task Runner settings, then restart the gateway:
    ```bash
@@ -95,17 +98,17 @@ Issues RW, Actions RW, Checks R, Metadata R).
    ```
 3. Install the dispatcher and its cron:
    ```bash
-   python3 agent_loop_dispatch.py install
-   kirocrew cron add agent-loop "agent loop dispatcher" \
-     --script ~/.kiro/crew/crons/agent_loop_dispatch.py:run --every 60
+   python3 oompah_dispatch.py install
+   kirocrew cron add oompah "agent loop dispatcher" \
+     --script ~/.kiro/crew/crons/oompah_dispatch.py:run --every 60
    ```
 4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
-   request for the `agent-loop` job mapping `AGENT_LOOP_GITHUB_TOKEN` to it, and
-   approve it under **Schedule → agent-loop → Secrets**. Any change to the
+   request for the `oompah` job mapping `OOMPAH_GITHUB_TOKEN` to it, and
+   approve it under **Schedule → oompah → Secrets**. Any change to the
    installed script needs the grant approved again.
 5. After the first tick has cloned the projects, install the role agents from a
    terminal (Crew seals `~/.kiro/agents` from crons):
-   `python3 ~/.kiro/crew/crons/agent_loop_dispatch.py install-agents`.
+   `python3 ~/.kiro/crew/crons/oompah_dispatch.py install-agents`.
    Run it again when a project's agents or a harness's model change; the
    dispatcher logs "global agents need refreshing" until you do.
 
@@ -116,8 +119,7 @@ for each role plus `qa` (and `spec-author` if it uses specs), `scripts/check.sh`
 the `CI OK` and `policy` checks, and the status labels. Then:
 
 1. Add it under `projects` in `routing.json`. Useful keys: `name`,
-   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `crews` (limit it
-   to some Crews), `enabled`.
+   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`.
 2. `python3 tools/sync_labels.py owner/repo`
 3. Give the token access to it, then run `install-agents` on each Crew.
 

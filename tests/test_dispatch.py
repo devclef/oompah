@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import agent_loop_dispatch as d  # noqa: E402
+import oompah_dispatch as d  # noqa: E402
 
 # The project the tests run as: the settings oxidize uses.
 PROJECT = {
@@ -1570,7 +1570,7 @@ class GlobalAgentsWarning(unittest.TestCase):
     def test_missing_copy_names_the_agent_and_the_operator_command(self):
         msg = self.warn({})
         self.assertIn("(qa)", msg)
-        self.assertIn("agent_loop_dispatch.py install-agents", msg)
+        self.assertIn("oompah_dispatch.py install-agents", msg)
 
     def test_a_copy_without_this_harness_model_is_stale(self):
         self.assertIn("qa", self.warn({"qa.json": d.render_agent(self.SPEC, "qa", None)}, model="m1"))

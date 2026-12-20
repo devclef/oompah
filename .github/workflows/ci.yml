@@ -15,6 +15,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Routing file is valid
-        run: python3 agent_loop_dispatch.py check routing.json
+        run: python3 oompah_dispatch.py check routing.json
       - name: Tests
         run: python3 -m unittest discover -s tests -q

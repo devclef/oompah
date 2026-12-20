@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import agent_loop_dispatch as d  # noqa: E402
+import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
 
 REPO = "devclef/oxidize"
@@ -106,14 +106,29 @@ class FixRoute(unittest.TestCase):
         self.assertEqual(d.tiers(self.POLICY), [("local", 3), ("kiro", 2), ("claude", 1)])
 
     def test_attempts_walk_the_chain(self):
-        got = [d.fix_route(self.POLICY, n) for n in range(7)]
-        self.assertEqual([g[0] for g in got], ["local"] * 3 + ["kiro"] * 2 + ["claude"] * 2)
-        self.assertEqual([g[2] for g in got], [False] * 6 + [True])
+        used = [{}, {"local": 2}, {"local": 3}, {"local": 3, "kiro": 1}, {"local": 3, "kiro": 2},
+                {"local": 3, "kiro": 2, "claude": 1}]
+        got = [d.fix_route(self.POLICY, u) for u in used]
+        self.assertEqual([g[0] for g in got], ["local", "local", "kiro", "kiro", "claude", "claude"])
+        self.assertEqual([g[2] for g in got], [False] * 5 + [True])
+
+    def test_a_harness_brought_in_by_a_label_gets_its_full_share(self):
+        policy = {"harness": "kiro", "fix_runs": 3, "escalation": []}
+        self.assertEqual(d.fix_route(policy, {"local": 3}), ("kiro", 0, False))
+        self.assertEqual(d.fix_route(policy, {"local": 3, "kiro": 3}), ("kiro", 0, True))
+
+    def test_attempts_are_counted_for_the_harness_they_were_for(self):
+        comments = [marker_comment({"kind": "dev", "task_id": "a", "fix": True}),
+                    marker_comment({"kind": "dev", "task_id": "b", "fix": True, "crew": "local", "tier": "kiro"}),
+                    marker_comment({"kind": "dev", "task_id": "c", "fix": True, "crew": "kiro"}),
+                    marker_comment({"kind": "dev-result", "task_id": "c", "commits": False})]
+        self.assertEqual(d.fix_attempts_by(comments), {"local": 1, "kiro": 1})
+        self.assertEqual(d.fix_attempts(comments), 2)
 
     def test_no_escalation_is_used_up_after_fix_runs(self):
         policy = {"harness": "local", "fix_runs": 3, "escalation": []}
-        self.assertEqual(d.fix_route(policy, 2), ("local", 0, False))
-        self.assertEqual(d.fix_route(policy, 3), ("local", 0, True))
+        self.assertEqual(d.fix_route(policy, {"local": 2}), ("local", 0, False))
+        self.assertEqual(d.fix_route(policy, {"local": 3}), ("local", 0, True))
 
 
 class Health(unittest.TestCase):
@@ -148,8 +163,14 @@ class Health(unittest.TestCase):
 
     def test_unavailable_errors(self):
         self.assertTrue(d.harness_unavailable({"error": "You have hit your usage limit"}))
-        self.assertTrue(d.harness_unavailable({"task_details": [{"error": "429 Too Many Requests"}]}))
+        self.assertTrue(d.harness_unavailable(
+            {"task_details": [{"status": "failed", "error": "429 Too Many Requests"}]}))
         self.assertFalse(d.harness_unavailable({"error": "test failed"}))
+        # The agent's own output is not the harness speaking.
+        self.assertFalse(d.harness_unavailable({"error": "assertion failed at src/api.rs:1429"}))
+        self.assertFalse(d.harness_unavailable(
+            {"task_details": [{"status": "failed", "error": "check failed",
+                               "result": "test rate limit exceeded ... FAILED"}]}))
         self.assertFalse(d.harness_unavailable(None))
 
 
@@ -305,13 +326,82 @@ class FinishRuns(Base):
         self.assertEqual(gh.events, [])
 
 
+class Notes(Base):
+    HEALTH = {"local": None, "claude": None}
+
+    def health(self, **kw):
+        return {"local": beat(), "claude": beat(), **kw}
+
+    def test_requeue_for_an_unavailable_harness_is_capped(self):
+        gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment({"kind": "unavailable", "harness": "kiro"})] * d.MAX_UNAVAILABLE_REQUEUES \
+            + [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro"})]
+        tick = self.tick(gh, "kiro")
+        tick.finish_dev_runs(gh.issue_list, [], {"t1": {"status": "failed", "error": "usage limit reached"}})
+        self.assertEqual(gh.has("status", 1), [("status", 1, "status:blocked", ("status:in-progress",))])
+        self.assertFalse(tick.stand_down)
+
+    def test_a_run_on_a_silent_crew_is_reported_once_by_one_crew(self):
+        def run_as(me):
+            gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+            gh.comments_by[1] = [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro"})]
+            tick = self.tick(gh, me, health=self.health(kiro=beat(45)))
+            tick.finish_dev_runs(gh.issue_list, [], {})
+            return gh, tick
+        gh, tick = run_as("claude")  # first by name among the Crews that are up
+        self.assertEqual(len(gh.has("comment", 1)), 1)
+        self.assertIn("has a run on kiro", self.notes[0])
+        gh.comments_by[1].append({"body": gh.has("comment", 1)[0][2], "_trusted": True})
+        gh.events.clear()
+        tick.finish_dev_runs(gh.issue_list, [], {})
+        self.assertFalse(gh.has("comment", 1))
+        self.assertFalse(run_as("local")[0].has("comment", 1))
+
+    def test_a_crew_standing_down_for_credits_is_not_stranded(self):
+        gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro"})]
+        self.tick(gh, "claude", health=self.health(kiro=beat(1, down_for=50))).finish_dev_runs(gh.issue_list, [], {})
+        self.assertEqual(gh.events, [])
+
+    def test_a_pr_waiting_for_a_reviewer_that_is_down_is_reported(self):
+        routing = cfg(reviewer="kiro", fallback={"after_minutes": 30, "to": []})
+        gh = RecGH()
+        tick = self.tick(gh, "claude", routing, self.health(kiro=beat(45)))
+        tick.note_waiting([], [pr_item(1, "needs-qa", "agent:backend-dev")])
+        self.assertEqual(len(gh.has("comment", 1)), 1)
+        self.assertIn("waiting for harness kiro", self.notes[0])
+
+    def test_merge_refused_because_another_crew_merged_is_not_a_block(self):
+        gh = RecGH(merge_error="GitHub PUT /pulls/1/merge -> 405: already merged")
+        calls = []
+
+        def call(method, path, body=None):
+            calls.append(method)
+            if method == "PUT":
+                raise RuntimeError(gh.merge_error)
+            return {"head": {"sha": "sha1", "ref": "b1"}, "state": "open" if calls.count("GET") < 2 else "closed",
+                    "merged": calls.count("GET") >= 2}
+        gh.call = call
+        self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
+        self.assertFalse(gh.has("status"))
+
+    def test_a_closed_issues_labels_still_decide_for_its_pr(self):
+        gh = RecGH()
+        gh.issue_labels = {101: ["agent:backend-dev", "approval:human"]}
+        self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
+        self.assertFalse([e for e in gh.events if e[0] == "PUT"])
+
+
 class Fixes(Base):
     ROUTING = cfg(harness="local", fix_runs=3, escalation=[{"harness": "kiro", "fix_runs": 2}])
 
     def setup(self, attempts):
         gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
-        gh.comments_by[101] = [marker_comment({"kind": "dev", "task_id": f"f{i}", "role": "backend-dev", "fix": True})
+        gh.comments_by[101] = [marker_comment({"kind": "dev", "task_id": f"f{i}", "role": "backend-dev", "fix": True,
+                                               "tier": "local" if i < 3 else "kiro"})
                                for i in range(attempts)]
+        if attempts > 3:
+            gh.comments_by[1] = [marker_comment({"kind": "escalated", "to": "kiro"})]
         return gh, [pr_item(1, "status:changes-requested", "agent:backend-dev")]
 
     def started(self, me, attempts):
@@ -331,7 +421,7 @@ class Fixes(Base):
         self.assertIn("Escalated to `kiro`", " ".join(c[2] for c in gh.has("comment", 1)))
         self.assertEqual(self.notes, ["oxidize #101 escalated from local to kiro"])
         marker = d.latest_marker([{"body": gh.has("comment", 101)[0][2]}], "dev")
-        self.assertEqual((marker["crew"], marker["fix"]), ("kiro", True))
+        self.assertEqual((marker["crew"], marker["tier"], marker["fix"]), ("kiro", "kiro", True))
         local_gh, local = self.started("local", 3)
         self.assertFalse(local.crew.start.called)
         self.assertEqual(local_gh.events, [])
@@ -363,6 +453,8 @@ class Fixes(Base):
         tick = self.tick(gh, "local", routing, {"local": beat()})
         tick.start_fixes(prs, gh.issue_list)
         self.assertTrue(tick.crew.start.called)
+        marker = d.latest_marker([{"body": gh.has("comment", 101)[0][2]}], "dev")
+        self.assertEqual((marker["crew"], marker["tier"]), ("local", "kiro"))  # counts for kiro
 
 
 class Review(Base):
@@ -395,7 +487,7 @@ class Review(Base):
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
         local = self.tick(RecGH(), "local", routing)
         local.start_qa(prs, [])
-        self.assertEqual(local.gh.events, [])
+        self.assertEqual([e for e in local.gh.events if e[0] != "GET"], [])
         kiro = self.tick(RecGH(), "kiro", routing)
         kiro.start_qa(prs, [])
         self.assertTrue(kiro.gh.has("status", 1))
@@ -445,7 +537,7 @@ class Projects(unittest.TestCase):
     def test_activate_sets_the_project(self):
         d.activate("acme/shop", {"required_checks": ["build"], "targeted_checks": "`go test ./x`"})
         self.addCleanup(d.activate, REPO, PROJECT)
-        self.assertEqual((d.NAME, d.REPO, d.MARKER), ("shop", "acme/shop", "agent-loop"))
+        self.assertEqual((d.NAME, d.REPO, d.MARKER), ("shop", "acme/shop", "oompah"))
         self.assertEqual(d.DEV_CLONE, d.BASE.parent / "shop-crew" / "dev")
         self.assertEqual((d.REQUIRED_CHECKS, d.CI_CHECK), (("build",), "build"))
         self.assertEqual(d.agent_name("backend-dev"), "shop-backend-dev")
@@ -477,6 +569,15 @@ class RoutingFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "projects"):
             d.check_routing({"harnesses": {"local": {}}})
 
+    def test_check_refuses_wrong_types(self):
+        for bad in ({"fallback": "local"}, {"fallback": {"to": "local"}}, {"fallback": {"after_minutes": None}},
+                    {"fix_runs": None}, {"fix_runs": "3"}, {"escalation": [{"harness": "kiro", "fix_runs": "x"}]},
+                    {"escalation": "kiro"}, {"review": "yes"}, {"harness": 3}):
+            with self.assertRaises(ValueError, msg=bad):
+                d.check_routing(cfg(**bad))
+        with self.assertRaises(ValueError):
+            d.check_routing({**cfg(), "harnesses": {"local": {"max_runs": "2"}}})
+
     def test_a_bad_or_unreadable_file_uses_the_last_good_copy(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "BASE", Path(tmp)), \
                 mock.patch.object(d, "ROUTING_CACHE", Path(tmp) / "routing.cache.json"):
@@ -487,12 +588,14 @@ class RoutingFile(unittest.TestCase):
             said = []
             self.assertEqual(d.load_routing(self.control(cfg(harness="gpt")), said.append), good)
             self.assertEqual(d.load_routing(self.control(error=d.TransientError("503")), said.append), good)
-            self.assertEqual(len(said), 2)
+            self.assertEqual(d.load_routing(self.control(cfg(fallback="local")), said.append), good)
+            self.assertEqual(d.load_routing(self.control(["not", "an", "object"]), said.append), good)
+            self.assertEqual(len(said), 4)
 
     def test_crew_name_must_be_set(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "CREW_FILE", Path(tmp) / "crew"), \
                 mock.patch.dict(d.os.environ, {}, clear=False):
-            d.os.environ.pop("AGENT_LOOP_CREW", None)
+            d.os.environ.pop("OOMPAH_CREW", None)
             with self.assertRaises(RuntimeError):
                 d.crew_name()
             (Path(tmp) / "crew").write_text("kiro\n")
@@ -532,6 +635,21 @@ class Heartbeat(unittest.TestCase):
         self.assertIn("standing down", gh.call.call_args.args[2]["body"])
         self.assertEqual(health["local"]["down_until"], NOW + timedelta(minutes=60))
 
+    def test_a_failed_write_keeps_what_was_read(self):
+        old = [{"body": d.heartbeat_body("local", NOW - timedelta(minutes=5), None), "_trusted": True, "id": 5},
+               {"body": d.heartbeat_body("kiro", NOW, NOW + timedelta(minutes=30)), "_trusted": True, "id": 6}]
+        gh = self.control(old)
+        gh.call.side_effect = d.TransientError("503")
+        health = d.sync_heartbeat(gh, self.ROUTING, "local", NOW, None)
+        self.assertEqual(set(health), {"local", "kiro"})
+        self.assertEqual(health["kiro"]["down_until"], NOW + timedelta(minutes=30))
+
+    def test_liveness_uses_githubs_time_of_the_last_write(self):
+        body = d.heartbeat_body("kiro", NOW - timedelta(hours=2), None)  # this Crew's clock is 2 h slow
+        health = d.parse_health([{"body": body, "_trusted": True, "id": 1,
+                                  "updated_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")}])
+        self.assertEqual(health["kiro"]["at"], NOW)
+
     def test_an_unreadable_status_issue_means_nothing_is_known(self):
         gh = self.control([])
         gh.comments.side_effect = d.TransientError("503")
@@ -557,7 +675,7 @@ class EntryPoint(unittest.TestCase):
         if state:
             self.state.write_text(json.dumps(state))
         patches = [
-            mock.patch.dict(d.os.environ, {d.TOKEN_ENV: "tok", "AGENT_LOOP_CREW": "kiro"}),
+            mock.patch.dict(d.os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "kiro"}),
             mock.patch.object(d, "load_routing", lambda control, say: routing),
             mock.patch.object(d, "sync_heartbeat", return_value={}),
             mock.patch.object(d, "STATE_FILE", self.state), mock.patch.object(d, "BASE", tmp),
@@ -577,7 +695,7 @@ class EntryPoint(unittest.TestCase):
         r = cfg()
         r["harnesses"]["kiro"] = {"max_runs": 2}
         r["projects"] = {"devclef/oxidize": dict(PROJECT), "devclef/off": {"enabled": False},
-                         "devclef/localonly": {"crews": ["local"]}, "acme/shop": {}}
+                         "acme/shop": {}}
         return r
 
     def test_ticks_each_enabled_project_as_this_crew(self):
@@ -608,6 +726,14 @@ class EntryPoint(unittest.TestCase):
         self.assertEqual([s[2] for s in seen], [False, True])
         until = d.parse_github_time(json.loads(self.state.read_text())["down_until"])
         self.assertEqual(until, NOW + d.COOLDOWN)
+
+    def test_a_run_out_of_credits_on_the_rejoin_tick_still_starts_the_cooldown(self):
+        def out(tick):
+            tick.stand_down = True
+        with mock.patch.object(d, "rejoining", return_value=True):
+            seen = self.run_it(self.routing(), tick_run=out)
+        self.assertTrue(all(s[2] for s in seen))  # no runs started on the rejoin tick
+        self.assertIn("down_until", json.loads(self.state.read_text()))
 
     def test_a_crew_not_in_the_routing_file_refuses_to_run(self):
         r = self.routing()

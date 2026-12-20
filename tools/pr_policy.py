@@ -104,7 +104,12 @@ def _get(path: str, token: str) -> object:
 
 def main(argv: list[str]) -> int:
     token, repo, number = os.environ["GH_TOKEN"], os.environ["REPO"], os.environ["PR"]
-    ownership = json.loads(Path(argv[0] if argv else ".github/agents.json").read_text())
+    rules = Path(argv[0] if argv else ".github/agents.json")
+    if not rules.is_file():
+        # The PR that adds the loop to a project: its base has no rules yet.
+        print(f"{rules} is not on the base branch yet: nothing to check.")
+        return 0
+    ownership = json.loads(rules.read_text())
     pr = _get(f"/repos/{repo}/pulls/{number}", token)
     files, page = [], 1
     while True:

@@ -160,10 +160,13 @@ def activate(repo: str, project: dict | None = None) -> None:
     )
 
 
-def agent_name(role: str) -> str:
+def agent_name(role: str, model: str | None = None) -> str:
     """The Crew agent a role runs as. Agents are installed globally on a Crew that
-    serves several projects, so the name carries the project unless told otherwise."""
-    return AGENT_NAME.format(project=NAME, role=role)
+    serves several projects, so the name carries the project unless told otherwise.
+    With a model, the agent that runs on that model: `<name>@<model>`. The plain name
+    is the agent on the harness's own default model."""
+    name = AGENT_NAME.format(project=NAME, role=role)
+    return f"{name}@{model}" if model else name
 
 
 # ── Pure helpers (unit tested) ───────────────────────────────────────────────
@@ -1184,11 +1187,12 @@ def heartbeat_body(crew: str, now: datetime, down_until: datetime | None) -> str
             f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
 
-def render_agent(spec_text: str, role: str, model: str | None) -> str:
+def render_agent(spec_text: str, role: str, model: str | None, tagged: bool = False) -> str:
     """The agent file installed on this Crew for a role: the project's own
-    .kiro/agents/<role>.json with the Crew-wide name and this harness's model."""
+    .kiro/agents/<role>.json with the Crew-wide name and a model. `tagged` names the
+    agent `<name>@<model>`: the copy a run on that model starts."""
     spec = json.loads(spec_text)
-    spec["name"] = agent_name(role)
+    spec["name"] = agent_name(role, model if tagged else None)
     if model:
         spec["model"] = model
     return json.dumps(spec, indent=2) + "\n"
@@ -1399,14 +1403,43 @@ def project_agents(clone: Path) -> dict[str, str]:
     return out
 
 
-def stale_agents(clone: Path, model: str | None, home: Path | None = None) -> list[str]:
-    """Agent names whose installed copy is missing or differs from the project's main."""
+def agent_models(cfg: dict | None, harness: str) -> list[str]:
+    """The models a harness gets its own agent for (`<name>@<model>`): every model
+    its `models` list names, plus every `model` the routing names that it accepts,
+    except its own default (the plain agent runs that)."""
+    cfg = cfg or {}
+    found: list[Any] = []
+    own = ((cfg.get("harnesses") or {}).get(harness) or {})
+    found += own.get("models") if isinstance(own.get("models"), list) else []
+
+    def grab(layer: Any) -> None:
+        if isinstance(layer, dict):
+            found.append(layer.get("model"))
+            for sub in (layer.get("roles") or {}).values():
+                grab(sub)
+            for step in layer.get("escalation") or []:
+                grab(step)
+
+    grab(cfg.get("defaults"))
+    for project in (cfg.get("projects") or {}).values():
+        grab(project)
+    default = own.get("model")
+    return sorted({m for m in found if accepts_model(cfg, harness, m) and m != default})
+
+
+def stale_agents(clone: Path, model: str | None, home: Path | None = None,
+                 models: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Agent names whose installed copy is missing or differs from the project's main.
+    `models`: the models that also get an agent of their own."""
     home = home or GLOBAL_AGENTS
     stale = []
     for role, text in sorted(project_agents(clone).items()):
-        path = home / f"{agent_name(role)}.json"
-        if not path.is_file() or path.read_text() != render_agent(text, role, model):
-            stale.append(agent_name(role))
+        wanted = [(agent_name(role), render_agent(text, role, model))]
+        wanted += [(agent_name(role, m), render_agent(text, role, m, tagged=True)) for m in models]
+        for name, body in wanted:
+            path = home / f"{name}.json"
+            if not path.is_file() or path.read_text() != body:
+                stale.append(name)
     return stale
 
 
@@ -1419,7 +1452,8 @@ def load_roles(clone: Path | None = None) -> tuple[str, ...]:
         return ()
 
 
-def global_agents_warning(clone: Path, token: str, model: str | None = None) -> str | None:
+def global_agents_warning(clone: Path, token: str, model: str | None = None,
+                          models: list[str] | tuple[str, ...] = ()) -> str | None:
     """Say when ~/.kiro/agents lags the project's main; None when it matches.
 
     kiro-cli resolves repo-local .kiro/agents/ only when a run's CWD is inside
@@ -1437,7 +1471,7 @@ def global_agents_warning(clone: Path, token: str, model: str | None = None) -> 
     try:
         git(clone, "fetch", "origin", "main", token=token)
         git(clone, "checkout", "-q", "origin/main", "--", ".github/agents.json", ".kiro/agents")
-        stale = stale_agents(clone, model)
+        stale = stale_agents(clone, model, models=models)
     except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
         return f"global-agents check skipped: {exc}"
     if not stale:
@@ -1553,6 +1587,16 @@ class Tick:
             role = issue_role(pr)
         return resolve_policy(self.cfg, REPO, role, labels)
 
+    def model_of(self, policy: dict) -> str | None:
+        """The model this Crew's run on a ticket uses, worked out at the start of the run."""
+        return model_for(self.cfg, policy, self.me, step_model(policy, self.me))
+
+    def agent_for(self, role: str, model: str | None) -> str:
+        """The agent that runs `role` on `model`: the plain one on this harness's own
+        default model, `<name>@<model>` on any other."""
+        own = (((self.cfg or {}).get("harnesses") or {}).get(self.me) or {}).get("model")
+        return agent_name(role, model if model and model != own else None)
+
     def pr_policy(self, pr: dict) -> dict:
         n = closes_issue(pr.get("body"))
         if n is not None and n not in self.issue_map:
@@ -1627,7 +1671,7 @@ class Tick:
         ensure_clone(QA_CLONE, self.token)
         global ROLES
         model = ((self.cfg.get("harnesses") or {}).get(self.me) or {}).get("model")
-        warn = global_agents_warning(DEV_CLONE, self.token, model)
+        warn = global_agents_warning(DEV_CLONE, self.token, model, agent_models(self.cfg, self.me))
         if warn:
             self.say(warn)
         if not ROLES:
@@ -1671,7 +1715,7 @@ class Tick:
             if state == "running":
                 continue
             n, role = issue["number"], marker["role"]
-            problem = resumed_agent_problem(run, resumed, agent_name(role))
+            problem = resumed_agent_problem(run, resumed, self.agent_for(role, marker.get("model")))
             if state == "failed" and not problem and only_noop_review_failures(run):
                 state = "passed"  # nothing to change is not a failure; the branch holds the work
             if (state == "failed" and not problem and harness_unavailable(run)
@@ -1862,7 +1906,7 @@ class Tick:
             if state == "running":
                 continue
             n = pr["number"]
-            problem = resumed_agent_problem(run, resumed, agent_name("qa"))
+            problem = resumed_agent_problem(run, resumed, self.agent_for("qa", marker.get("model")))
             if problem:
                 self.block_pr(pr, f"The QA run `{marker['task_id']}` {problem}. Its verdict is not used. "
                                   "A human needs to look at it in the Crew dashboard.")
@@ -2106,11 +2150,15 @@ class Tick:
         checkout_base(QA_CLONE, self.token, f"qa/pr-{pr['number']}", full["head"]["ref"])
         if self.taken(pr["number"], L_QA_RUNNING, L_QA_PASSED, L_CHANGES, L_BLOCKED):
             return False
-        task_id = self.crew.start(qa_spec(pr, issue), agent=agent_name("qa"), workspace=QA_CLONE,
+        model = self.model_of(policy or self.pr_policy(pr))
+        task_id = self.crew.start(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
         self.gh.add_labels(pr["number"], L_QA_RUNNING)
+        data = {"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}
+        if model:
+            data["model"] = model
         self.gh.comment(pr["number"], f"QA review started on `{self.me}` (run `{task_id}`).\n\n"
-                        + make_marker({"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}))
+                        + make_marker(data))
         self.say(f"PR #{pr['number']}: QA started")
         return True
 
@@ -2169,13 +2217,15 @@ class Tick:
         checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head, merge_main=True)
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
             return
-        task_id = self.crew.start(dev_spec(issue, role, feedback), agent=agent_name(role),
+        model = self.model_of(self.policy(issue, pr))
+        task_id = self.crew.start(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
                                   workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"
                         + make_marker({"kind": "dev", "task_id": task_id, "role": role, "fix": True,
-                                       "crew": self.me, "tier": tier or self.me}))
+                                       "crew": self.me, "tier": tier or self.me,
+                                       **({"model": model} if model else {})}))
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
@@ -2200,7 +2250,8 @@ class Tick:
             checkout_base(DEV_CLONE, self.token, f"base/issue-{n}", "main")
             if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
                 return
-            task_id = self.crew.start(dev_spec(issue, role), agent=agent_name(role),
+            model = self.model_of(self.policy(issue))
+            task_id = self.crew.start(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
             self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
             self.gh.set_status(n, L_PROGRESS, L_READY)
@@ -2209,7 +2260,7 @@ class Tick:
             self.gh.comment(n, f"Claimed by `{role}` on `{self.me}`{took_over}. "
                                f"Task Runner run `{task_id}` started.\n\n"
                             + make_marker({"kind": "dev", "task_id": task_id, "role": role,
-                                           "crew": self.me}))
+                                           "crew": self.me, **({"model": model} if model else {})}))
         except RuntimeError as exc:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "
@@ -2517,6 +2568,10 @@ def _install_agents() -> int:
             path = GLOBAL_AGENTS / f"{agent_name(role)}.json"
             path.write_text(render_agent(text, role, model))
             print(f"installed {path}" + (f" (model {model})" if model else ""))
+            for m in agent_models(cfg, me):
+                path = GLOBAL_AGENTS / f"{agent_name(role, m)}.json"
+                path.write_text(render_agent(text, role, m, tagged=True))
+                print(f"installed {path} (model {m})")
     return 0
 
 

@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # ── This Crew ────────────────────────────────────────────────────────────────
 
@@ -120,6 +120,7 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
+RELEASE_BUMPS = ("patch", "minor", "major")      # release:<bump> labels
 
 _MARKER_RE = re.compile("")
 NOTES_START = NOTES_END = WORKTREE_RULE = ""
@@ -220,6 +221,27 @@ def parse_dependencies(body: str | None) -> list[int]:
 def closes_issue(body: str | None) -> int | None:
     m = _CLOSES_RE.search(body or "")
     return int(m.group(1)) if m else None
+
+
+def own_ticket_pr(full: dict, login: str, repo: str, issue: dict | None) -> int | None:
+    """The issue a PR closes, only when the dispatcher opened it for that issue: its own
+    login, a branch in this repo, named for the issue's role. A "Closes #n" line in
+    anyone else's PR adopts nothing. Missing keys give None."""
+    if issue is None:
+        return None
+    role = issue_role(issue)
+    if role is None:
+        return None
+    try:
+        n = closes_issue(full.get("body"))
+        if n is None or full["user"]["login"] != login:
+            return None
+        head = full["head"]
+        if (head["repo"] or {})["full_name"] != repo or head["ref"] != branch_for(n, role):
+            return None
+    except (KeyError, TypeError):
+        return None
+    return n
 
 
 def make_marker(data: dict) -> str:
@@ -943,6 +965,80 @@ def branch_for(issue_number: int, role: str) -> str:
     return f"agent/{role}/issue-{issue_number}"
 
 
+# ── Release versions (pure; unit tested) ─────────────────────────────────────
+
+_RELEASE_TITLE_RE = re.compile(r"(?i)release v?(\d+)\.(\d+)\.(\d+)")
+_SEMVER_RE = re.compile(r"\d+\.\d+\.\d+")
+
+
+def read_version(text: str, pattern: str) -> tuple[str | None, str | None]:
+    """(version, None) when `pattern` (re.M) matches `text` exactly once and its
+    group is X.Y.Z; (None, reason) otherwise."""
+    matches = list(re.compile(pattern, re.M).finditer(text))
+    if not matches:
+        return None, "The version pattern matches nothing in the version file."
+    if len(matches) > 1:
+        return None, (f"The version pattern matches {len(matches)} times in the "
+                      "version file; it must match exactly once.")
+    version = matches[0].group(1)
+    if version is None or not _SEMVER_RE.fullmatch(version):
+        return None, "The version in the version file is not X.Y.Z."
+    return version, None
+
+
+def _version_tuple(version: str) -> tuple[int, int, int]:
+    x, y, z = (int(p) for p in version.split("."))
+    return x, y, z
+
+
+def bump_version(current: str, part: str) -> str:
+    """'1.4.2', 'minor' -> '1.5.0'."""
+    x, y, z = _version_tuple(current)
+    if part == "patch":
+        return f"{x}.{y}.{z + 1}"
+    if part == "minor":
+        return f"{x}.{y + 1}.0"
+    if part == "major":
+        return f"{x + 1}.0.0"
+    raise ValueError(f"unknown version part: {part!r}")
+
+
+def plan_release(current: str, labels: set[str], title: str) -> tuple[str | None, str | None]:
+    """(new version, None) or (None, refusal reason) from the labels and the title.
+    The body is never read; only the digits of a matching title are used."""
+    bumps = sorted(labels & {f"release:{b}" for b in RELEASE_BUMPS})
+    m = _RELEASE_TITLE_RE.fullmatch(title.strip())
+    if len(bumps) > 1:
+        return None, f"More than one bump label: {', '.join(bumps)}. Keep one."
+    if bumps and m:
+        return None, ("The title names a version and a bump label is set. "
+                      "Use one or the other.")
+    if m:
+        wanted = tuple(int(g) for g in m.groups())
+        version = ".".join(str(n) for n in wanted)
+        if wanted <= _version_tuple(current):
+            return None, f"Version {version} is not greater than the current {current}."
+        return version, None
+    if bumps:
+        return bump_version(current, bumps[0].split(":", 1)[1]), None
+    return bump_version(current, "patch"), None
+
+
+def release_tag(tag_format: str, version: str) -> str:
+    """The tag name for `version`: '{version}' in `tag_format` replaced."""
+    return tag_format.replace("{version}", version)
+
+
+def replace_version(text: str, pattern: str, new: str) -> str:
+    """`text` with the one group of `pattern` (re.M) replaced by `new`;
+    every other character unchanged. Raises ValueError unless exactly one match."""
+    matches = list(re.compile(pattern, re.M).finditer(text))
+    if len(matches) != 1:
+        raise ValueError(f"version pattern matched {len(matches)} times, expected 1")
+    m = matches[0]
+    return text[:m.start(1)] + new + text[m.end(1):]
+
+
 # ── Routing (pure; unit tested) ──────────────────────────────────────────────
 #
 # A policy says how one ticket is handled. It is built from layers, each
@@ -971,6 +1067,11 @@ APPROVALS = {  # the approval:<mode> label
     "review": {"review": True, "merge": "auto"},
     "human": {"merge": "human"},
 }
+# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool}
+#              under defaults or projects.<repo>; never under roles.
+DEPENDABOT_MODES = ("off", "opt-in", "on")
+DEPENDABOT_KEYS = ("merge", "fix", "authors", "major")
+DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False}
 
 
 def _policy_layer(layer: Any) -> dict:
@@ -1082,6 +1183,27 @@ def resolve_policy(cfg: dict | None, repo: str, role: str | None, labels: set[st
         fallback["to"] = to
     policy["fallback"] = fallback
     return policy
+
+
+def dependabot_settings(cfg: dict | None, repo: str) -> dict | None:
+    """The Dependabot settings for `repo`: built-in defaults, then
+    defaults.dependabot, then projects.<repo>.dependabot. None when neither layer
+    has a dependabot object. Roles layers are never read."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    defaults = cfg.get("defaults") if isinstance(cfg.get("defaults"), dict) else {}
+    projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
+    project = projects.get(repo) if isinstance(projects.get(repo), dict) else {}
+    layers = [layer for layer in (defaults.get("dependabot"), project.get("dependabot")) if isinstance(layer, dict)]
+    if not layers:
+        return None
+    out = dict(DEPENDABOT_DEFAULT)
+    out["authors"] = list(DEPENDABOT_DEFAULT["authors"])
+    for layer in layers:
+        for key in DEPENDABOT_KEYS:
+            if key in layer:
+                value = layer[key]
+                out[key] = list(value) if key == "authors" and isinstance(value, list) else value
+    return out
 
 
 def tiers(policy: dict) -> list[tuple[str, int]]:
@@ -1222,16 +1344,24 @@ class GitHub:
         """One GitHub API call. Safe requests (reads, deletes, label adds) are retried on
         a 5xx, 429 or network error; a comment, PR or merge is never sent twice. A failure
         that is still transient at the end raises TransientError."""
-        url = path if path.startswith("https://") else f"https://api.github.com{path}"
         data = json.dumps(body).encode() if body is not None else None
         safe = method in ("GET", "DELETE") or (method == "POST" and path.endswith("/labels"))
+        raw = self._send(method, path, data, safe)
+        return json.loads(raw) if raw else None
+
+    def raw(self, path: str) -> bytes:
+        """One GET that returns the body as it is (a file's bytes), with no JSON decoding."""
+        return self._send("GET", path, None, True, "application/vnd.github.raw")
+
+    def _send(self, method: str, path: str, data: bytes | None, safe: bool,
+              accept: str = "application/vnd.github+json") -> bytes:
+        url = path if path.startswith("https://") else f"https://api.github.com{path}"
         delays = list(RETRY_DELAYS) if safe else []
         while True:
-            req = urllib.request.Request(url, data=data, method=method, headers=self._headers())
+            req = urllib.request.Request(url, data=data, method=method, headers=self._headers(accept))
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    raw = resp.read()
-                    return json.loads(raw) if raw else None
+                    return resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode(errors="replace")[:300]
                 msg = f"GitHub {method} {path} -> {exc.code}: {detail}"
@@ -1243,10 +1373,10 @@ class GitHub:
                 raise TransientError(msg)
             _sleep(delays.pop(0))
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, accept: str = "application/vnd.github+json") -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.token}",
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "oompah-dispatcher",
         }
@@ -1272,6 +1402,15 @@ class GitHub:
     def r(self, path: str) -> str:
         return f"/repos/{self.repo}{path}"
 
+    def ref(self, name: str) -> dict | None:
+        """The git ref `name` (e.g. `heads/main`), or None when it does not exist."""
+        try:
+            return self.call("GET", self.r(f"/git/ref/{name}"))
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return None
+
     def login(self) -> str:
         if self._login is None:
             self._login = self.call("GET", "/user")["login"]
@@ -1289,6 +1428,9 @@ class GitHub:
 
     def issues(self, state: str = "open") -> list[dict]:
         return self.list(self.r(f"/issues?state={state}"))
+
+    def open_pulls(self) -> list[dict]:
+        return self.list(self.r("/pulls?state=open"))
 
     def comments(self, number: int) -> list[dict]:
         me = self.login()
@@ -1318,10 +1460,11 @@ class GitHub:
             if lbl != add:
                 self.remove_label(number, lbl)
 
-    def ci_state(self, sha: str) -> str:
-        """success / failure / pending across the required checks on a commit."""
+    def ci_state(self, sha: str, names: list[str] | tuple[str, ...] | None = None) -> str:
+        """success / failure / pending across the given checks on a commit, by default
+        the required ones. REQUIRED_CHECKS is read here: load_project rebinds it."""
         states = []
-        for name in REQUIRED_CHECKS:
+        for name in REQUIRED_CHECKS if names is None else tuple(names):
             runs = self.call("GET", self.r(check_runs_path(sha, name)))
             states.append(check_state(runs.get("check_runs", [])))
         if "failure" in states:
@@ -1582,6 +1725,26 @@ class Tick:
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
+
+    def pull(self, n: int) -> dict:
+        """The full pull request `n`: from this tick's open list, else one GET (cached)."""
+        if n not in self.pulls:
+            self.pulls[n] = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
+        return self.pulls[n]
+
+    def own_ticket_issue(self, pr: dict) -> int | None:
+        """The issue `pr` closes, only when the dispatcher opened it for that issue."""
+        n = closes_issue(pr.get("body"))
+        if n is None:
+            return None
+        full = pr if "head" in pr else self.pull(pr["number"])
+        if n not in self.issue_map:
+            try:
+                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
+            except RuntimeError:
+                self.issue_map[n] = {}
+        return own_ticket_pr(full, self.gh.login(), REPO, self.issue_map.get(n) or None)
 
     # Routing ─ who handles what
     def policy(self, issue: dict | None, pr: dict | None = None) -> dict:
@@ -1604,14 +1767,11 @@ class Tick:
         return agent_name(role, model if model and model != own else None)
 
     def pr_policy(self, pr: dict) -> dict:
-        n = closes_issue(pr.get("body"))
-        if n is not None and n not in self.issue_map:
-            # Not among the open issues (closed by hand, say): its labels still decide.
-            try:
-                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
-            except RuntimeError:
-                self.issue_map[n] = {}
-        return self.policy(self.issue_map.get(n if n is not None else -1) or None, pr)
+        """The policy for a PR. The issue's labels count only when the dispatcher opened
+        the PR for it (own_ticket_issue fetches a closed issue's labels too); any other
+        PR is routed by its own labels."""
+        n = self.own_ticket_issue(pr)
+        return self.policy((self.issue_map.get(n) or None) if n is not None else None, pr)
 
     def takes(self, harness: str, policy: dict) -> bool:
         """True when this Crew is the one that handles work routed to `harness` now."""
@@ -1666,9 +1826,9 @@ class Tick:
         self.say(f"#{number}: blocked")
 
     def block_pr(self, pr: dict, reason: str) -> None:
-        """Block a PR and the issue it closes."""
+        """Block a PR and, when the dispatcher opened it for an issue, that issue."""
         self.block(pr["number"], reason, label_names(pr))
-        issue_n = closes_issue(pr.get("body"))
+        issue_n = self.own_ticket_issue(pr)
         if issue_n is not None:
             self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
 
@@ -1688,6 +1848,7 @@ class Tick:
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
         self.issue_map = {i["number"]: i for i in issues}
+        self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
         self.merge_ready(prs)
@@ -1739,7 +1900,7 @@ class Tick:
                 self.notify(f"{NAME} #{n} blocked: run {detail}")
                 continue
             branch = branch_for(n, role)
-            pr = next((p for p in prs if closes_issue(p.get("body")) == n), None)
+            pr = next((p for p in prs if self.own_ticket_issue(p) == n), None)
             local = f"kirocrew/task/{base_task_id(marker['task_id'])}"
             notes = self._branch_notes(local)
             notes_new = pr is not None and notes != self._body_notes(pr)
@@ -1836,7 +1997,7 @@ class Tick:
         """Put the item back where its run started from, without counting the run:
         a dev run to status:ready, a fix run to changes-requested."""
         n = issue["number"]
-        pr = next((p for p in prs if closes_issue(p.get("body")) == n), None)
+        pr = next((p for p in prs if self.own_ticket_issue(p) == n), None)
         if marker.get("fix") and pr is not None:
             self.gh.comment(n, body + "\n" + make_marker(
                 {"kind": "dev-result", "task_id": marker["task_id"], "commits": False}))
@@ -1973,6 +2134,8 @@ class Tick:
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
+        if self.own_ticket_issue(pr) is None:
+            return  # never merge a PR the dispatcher did not open for a ticket
         marker = latest_marker(self.gh.comments(pr["number"]), "qa")
         if marker and marker.get("sha") != full["head"]["sha"]:
             # New commits after QA: review again.
@@ -2019,7 +2182,7 @@ class Tick:
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""
-        open_closers = {closes_issue(p.get("body")) for p in prs}
+        open_closers = {self.own_ticket_issue(p) for p in prs} - {None}
         waiting = {i["number"] for i in issues
                    if L_REVIEW in label_names(i) and i["number"] not in open_closers}
         if not waiting:
@@ -2030,7 +2193,7 @@ class Tick:
             self.transient("closed PRs", exc)
             return
         for pr in closed or []:
-            if pr.get("merged_at") and closes_issue(pr.get("body")) in waiting:
+            if pr.get("merged_at") and self.own_ticket_issue(pr) in waiting:
                 try:
                     self._close_merged_issue(pr)
                 except RuntimeError as exc:
@@ -2039,8 +2202,9 @@ class Tick:
     def _close_merged_issue(self, pr: dict) -> None:
         """Close the issue a merged PR names with "Closes #n". GitHub's own auto-close
         sometimes never fires, which leaves the issue open in status:in-review and holds
-        back every ticket that depends on it. Closed as completed, so spec_sync ticks it."""
-        n = closes_issue(pr.get("body"))
+        back every ticket that depends on it. Closed as completed, so spec_sync ticks it.
+        Only a PR the dispatcher opened for the issue closes it."""
+        n = self.own_ticket_issue(pr)
         if n is None:
             return
         issue = self.gh.call("GET", self.gh.r(f"/issues/{n}"))
@@ -2114,7 +2278,7 @@ class Tick:
                           "Needs a human. The failing log is in the CI feedback above.")
 
     def _start_qa_one(self, pr: dict, policy: dict | None = None) -> bool:
-        issue_n = closes_issue(pr.get("body"))
+        issue_n = self.own_ticket_issue(pr)
         if issue_n is None:
             return False
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
@@ -2177,7 +2341,9 @@ class Tick:
         for pr in prs:
             if L_CHANGES not in label_names(pr):
                 continue
-            issue_n = closes_issue(pr.get("body"))
+            issue_n = self.own_ticket_issue(pr)
+            if issue_n is None:
+                continue  # not a PR the dispatcher opened for a ticket
             issue = next((i for i in issues if i["number"] == issue_n), None)
             role = issue_role(issue) if issue else None
             if not issue or not role:
@@ -2395,6 +2561,22 @@ def rollout_routing(text: str, tag: str, sha256: str) -> str:
     return new
 
 
+def check_dependabot(where: str, value: Any) -> None:
+    """The `dependabot` object under defaults or a project: known keys, each of its type."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}.dependabot must be an object")
+    for key, item in value.items():
+        if key not in DEPENDABOT_KEYS:
+            raise ValueError(f"{where}.dependabot.{key} is not a known key")
+        if key in ("merge", "fix") and (not isinstance(item, str) or item not in DEPENDABOT_MODES):
+            raise ValueError(f"{where}.dependabot.{key} must be off, opt-in or on")
+        if key == "authors" and not (isinstance(item, list) and item
+                                     and all(isinstance(login, str) and login for login in item)):
+            raise ValueError(f"{where}.dependabot.authors must be a list of logins")
+        if key == "major" and not isinstance(item, bool):
+            raise ValueError(f"{where}.dependabot.major must be true or false")
+
+
 def check_routing(cfg: Any) -> dict:
     """Refuse a routing file that would strand work: every harness a policy names must
     be declared under `harnesses`."""
@@ -2423,6 +2605,15 @@ def check_routing(cfg: Any) -> dict:
         layers.append((f"projects.{repo}", project))
         layers += [(f"projects.{repo}.roles.{r}", v) for r, v in (project.get("roles") or {}).items()
                    if isinstance(project.get("roles"), dict)]
+    tops = [("defaults", defaults)] + [(f"projects.{repo}", p) for repo, p in cfg["projects"].items()]
+    for where, layer in tops:
+        if "dependabot" in layer:
+            check_dependabot(where, layer["dependabot"])
+        roles = layer.get("roles")
+        for role, sub in (roles.items() if isinstance(roles, dict) else ()):
+            if isinstance(sub, dict) and "dependabot" in sub:
+                raise ValueError(f"{where}.roles.{role}.dependabot is not allowed under roles; "
+                                 "put it under defaults or the project")
     for where, layer in layers:
         layer = _policy_layer(layer)
         _check_types(where, layer)

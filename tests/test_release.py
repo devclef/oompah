@@ -328,9 +328,10 @@ class ReleaseGH(td.RecGH):
         self.pull_list = list(pulls)
         self.bodies = []  # (method, path, body) of every write
         self.ci = "pending"  # state of the required checks on every commit
+        self.compare = "ahead"  # status of GET /compare/<sha>...main
 
-    def ci_state(self, sha):
-        self.events.append(("ci", sha))
+    def ci_state(self, sha, names=None):
+        self.events.append(("ci", sha) if names is None else ("ci", sha, tuple(names)))
         return self.ci
 
     def login(self):
@@ -366,6 +367,8 @@ class ReleaseGH(td.RecGH):
         if method == "GET" and path.startswith("/pulls/"):
             n = int(path.rsplit("/", 1)[1])
             return next(p for p in self.pull_list if p["number"] == n)
+        if method == "GET" and path.startswith("/compare/") and path.endswith("...main"):
+            return {"status": self.compare}
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -634,6 +637,93 @@ class WatchBumpPR(unittest.TestCase):
         again = [e for e in self.gh.events[first:] if e[0] in ReleaseOne.WRITES]
         self.assertEqual(again, [])
         self.assertEqual(len(self.notes), 1)
+
+
+class TagRelease(unittest.TestCase):
+    """_tag_release tags the merged bump commit only when main has it and CI is green."""
+
+    MERGE = "5" * 40
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        cfg = routing()
+        cfg["projects"][REPO]["release"]["auto_after_merge"] = True
+        self.rel = d.release_config(cfg, REPO)
+
+    def make(self, version='1.4.3'):
+        pr = {"number": 40, "state": "closed", "merged": True, "merge_commit_sha": self.MERGE,
+              "head": {"ref": "release/v1.4.3", "sha": "1" * 40}, "user": {"login": "bot"}}
+        gh = ReleaseGH('__version__ = "1.4.2"\n', pulls=[pr])
+        gh.files[("oompah_dispatch.py", self.MERGE)] = f'__version__ = "{version}"\n'.encode()
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "version": "1.4.3",
+                                                      "tag": "v1.4.3", "pr": 40}), "_trusted": True}]
+        tick, _ = td.make_tick(gh)
+        return gh, tick
+
+    def tick_once(self, tick):
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), self.rel, [])
+
+    def test_tag_created_only_on_main_and_green(self):
+        # Success: one POST /git/refs for the tag on the merge commit, one marker.
+        gh, tick = self.make()
+        gh.ci = "success"
+        self.tick_once(tick)
+        self.assertIn(("ci", self.MERGE, (d.CI_CHECK,)), gh.events)
+        self.assertEqual([b for b in gh.bodies if b[1] == "/git/refs"],
+                         [("POST", "/git/refs", {"ref": "refs/tags/v1.4.3", "sha": self.MERGE})])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith("Tagged v1.4.3 on 5555555."))
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-tag"),
+                         [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
+        # A second tick posts nothing new.
+        writes = len(gh.bodies)
+        self.tick_once(tick)
+        self.assertEqual(len(gh.bodies), writes)
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertFalse([b for b in gh.bodies if b[0] in ("PATCH", "DELETE")])
+
+        # main does not contain the merge commit: no tag, no comment.
+        gh, tick = self.make()
+        gh.ci, gh.compare = "success", "behind"
+        self.tick_once(tick)
+        self.assertEqual(gh.bodies, [])
+        self.assertEqual(gh.has("comment", 20), [])
+
+        # Pending CI: no tag and no comment.
+        gh, tick = self.make()
+        self.tick_once(tick)
+        self.assertEqual(gh.bodies, [])
+        self.assertEqual(gh.has("comment", 20), [])
+        self.assertEqual(gh.has("status"), [])
+
+        # Failed CI or a wrong version blocks once, with no tag.
+        for ci, version, reason in (("failure", "1.4.3", "Checks failed on 5555555; no tag."),
+                                    ("success", "1.4.2", None)):
+            with self.subTest(ci=ci, version=version):
+                gh, tick = self.make(version)
+                gh.ci = ci
+                self.tick_once(tick)
+                self.assertNotIn("tags/v1.4.3", gh.refs)
+                self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
+                posted = gh.has("comment", 20)
+                self.assertEqual(len(posted), 1)
+                if reason:
+                    self.assertEqual(posted[0][2], reason)
+                else:
+                    self.assertIn("not 1.4.3; no tag.", posted[0][2])
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:in-progress",))])
+
+    def test_existing_tag_on_merge_commit_gets_one_marker(self):
+        gh, tick = self.make()
+        gh.refs["tags/v1.4.3"] = {"ref": "refs/tags/v1.4.3",
+                                  "object": {"type": "commit", "sha": self.MERGE}}
+        self.tick_once(tick)
+        self.tick_once(tick)
+        self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release-tag")), 1)
 
 
 class MergeGuard(unittest.TestCase):

@@ -85,6 +85,10 @@ To see what a ticket would do without creating it:
 - **A ticket that keeps failing.** After `fix_runs` fix runs the next harness
   in `escalation` takes the PR branch and the failure history. After the last
   one, you are asked.
+  When GitHub reports that a PR conflicts with `main`, the dispatcher requests
+  an automatic fix run that merges `main` and resolves the conflicts; a
+  successful fix goes back through QA, while an empty or unfinished conflict
+  fix is blocked for a human.
 - **Different harnesses for different roles.** Set `harness` under
   `defaults.roles.<role>` or `projects.<repo>.roles.<role>`.
 

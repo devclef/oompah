@@ -31,6 +31,7 @@ ROOT = Path.cwd()
 REPO = os.environ.get("REPO", "")
 TASKS_PREFIX = "tasks:"
 _TASK_RE = re.compile(r"^- \[[ xX]\] (\d+)\. (.+)$")
+_TICKED_RE = re.compile(r"^- \[[xX]\] ")
 _MARKER_RE = re.compile(r"<!--\s*spec-task:\s*([\w.-]+/\d+)\s*-->")
 
 
@@ -97,6 +98,7 @@ class Task:
     agent: str
     depends: list[int]
     detail: str
+    ticked: bool = False
 
     @property
     def key(self) -> str:
@@ -115,7 +117,8 @@ def parse_tasks(spec: str, text: str) -> list[Task]:
         if m:
             if current:
                 tasks.append(_finish(spec, current))
-            current = {"n": int(m.group(1)), "title": m.group(2), "lines": []}
+            current = {"n": int(m.group(1)), "title": m.group(2), "lines": [],
+                       "ticked": bool(_TICKED_RE.match(line))}
         elif current is not None and (line.startswith("  ") or not line.strip()):
             current["lines"].append(line[2:] if line.startswith("  ") else line)
         elif current is not None:
@@ -134,7 +137,7 @@ def _finish(spec: str, raw: dict) -> Task:
     title = re.sub(r"\s*\*\*\(.*?\)\*\*\s*$", "", raw["title"]).strip()
     if not agent:
         raise ValueError(f"{spec} task {raw['n']} has no `Agent:` line")
-    return Task(spec, raw["n"], title, agent.group(1), depends, detail)
+    return Task(spec, raw["n"], title, agent.group(1), depends, detail, raw.get("ticked", False))
 
 
 def repo_url() -> str:
@@ -192,8 +195,10 @@ def sync(gh: GitHub, dry_run: bool = False) -> list[str]:
         spec = path.parent.name
         tasks = parse_tasks(spec, path.read_text())
         actions = plan(tasks, existing)
+        ticked_done = {task.key for action, task, _issue in actions
+                       if action == "create" and task.ticked}
         extra: list[str] = []
-        if any(action == "create" for action, _task, _issue in actions):
+        if any(action == "create" and not task.ticked for action, task, _issue in actions):
             sha = added_in(path)
             extra = task_labels(gh.request_of(sha) if sha else None)
         for action, task, issue in actions:
@@ -204,14 +209,18 @@ def sync(gh: GitHub, dry_run: bool = False) -> list[str]:
                 numbers[task.key] = issue["number"]
                 log.append(f"marked #{issue['number']} as {task.key}")
                 continue
+            if task.ticked:
+                log.append(f"skipped {task.key}: already ticked")
+                continue
             if known is not None and task.agent not in known:
                 log.append(f"skipped {task.key}: `{task.agent}` is not a role in .github/agents.json")
                 continue
-            missing = [d for d in task.depends if f"{spec}/{d}" not in numbers]
+            missing = [d for d in task.depends
+                       if f"{spec}/{d}" not in numbers and f"{spec}/{d}" not in ticked_done]
             if missing:
                 log.append(f"skipped {task.key}: dependencies {missing} have no issue yet")
                 continue
-            deps = [numbers[f"{spec}/{d}"] for d in task.depends]
+            deps = [numbers[f"{spec}/{d}"] for d in task.depends if f"{spec}/{d}" in numbers]
             if dry_run:
                 numbers[task.key] = -task.number
                 log.append(f"would open {task.issue_title} (deps {deps}, labels {extra})")

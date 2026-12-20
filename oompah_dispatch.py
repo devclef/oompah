@@ -101,6 +101,9 @@ UNAVAILABLE_RE = re.compile(
 # A ticket is queued again this many times for an unavailable harness before the
 # failure is treated as the ticket's own.
 MAX_UNAVAILABLE_REQUEUES = 3
+# A Dependabot fix run that stopped for an unavailable harness is not counted this many
+# times on one PR; after that the failure is the PR's own and the owner is asked.
+MAX_DEP_UNAVAILABLE = 3
 COOLDOWN = timedelta(minutes=60)
 HEARTBEAT_EVERY = timedelta(minutes=4)
 HEARTBEAT_STALE = timedelta(minutes=10)
@@ -2284,6 +2287,7 @@ class Tick:
         self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
+        self.finish_dependabot_runs(prs, runs)
         self.merge_ready(prs)
         self.merge_dependabot(prs)
         self.close_human_merged(issues, prs)
@@ -2920,6 +2924,108 @@ class Tick:
                                        **({"model": model} if model else {})}))
         self.say(f"PR #{n}: Dependabot fix run started")
         return True
+
+    def finish_dependabot_runs(self, prs: list[dict], runs: dict) -> None:
+        """Finish this Crew's Dependabot fix runs. Runs whatever the `dependabot` settings
+        say, so a run started before `fix` was turned off still ends. Only a PR with
+        `status:in-progress` and a trusted `dependabot-fix` marker is looked at; another
+        Crew's run is left to that Crew (R11.3), with one `stranded` note when its
+        heartbeat is stale (R11.4)."""
+        for pr in sorted(prs, key=lambda p: p["number"]):
+            labels = label_names(pr)
+            if L_PROGRESS not in labels:
+                continue
+            n = pr["number"]
+            try:
+                marker = latest_marker(self.gh.comments(n), "dependabot-fix")
+                if not marker:
+                    continue
+                self.owned[n] = marker.get("crew") or LEGACY_CREW
+                if not self.is_mine(marker):
+                    if self._speaks():
+                        self.note_stranded(n, self.owned[n],
+                                           resolve_policy(self.cfg, REPO, marker.get("role"), labels))
+                    continue  # another Crew's run; it finishes it
+                self._finish_dependabot_one(pr, marker, runs)
+            except RuntimeError as exc:
+                if not self.transient(f"PR #{n}: Dependabot fix finish", exc):
+                    self.say(f"PR #{n}: Dependabot fix finish failed: {http_reason(exc)}")
+
+    def _dependabot_result(self, n: int, marker: dict, commits: bool, **extra: Any) -> None:
+        """Comment the one result marker of a Dependabot fix run."""
+        text = {True: "pushed its commits to this PR",
+                False: "did not push anything"}[commits]
+        self.gh.comment(n, f"Fix run `{marker['task_id']}` {text}.\n\n"
+                        + make_marker({"kind": "dependabot-fix-result", "task_id": marker["task_id"],
+                                       "sha": marker.get("sha"), "commits": commits, **extra}))
+
+    def _finish_dependabot_one(self, pr: dict, marker: dict, runs: dict) -> None:
+        """Act on one finished Dependabot fix run: push its commits to the PR's own
+        branch with a lease on the SHA the run started from (R9), or record why not."""
+        n, task_id, sha = pr["number"], marker["task_id"], str(marker.get("sha") or "")
+        run, resumed = resolve_run(runs, task_id)
+        state = run_state(run)
+        if state == "running":
+            return
+        comments = self.gh.comments(n)
+        if any(m.get("task_id") == task_id for m in all_markers(comments, "dependabot-fix-result")):
+            # Already recorded on an earlier tick whose label change failed: finish that only.
+            self.gh.remove_label(n, L_PROGRESS)
+            return
+        role = marker.get("role") or ""
+        problem = resumed_agent_problem(run, resumed, self.agent_for(role, marker.get("model")))
+        if state != "passed" or problem:
+            unavailable = sum(m.get("unavailable") is True
+                              for m in all_markers(comments, "dependabot-fix-result"))
+            if (not problem and state == "failed" and harness_unavailable(run)
+                    and unavailable < MAX_DEP_UNAVAILABLE):
+                self._dependabot_result(n, marker, False, unavailable=True)
+                self.gh.remove_label(n, L_PROGRESS)
+                self.stand_down = True
+                self.notify(f"{NAME} Dependabot PR #{n}: harness {self.me} is out of credits "
+                            "or over its limit; standing down")
+                self.say(f"PR #{n}: harness `{self.me}` unavailable, Dependabot fix not counted")
+                return
+            self._dependabot_result(n, marker, False)
+            reason = run_failure_reason(run)
+            detail = problem or f"ended as **{state}**"
+            self.ask_dependabot(pr, sha, "run-failed", f"The Dependabot fix run `{task_id}` {detail}."
+                                + (f"\n\nWhat the run last reported:\n\n````text\n{reason}\n````"
+                                   if reason and not problem else ""))
+            return
+        local = f"kirocrew/task/{base_task_id(task_id)}"
+        ahead = git(DEV_CLONE, "rev-list", "--count", f"{marker.get('base')}..{local}", token=self.token)
+        if int(ahead.strip() or "0") == 0:
+            self._dependabot_result(n, marker, False)
+            self.gh.remove_label(n, L_PROGRESS)
+            self.say(f"PR #{n}: Dependabot fix run made no commits")
+            if dependabot_empty_runs(self.gh.comments(n), sha) >= 2:
+                self.ask_dependabot(pr, sha, "empty", "Two fix runs on this commit made no commits.")
+            return
+        fresh = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
+        ref = str((fresh.get("head") or {}).get("ref") or "")
+        bot = dependabot_settings(self.cfg, REPO) or DEPENDABOT_DEFAULT
+        if (not ref or ref == "main" or ref.startswith("agent/")
+                or not is_dependabot_pr(fresh, REPO, bot["authors"])):
+            self._dependabot_result(n, marker, False)
+            self.ask_dependabot(pr, sha, "branch", f"The fix run `{task_id}` was not pushed: this PR's "
+                                                   "branch is not a Dependabot branch in this repository.")
+            return
+        pushed = [s for s in git(DEV_CLONE, "rev-list", f"{sha}..{local}", token=self.token).split() if s]
+        try:
+            git(DEV_CLONE, "push", f"--force-with-lease=refs/heads/{ref}:{sha}", "origin",
+                f"{local}:refs/heads/{ref}", token=self.token)
+        except RuntimeError as exc:
+            if not str(exc).startswith("git push failed"):
+                raise
+            # The branch moved since the run started (Dependabot rebased): count it as empty.
+            self._dependabot_result(n, marker, False, moved=True)
+            self.gh.remove_label(n, L_PROGRESS)
+            self.say(f"PR #{n}: Dependabot branch moved; fix run not pushed")
+            return
+        self._dependabot_result(n, marker, True, pushed=pushed)
+        self.gh.remove_label(n, L_PROGRESS)
+        self.say(f"PR #{n}: Dependabot fix pushed")
 
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed

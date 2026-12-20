@@ -35,7 +35,7 @@
     - New tests: `Settings` and `CheckRouting` classes in `tests/test_dependabot.py`.
   - _Requirements: R1.1, R1.2, R1.5, R12.1, R12.2_
 
-- [ ] 2. Print the dependabot settings in explain
+- [x] 2. Print the dependabot settings in explain
   - Agent: `dev` · Depends on: 1
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R12 check_routing and explain"

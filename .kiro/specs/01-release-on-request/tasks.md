@@ -151,7 +151,7 @@
     - Tests added in `tests/test_release.py`: `test_failed_release_run_is_rerun_once_then_blocks_with_log`, `test_no_rollout_while_the_run_is_pending_or_failed`, `test_success_without_rollout_closes_the_request`.
   - _Requirements: R5.1, R5.2, R5.3, R5.4, R5.5_
 
-- [ ] 12. Add rollout_routing to set version and sha256
+- [x] 12. Add rollout_routing to set version and sha256
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R6 The rollout PR on the deployment repository" (`rollout_routing`)

@@ -70,11 +70,8 @@
       "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`",
       "release": {
         "allowed": false,
-        "version_file": "pkg/version.py",
-        "version_pattern": "^__version__ = \"(\\d+\\.\\d+\\.\\d+)\"$",
-        "tag_format": "v{version}",
-        "auto_after_merge": false,
-        "rollout": false
+        "version_file": "oompah_dispatch.py",
+        "tag_format": "v{version}"
       },
       "dependabot": {
         "merge": "opt-in",

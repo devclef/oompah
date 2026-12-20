@@ -1,4 +1,6 @@
 """tools/pr_policy.py and tools/project.py: the per-project kit."""
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -102,6 +104,8 @@ class PerRoleConfig(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         project.init(self.root, "demo", "CLAUDE.md")
         self.data = json.loads((self.root / ".github/agents.json").read_text())
+        for key in project.ROLE_MAPS:
+            self.data.pop(key, None)
 
     def test_absent_keys_leave_the_agent_unchanged(self):
         dev = project.build(self.root, "dev", self.data)
@@ -110,6 +114,109 @@ class PerRoleConfig(unittest.TestCase):
         self.assertEqual(dev["hooks"], {})
         self.assertEqual(dev["tools"], ["fs_read", "fs_write", "execute_bash", "grep", "glob"])
         self.assertEqual(dev["allowedTools"], ["fs_read", "grep", "glob"])
+
+    def test_absent_keys_render_the_legacy_bytes_exactly(self):
+        prompts = self.root / ".kiro/agents/prompts"
+        (prompts / "dev.md").write_text("DEV\n")
+        (prompts / "common.md").write_text("COMMON\n")
+        expected = """{
+  "name": "dev",
+  "description": "Works `agent:dev` tickets inside its own paths.",
+  "prompt": "DEV\\n\\nCOMMON\\n",
+  "tools": [
+    "fs_read",
+    "fs_write",
+    "execute_bash",
+    "grep",
+    "glob"
+  ],
+  "allowedTools": [
+    "fs_read",
+    "grep",
+    "glob"
+  ],
+  "hooks": {},
+  "permissions": {
+    "rules": [
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          "README.md",
+          "src/**",
+          "tests/**"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          ".kiro/**",
+          ".github/**",
+          "scripts/check.sh",
+          "CLAUDE.md",
+          "AGENTS.md"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "git status*",
+          "git diff*",
+          "git log*",
+          "git show*",
+          "git add *",
+          "git commit *",
+          "git merge*",
+          "git rev-parse*",
+          "git ls-files*",
+          "ls*",
+          "mkdir *",
+          "pwd"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "git push*",
+          "git remote*",
+          "git config*",
+          "git reset*",
+          "git checkout main*",
+          "gh *",
+          "sudo *",
+          "kubectl *",
+          "env",
+          "printenv*",
+          "*github.com*",
+          "*api.github*",
+          "cd *",
+          "*&& cd *",
+          "*; cd *",
+          "pushd *",
+          "npm -g*",
+          "npm * -g*",
+          "npm *--global*",
+          "cargo install*",
+          "pip install*",
+          "*~/*",
+          "*$HOME*",
+          "*/home/*"
+        ],
+        "effect": "deny"
+      }
+    ]
+  }
+}
+"""
+        self.assertEqual(project.render(self.root, "dev", self.data), expected)
+        with_empty_maps = dict(self.data, mcp={}, hooks={}, role_shell={})
+        self.assertEqual(project.render(self.root, "dev", with_empty_maps), expected)
 
     def test_unknown_roles_are_rejected_with_the_key_and_role(self):
         for key, config in (("mcp", {"ghost": {}}), ("hooks", {"ghost": {}}),
@@ -152,6 +259,7 @@ class PerRoleConfig(unittest.TestCase):
             "full": {"command": "uvx", "args": ["mcp-server-fetch"], "timeout": 30},
             "minimal": {"command": "run-server"},
         })
+        self.assertEqual(list(dev["mcpServers"]), ["full", "minimal"])
         self.assertIs(dev["includeMcpJson"], False)
 
     def test_mcp_tools_and_permissions_keep_their_order(self):
@@ -177,28 +285,40 @@ class PerRoleConfig(unittest.TestCase):
         self.assertTrue(mcp_rules)
         for rule in mcp_rules:
             self.assertTrue(rule.get("match"))
+        deny_rules = [rule for rule in mcp_rules if rule["effect"] == "deny"]
+        self.assertTrue(deny_rules)
+        for rule in deny_rules:
+            self.assertTrue(rule.get("exclude"))
         data["mcp"] = {"dev": {}}
         rules = project.build(self.root, "dev", data)["permissions"]["rules"]
         self.assertFalse([rule for rule in rules if rule["capability"] == "mcp"])
 
     def test_hooks_are_emitted_only_for_the_configured_role(self):
-        hooks = {"stop": [{"command": "echo stop"}], "preToolUse": [{"command": "echo pre"}]}
+        dev_hooks = {"stop": [{"command": "echo dev stop"}]}
+        qa_hooks = {"stop": [{"command": "echo qa stop"}], "preToolUse": [{"command": "echo pre"}]}
         data = dict(self.data)
-        data["hooks"] = {"dev": hooks}
-        self.assertEqual(project.build(self.root, "dev", data)["hooks"], hooks)
+        data["hooks"] = {"dev": dev_hooks, "qa": qa_hooks}
+        self.assertEqual(project.build(self.root, "dev", data)["hooks"], dev_hooks)
+        self.assertEqual(project.build(self.root, "qa", data)["hooks"], qa_hooks)
+        data["hooks"] = {"dev": dev_hooks}
+        self.assertEqual(project.build(self.root, "dev", data)["hooks"], dev_hooks)
         self.assertEqual(project.build(self.root, "qa", data)["hooks"], {})
 
     def test_role_shell_is_appended_before_qa_filters_git_writes(self):
         data = dict(self.data)
-        data["role_shell"] = {"dev": ["make *"], "qa": ["make *", "git add bad*", "git commit bad*"]}
+        data["role_shell"] = {
+            "dev": ["make *", "git add bad*", "git commit bad*"],
+            "qa": ["make *", "git add bad*", "git commit bad*"],
+        }
         dev_shell = project.build(self.root, "dev", data)["permissions"]["rules"][3]["match"]
         qa_shell = project.build(self.root, "qa", data)["permissions"]["rules"][3]["match"]
-        self.assertEqual(dev_shell[-1], "make *")
+        self.assertEqual(dev_shell[-3:], ["make *", "git add bad*", "git commit bad*"])
         self.assertIn("make *", qa_shell)
+        self.assertNotIn("git add *", qa_shell)
         self.assertNotIn("git add bad*", qa_shell)
         self.assertNotIn("git commit bad*", qa_shell)
         self.assertIn("git add .qa*", qa_shell)
-        self.assertIn("git commit *", qa_shell)
+        self.assertEqual(qa_shell.count("git commit *"), 1)
 
     def test_agents_rejects_an_invalid_map_without_writing(self):
         data = dict(self.data)
@@ -206,6 +326,79 @@ class PerRoleConfig(unittest.TestCase):
         (self.root / ".github/agents.json").write_text(json.dumps(data))
         self.assertEqual(project.agents(self.root, check=False), 1)
         self.assertFalse((self.root / ".kiro/agents/dev.json").exists())
+
+    def test_agents_failure_names_each_unknown_role_and_its_key(self):
+        cases = (
+            ("mcp", {"ghost": {"srv": {"command": "run"}}}),
+            ("hooks", {"ghost": {"stop": []}}),
+            ("role_shell", {"ghost": ["make *"]}),
+        )
+        for key, config in cases:
+            with self.subTest(key=key):
+                data = dict(self.data)
+                data[key] = config
+                (self.root / ".github/agents.json").write_text(json.dumps(data))
+                for check in (False, True):
+                    result, output = run_agents(self.root, check)
+                    self.assertEqual(result, 1)
+                    self.assertIn(key, output)
+                    self.assertIn("ghost", output)
+                self.assertFalse((self.root / ".kiro/agents/dev.json").exists())
+
+    def test_agents_failure_names_a_commandless_server_and_its_role(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {"fetch": {"args": ["mcp-server-fetch"]}}}
+        (self.root / ".github/agents.json").write_text(json.dumps(data))
+        for check in (False, True):
+            result, output = run_agents(self.root, check)
+            self.assertEqual(result, 1)
+            for text in ("mcp", "dev", "fetch", "command"):
+                self.assertIn(text, output)
+        self.assertFalse((self.root / ".kiro/agents/dev.json").exists())
+
+    def test_agents_check_detects_each_new_generated_section(self):
+        cases = (
+            ("mcp", {"dev": {"srv": {"command": "run"}}}),
+            ("hooks", {"dev": {"stop": [{"command": "echo stop"}]}}),
+            ("role_shell", {"dev": ["make *"]}),
+        )
+        for key, config in cases:
+            with self.subTest(key=key):
+                root = Path(tempfile.mkdtemp())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    project.init(root, "demo", "CLAUDE.md")
+                path = root / ".github/agents.json"
+                data = json.loads(path.read_text())
+                for optional in project.ROLE_MAPS:
+                    data.pop(optional, None)
+                path.write_text(json.dumps(data))
+                self.assertEqual(run_agents(root, check=False)[0], 0)
+                self.assertEqual(run_agents(root, check=True)[0], 0)
+
+                data[key] = config
+                path.write_text(json.dumps(data))
+                result, output = run_agents(root, check=True)
+                self.assertEqual(result, 1)
+                self.assertIn(".kiro/agents/dev.json", output)
+                self.assertNotIn(".kiro/agents/qa.json", output)
+
+                regenerated = json.loads(project.render(root, "dev", data))
+                if key == "mcp":
+                    self.assertIn("mcpServers", regenerated)
+                elif key == "hooks":
+                    self.assertIn("stop", regenerated["hooks"])
+                else:
+                    shell = regenerated["permissions"]["rules"][3]["match"]
+                    self.assertIn("make *", shell)
+                self.assertEqual(run_agents(root, check=False)[0], 0)
+                self.assertEqual(run_agents(root, check=True)[0], 0)
+
+
+def run_agents(root, check):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        result = project.agents(root, check=check)
+    return result, output.getvalue()
 
 
 if __name__ == "__main__":

@@ -228,7 +228,10 @@ publishes the file and its checksum.
      when `main` contains it, the CI check is green on it and its version
      file holds the new version, then posts one `Tagged <tag> on <sha>.`
      comment. Failed checks or a wrong version block the request. It only
-     creates tags, never moves or deletes one.
+     creates tags, never moves or deletes one. With `auto_after_merge` off,
+     it posts one comment per merge commit with the `git tag` and
+     `git push` commands, and records the tag once a human pushes it. A tag
+     that already exists on another commit blocks the request.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

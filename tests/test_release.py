@@ -329,6 +329,7 @@ class ReleaseGH(td.RecGH):
         self.bodies = []  # (method, path, body) of every write
         self.ci = "pending"  # state of the required checks on every commit
         self.compare = "ahead"  # status of GET /compare/<sha>...main
+        self.tag_objects = {}  # annotated tag object sha -> GET /git/tags/<sha> body
 
     def ci_state(self, sha, names=None):
         self.events.append(("ci", sha) if names is None else ("ci", sha, tuple(names)))
@@ -369,6 +370,8 @@ class ReleaseGH(td.RecGH):
             return next(p for p in self.pull_list if p["number"] == n)
         if method == "GET" and path.startswith("/compare/") and path.endswith("...main"):
             return {"status": self.compare}
+        if method == "GET" and path.startswith("/git/tags/"):
+            return self.tag_objects[path.removeprefix("/git/tags/")]
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -724,6 +727,63 @@ class TagRelease(unittest.TestCase):
         self.tick_once(tick)
         self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
         self.assertEqual(len(d.all_markers(gh.comments_by[20], "release-tag")), 1)
+
+    def test_manual_tag_mode_comments_once_and_waits(self):
+        gh, tick = self.make()
+        manual = d.release_config(routing(), REPO)
+        self.assertIs(manual["auto_after_merge"], False)
+        for _ in range(2):
+            tick._release_one(rel_issue(20, "release", "status:in-progress"), manual, [])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith(
+            f"Bump PR merged as 5555555. Tag it to release: "
+            f"`git tag v1.4.3 {self.MERGE} && git push origin v1.4.3`."))
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-push"),
+                         [{"kind": "release-push", "sha": self.MERGE}])
+        self.assertFalse([b for b in gh.bodies if b[0] == "POST"])
+        self.assertFalse([e for e in gh.events if str(e[1]).startswith("/compare/")])
+
+        # A human pushes the tag; the next tick records it once.
+        gh.refs["tags/v1.4.3"] = {"ref": "refs/tags/v1.4.3",
+                                  "object": {"type": "commit", "sha": self.MERGE}}
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), manual, [])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-tag"),
+                         [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
+        self.assertEqual(len(gh.has("comment", 20)), 2)
+        self.assertFalse([b for b in gh.bodies if b[0] == "POST"])
+
+    def test_tag_on_another_commit_blocks_and_is_never_moved(self):
+        other = "9" * 40
+        for kind in ("commit", "tag"):
+            with self.subTest(kind=kind):
+                gh, tick = self.make()
+                gh.ci = "success"
+                if kind == "tag":  # annotated: the ref names a tag object, read via /git/tags
+                    gh.tag_objects["7" * 40] = {"object": {"type": "commit", "sha": other}}
+                    target = {"type": "tag", "sha": "7" * 40}
+                else:
+                    target = {"type": "commit", "sha": other}
+                gh.refs["tags/v1.4.3"] = {"ref": "refs/tags/v1.4.3", "object": target}
+                tick.cfg = routing()
+                tick.cfg["projects"][REPO]["release"]["auto_after_merge"] = True
+                tick.me = "local"
+                tick.release([rel_issue(20, "release", "status:in-progress")], [])
+                if kind == "tag":
+                    self.assertIn(("GET", "/git/tags/" + "7" * 40), gh.events)
+                # Later ticks see status:blocked and leave the request alone.
+                for _ in range(3):
+                    tick.release([rel_issue(20, "release", "status:blocked")], [])
+                posted = gh.has("comment", 20)
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(posted[0][2], "Tag v1.4.3 exists on 9999999, not on the merge "
+                                               "commit 5555555. The dispatcher never moves a tag.")
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:in-progress",))])
+                self.assertFalse([e for e in gh.events if e[0] in ("PATCH", "DELETE")])
+                self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
+                self.assertEqual(gh.refs["tags/v1.4.3"]["object"], target)
+                self.assertFalse(d.all_markers(gh.comments_by[20], "release-tag"))
 
 
 class MergeGuard(unittest.TestCase):

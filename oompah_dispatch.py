@@ -2506,7 +2506,9 @@ class Tick:
 
     def _tag_release(self, issue: dict, marker: dict, rel: dict, merge_sha: str) -> None:
         """Tag the merged bump commit (design R4). A tag already on merge_sha gets
-        one `release-tag` marker. With auto_after_merge, the tag is made only when
+        one `release-tag` marker; a tag on another commit blocks once and is never
+        moved. Without auto_after_merge, one `release-push` comment per merge
+        commit tells a human how to tag it. With it, the tag is made only when
         main contains merge_sha, CI_CHECK is green on it and its version file holds
         the planned version: one POST /git/refs, never PATCH or DELETE. The marker
         check and the ref read before the POST keep it to one tag and one notice."""
@@ -2519,8 +2521,18 @@ class Tick:
                                + make_marker({"kind": "release-tag", "tag": tag, "sha": merge_sha}))
             self.say(f"#{n}: tag {tag} found on {sha7}")
             return
-        if found is not None or rel.get("auto_after_merge") is not True:
-            return  # another commit, and manual mode, come in a later task
+        if found is not None:
+            self.block(n, f"Tag {tag} exists on {found[:7]}, not on the merge commit {sha7}. "
+                          "The dispatcher never moves a tag.", label_names(issue))
+            return
+        if rel.get("auto_after_merge") is not True:
+            if marker_comments(self.gh.comments(n), "release-push", merge_sha):
+                return
+            self.gh.comment(n, f"Bump PR merged as {sha7}. Tag it to release: "
+                               f"`git tag {tag} {merge_sha} && git push origin {tag}`.\n\n"
+                               + make_marker({"kind": "release-push", "sha": merge_sha}))
+            self.say(f"#{n}: bump PR merged as {sha7}; waiting for a human to tag {tag}")
+            return
         cmp = self.gh.call("GET", self.gh.r(f"/compare/{merge_sha}...main"))
         if (cmp or {}).get("status") not in ("identical", "ahead"):
             return  # main does not contain the merge commit yet

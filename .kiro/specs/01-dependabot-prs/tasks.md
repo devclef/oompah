@@ -128,7 +128,7 @@
     - New tests: `OffByDefault` (merge part) and `Merge` classes in `tests/test_dependabot.py`.
   - _Requirements: R1.3, R1.4, R5.1, R5.2, R5.3, R5.5, R5.6, R10.4, R11.1_
 
-- [ ] 10. Build the fix run spec and the fix run counters
+- [x] 10. Build the fix run spec and the fix run counters
   - Agent: `dev` · Depends on: 5
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R6 Fix when red" (`check_states`, `dependabot_spec`, counting), "R2 Allowed authors, from the API only" (data fence)

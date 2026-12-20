@@ -18,6 +18,10 @@ agents.json keys read here, besides `roles` and `shared`:
   descriptions  {role: one line}; a default is used when missing
   shell         commands every role may run, e.g. ["cargo *", "npm *"]
   owner_only    extra paths no role may change
+  mcp           {role: {server: {command, args, timeout, deny}}}; MCP servers
+                a role gets; deny lists tool names of that server it may not call
+  hooks         {role: hooks object}; emitted into that role's agent file as is
+  role_shell    {role: [command patterns]}; extra shell for one role
 """
 from __future__ import annotations
 
@@ -37,6 +41,54 @@ DENY_SHELL = [
     "cd *", "*&& cd *", "*; cd *", "pushd *", "npm -g*", "npm * -g*",
     "npm *--global*", "cargo install*", "pip install*", "*~/*", "*$HOME*", "*/home/*",
 ]
+ROLE_MAPS = ("mcp", "hooks", "role_shell")
+
+
+def validate(ownership: dict) -> None:
+    """Reject per-role maps that name an unknown role or an unusable MCP server.
+
+    `qa` is implicit: agents.json need not list it under `roles`.
+    """
+    known = set(ownership.get("roles") or {}) | {"qa"}
+    for key in ROLE_MAPS:
+        value = ownership.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise ValueError(f"{key}: expected an object keyed by role")
+        for role, config in value.items():
+            if role not in known:
+                raise ValueError(f"{key}: role {role!r} is not in roles or the implicit 'qa' role")
+            if key == "mcp":
+                if not isinstance(config, dict):
+                    raise ValueError(f"mcp: role {role!r} must be an object keyed by server")
+                for name, server in config.items():
+                    if not isinstance(server, dict) or "command" not in server:
+                        raise ValueError(f"mcp: server {name!r} for role {role!r} has no command")
+                    deny = server.get("deny")
+                    if "deny" in server and (
+                        not isinstance(deny, list)
+                        or not all(isinstance(tool, str) for tool in deny)
+                    ):
+                        raise ValueError(
+                            f"mcp: server {name!r} for role {role!r} deny must be "
+                            "a list of tool names"
+                        )
+            elif key == "hooks":
+                if not isinstance(config, dict):
+                    raise ValueError(f"hooks: role {role!r} must be an object")
+            elif not isinstance(config, list) or not all(isinstance(s, str) for s in config):
+                raise ValueError(f"role_shell: role {role!r} must be a list of command patterns")
+
+
+def mcp_server(spec: dict) -> dict:
+    """The part of an agents.json MCP server entry that an agent file carries."""
+    server = {"command": spec["command"]}
+    if "args" in spec:
+        server["args"] = spec["args"]
+    if "timeout" in spec:
+        server["timeout"] = spec["timeout"]
+    return server
 
 
 def prompt_text(root: Path, role: str) -> str:
@@ -45,7 +97,9 @@ def prompt_text(root: Path, role: str) -> str:
 
 
 def build(root: Path, role: str, ownership: dict) -> dict:
-    shell = list(ownership.get("shell") or []) + GIT_SHELL
+    validate(ownership)
+    role_shell = list((ownership.get("role_shell") or {}).get(role) or [])
+    shell = list(ownership.get("shell") or []) + GIT_SHELL + role_shell
     if role == "qa":
         write = [".qa/**"]
         shell = [s for s in shell if not s.startswith(("git add", "git commit"))]
@@ -61,21 +115,47 @@ def build(root: Path, role: str, ownership: dict) -> dict:
     # by name instead of the whole folder.
     if role != "qa" and any(p.startswith(".kiro/") for p in ownership["roles"][role]):
         deny = [p for p in deny if p != ".kiro/**"] + [".kiro/agents/**"]
-    return {
+    servers = {
+        name: mcp_server(spec)
+        for name, spec in ((ownership.get("mcp") or {}).get(role) or {}).items()
+    }
+    hooks = (ownership.get("hooks") or {}).get(role)
+    spec = {
         "name": role,
         "description": description,
         "prompt": prompt_text(root, role),
-        "tools": ["fs_read", "fs_write", "execute_bash", "grep", "glob"],
-        "allowedTools": ["fs_read", "grep", "glob"],
-        "hooks": {},
-        "permissions": {"rules": [
-            {"capability": "fs_read", "effect": "allow"},
-            {"capability": "fs_write", "match": write, "effect": "allow"},
-            {"capability": "fs_write", "match": deny, "effect": "deny"},
-            {"capability": "shell", "match": shell, "effect": "allow"},
-            {"capability": "shell", "match": DENY_SHELL, "effect": "deny"},
-        ]},
     }
+    if servers:
+        spec["mcpServers"] = servers
+    spec["tools"] = ["fs_read", "fs_write", "execute_bash", "grep", "glob"]
+    spec["allowedTools"] = ["fs_read", "grep", "glob"]
+    spec["hooks"] = hooks if hooks is not None else {}
+    if servers:
+        spec["includeMcpJson"] = False
+        spec["tools"] += [f"@{name}" for name in servers]
+        spec["allowedTools"] += [f"@{name}" for name in servers]
+    rules = [
+        {"capability": "fs_read", "effect": "allow"},
+        {"capability": "fs_write", "match": write, "effect": "allow"},
+        {"capability": "fs_write", "match": deny, "effect": "deny"},
+        {"capability": "shell", "match": shell, "effect": "allow"},
+        {"capability": "shell", "match": DENY_SHELL, "effect": "deny"},
+    ]
+    if servers:
+        configured = (ownership.get("mcp") or {}).get(role) or {}
+        for name in servers:
+            rules.append({"capability": "mcp", "match": [f"{name}/*"], "effect": "allow"})
+            denied = configured[name].get("deny") or []
+            if denied:
+                # A deny beats an allow, so list the refused tools right after
+                # the server's allow rule.
+                rules.append({
+                    "capability": "mcp",
+                    "match": [f"{name}/{tool}" for tool in denied],
+                    "effect": "deny",
+                })
+    spec["permissions"] = {"rules": rules}
+    return spec
 
 
 def render(root: Path, role: str, ownership: dict) -> str:
@@ -84,6 +164,11 @@ def render(root: Path, role: str, ownership: dict) -> str:
 
 def agents(root: Path, check: bool) -> int:
     ownership = json.loads((root / ".github" / "agents.json").read_text())
+    try:
+        validate(ownership)
+    except ValueError as exc:
+        print(f"invalid .github/agents.json: {exc}")
+        return 1
     stale = []
     for role in [*ownership["roles"], "qa"]:
         path = root / ".kiro" / "agents" / f"{role}.json"

@@ -2299,6 +2299,8 @@ class Tick:
             return
         if self.claim(issues, prs):
             return
+        # Bump fixes go last, so they never take a slot a ticket could use this tick.
+        self.start_dependabot_fix(prs, issues)
 
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
@@ -2810,6 +2812,114 @@ class Tick:
                                 "merge workflow changes; merge it yourself.")
             return True
         return False
+
+    def start_dependabot_fix(self, prs: list[dict], issues: list[dict]) -> bool:
+        """Start one fix run on a red Dependabot PR. Off with no `dependabot` object or
+        `fix: "off"`: then no GitHub call is made. Runs after tickets, takes at most one
+        slot per project per Crew, and returns True when the tick should stop: a run
+        started, or a start failed after the run may have begun."""
+        bot = dependabot_settings(self.cfg, REPO)
+        if not bot or bot.get("fix", "off") == "off":
+            return False
+        if self.at_limit(issues, prs):
+            return False
+        if any(L_PROGRESS in label_names(p) and self._inflight_mine(p) for p in prs):
+            return False  # one Dependabot fix run in flight per project per Crew (R10.3)
+        for pr in sorted(prs, key=lambda p: p["number"]):
+            labels = label_names(pr)
+            if not mode_applies(bot["fix"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
+                continue
+            try:
+                if self._start_dependabot_fix_one(pr, bot):
+                    return True
+            except RuntimeError as exc:
+                if not self.transient(f"PR #{pr['number']}: Dependabot fix start", exc):
+                    sha = ((self.pull(pr["number"]).get("head") or {}).get("sha")) or ""
+                    if sha:
+                        self.ask_dependabot(pr, sha, "error", "The dispatcher could not start the "
+                                                              f"fix run: {http_reason(exc)}.")
+                    else:
+                        self.say(f"PR #{pr['number']}: Dependabot fix start failed: {http_reason(exc)}")
+                return True  # stop this tick; a run may be going without its label
+        return False
+
+    def _start_dependabot_fix_one(self, pr: dict, settings: dict) -> bool:
+        """Start a fix run on one red Dependabot PR. True when a run started (or the
+        PR was taken by another Crew in the meantime); False to look at the next PR."""
+        n = pr["number"]
+        full = self.pull(n)
+        if not is_dependabot_pr(full, REPO, settings["authors"]):
+            return False
+        sha, ref = full["head"]["sha"], full["head"]["ref"]
+        if self._dependabot_gate(pr, full, settings, merge=False):
+            return False
+        states = self.gh.check_states(sha)
+        if states.get(CI_CHECK) != "failure":
+            others = [s for name, s in states.items() if name != "policy"]
+            if states.get("policy") == "failure" and all(s == "success" for s in others):
+                self.ask_dependabot(pr, sha, "policy",
+                                    "The `policy` check failed on this Dependabot PR; a fix run cannot change that.")
+            return False
+        files = self.gh.pr_files(n)
+        role, why = fix_role_for(files, read_agents_json())
+        if not role:
+            listed = ", ".join(f"`{f}`" for f in files[:20])
+            reason = ("it changes owner-only files" if why == "owner-only"
+                      else "no single role owns every changed file")
+            self.ask_dependabot(pr, sha, why, f"No fix run for this Dependabot PR: {reason}. Files: {listed}.")
+            return False
+        comments = self.gh.comments(n)
+        if dependabot_empty_runs(comments, sha) >= 2:
+            return False  # two runs made no commits on this SHA; already asked
+        labels = label_names(pr)
+        policy = resolve_policy(self.cfg, REPO, role, labels)
+        harness, tier, used_up = fix_route(policy, dependabot_fix_attempts_by(comments))
+        if not self.takes(harness, policy):
+            return False  # this attempt belongs to another Crew
+        if used_up:
+            tried = ", then ".join(f"`{name}`" for name, _runs in tiers(policy))
+            self.ask_dependabot(pr, sha, "used-up", f"Fix runs used up (tried {tried}).")
+            return False
+        if not marker_comments(comments, "feedback", sha):
+            failed = self.gh.failed_checks(sha)
+            if not failed:
+                return False  # a newer run started in between; look again next tick
+            self.gh.comment(n, ci_failure_comment(failed, sha) + "\n\n"
+                            + make_marker({"kind": "feedback", "source": "ci", "sha": sha}))
+            comments = self.gh.comments(n)
+        if tier and not any(m.get("to") == harness for m in all_markers(comments, "escalated")):
+            before = tiers(policy)[tier - 1][0]
+            self.gh.comment(n, f"`{before}` did not get this through in its fix runs. "
+                               f"Escalated to `{harness}`.\n\n"
+                            + make_marker({"kind": "escalated", "to": harness}))
+            self.notify(f"{NAME} Dependabot PR #{n} escalated from {before} to {harness}")
+            self.say(f"PR #{n}: escalated to {harness}")
+        feedback_comment = next((c for c in reversed(comments)
+                                 if c.get("_trusted") and latest_marker([c], "feedback")), None)
+        feedback = _MARKER_RE.sub("", (feedback_comment or {}).get("body") or "").strip()
+        try:
+            checkout_base(DEV_CLONE, self.token, f"fix/pr-{n}", ref, merge_main=True)
+        except RuntimeError as exc:
+            if not str(exc).startswith("could not merge origin/main"):
+                raise
+            self.ask_dependabot(pr, sha, "conflict", "This Dependabot PR does not merge cleanly with `main`, "
+                                                     "so a fix run could not reproduce CI.")
+            return False
+        base = git(DEV_CLONE, "rev-parse", "HEAD").strip()
+        if self.taken(n, L_PROGRESS, L_BLOCKED):
+            return True
+        model = self.model_of(policy)
+        spec = dependabot_spec(full, role, feedback, self.gh.pr_commits(n), owned_paths(role))
+        task_id = self.start_run(spec, agent=self.agent_for(role, model), workspace=DEV_CLONE,
+                                 name=f"dependabot-{n}")
+        new = [L_PROGRESS] + ([] if any(x.startswith("agent:") for x in labels) else [f"agent:{role}"])
+        self.gh.add_labels(n, *new)
+        self.gh.comment(n, f"Fix run started on `{self.me}` for this Dependabot PR (run `{task_id}`).\n\n"
+                        + make_marker({"kind": "dependabot-fix", "task_id": task_id, "role": role,
+                                       "crew": self.me, "tier": harness, "sha": sha, "base": base,
+                                       **({"model": model} if model else {})}))
+        self.say(f"PR #{n}: Dependabot fix run started")
+        return True
 
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed

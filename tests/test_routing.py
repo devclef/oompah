@@ -88,6 +88,65 @@ class ResolvePolicy(unittest.TestCase):
         policy = d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {"escalate:claude"})
         self.assertEqual(d.tiers(policy), [("local", 2), ("claude", 2)])
 
+    def test_model_layers_apply_in_order(self):
+        routing = cfg(model="d", roles={"backend-dev": {"model": "dr"}})
+        routing["harnesses"]["local"]["model"] = "h"
+        self.assertEqual(d.model_for(routing, d.resolve_policy(routing, "x/y", "frontend-dev", set()), "local"), "d")
+        self.assertEqual(d.model_for(routing, d.resolve_policy(routing, "x/y", "backend-dev", set()), "local"), "dr")
+        routing["projects"][REPO].update({"model": "p", "roles": {"backend-dev": {"model": "pr"}}})
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "pr")
+        policy = d.resolve_policy(routing, REPO, "frontend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "p")
+        self.assertIsNone(d.model_for({}, d.resolve_policy({}, REPO, "x", set()), "local"))
+        self.assertEqual(d.model_for(routing, {}, "local"), "h")
+
+    def test_model_label_wins_and_a_fix_run_recomputes_it(self):
+        routing = cfg(model="d", escalation=[{"harness": "claude", "fix_runs": 1}])
+        routing["harnesses"]["local"]["models"] = ["d", "big"]
+        routing["harnesses"]["kiro"]["models"] = ["d", "big"]
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        labels = {"model:big"}
+        # first dev run on local
+        policy = d.resolve_policy(routing, REPO, "backend-dev", labels)
+        self.assertEqual(d.model_for(routing, policy, "local"), "big")
+        # a fix run starts later: the policy is resolved again from the labels, and the
+        # harness the fix route picks decides whether the label's model still holds
+        policy = d.resolve_policy(routing, REPO, "backend-dev", labels)
+        name, _, _ = d.fix_route(policy, {"local": 3})
+        self.assertEqual(name, "claude")
+        self.assertEqual(d.model_for(routing, policy, name, d.step_model(policy, name)), "d")
+        # the label removed between runs: back to the layers
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "d")
+
+    def test_a_model_the_harness_does_not_accept_is_ignored(self):
+        routing = cfg(model="d")
+        routing["harnesses"]["local"]["models"] = ["d", "small"]
+        routing["harnesses"]["kiro"]["models"] = ["other"]
+        routing["harnesses"]["kiro"]["model"] = "other"
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        routing["projects"][REPO]["model"] = "nope"
+        policy = d.resolve_policy(routing, REPO, "backend-dev", {"model:small"})
+        self.assertEqual(d.model_for(routing, policy, "local"), "small")
+        self.assertEqual(d.model_for(routing, policy, "kiro"), "other")
+        policy = d.resolve_policy(routing, REPO, "backend-dev", {"model:unlisted"})
+        self.assertNotIn("unlisted", policy["model_layers"])
+        self.assertEqual(d.model_for(routing, policy, "local"), "d")
+
+    def test_escalation_entry_carries_its_own_model(self):
+        routing = cfg(model="d", escalation=[{"harness": "claude", "model": "opus"}])
+        routing["harnesses"]["claude"]["models"] = ["opus", "d"]
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "claude", d.step_model(policy, "claude")), "opus")
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        self.assertEqual(d.model_for(routing, policy, "claude", d.step_model(policy, "claude")), "d")
+
+    def test_no_model_keys_leaves_the_policy_unchanged(self):
+        policy = d.resolve_policy(cfg(), REPO, "backend-dev", {"approval:human"})
+        self.assertEqual(set(policy), set(d.BUILTIN_POLICY))
+        self.assertIsNone(d.model_for(cfg(), policy, "local"))
+
     def test_example_routing_file(self):
         d.check_routing(ROUTING)
         dev = d.resolve_policy(ROUTING, REPO, "backend-dev", set())

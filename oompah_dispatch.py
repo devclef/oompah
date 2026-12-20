@@ -965,15 +965,61 @@ APPROVALS = {  # the approval:<mode> label
 
 
 def _policy_layer(layer: Any) -> dict:
-    return {k: v for k, v in layer.items() if k in BUILTIN_POLICY} if isinstance(layer, dict) else {}
+    return {k: v for k, v in layer.items() if k in BUILTIN_POLICY or k == "model"} if isinstance(layer, dict) else {}
 
 
-def label_overrides(labels: set[str], harnesses: set[str], fix_runs: int = MAX_FIX_ATTEMPTS) -> dict:
+def accepts_model(cfg: dict | None, harness: str, model: Any) -> bool:
+    """A harness accepts a model when its `models` list names it. With no list it
+    accepts any, so a routing.json that never writes `models` is unchanged."""
+    if not isinstance(model, str) or not model:
+        return False
+    listed = ((cfg or {}).get("harnesses") or {}).get(harness)
+    listed = listed.get("models") if isinstance(listed, dict) else None
+    return not isinstance(listed, list) or model in listed
+
+
+def model_for(cfg: dict | None, policy: dict, harness: str, step_model: str | None = None) -> str | None:
+    """The model `harness` runs on, highest layer first: the escalation entry's own
+    model, the ticket's `model:` label, project role, project, defaults role,
+    defaults, then harnesses.<name>.model. A model the harness does not accept is
+    skipped and the next layer down is used; it never blocks. None: the agent's
+    own model. Call it at the start of every run, so a fix run on another harness
+    re-checks what the first run chose."""
+    for model in [step_model, *(policy.get("model_layers") or [])]:
+        if accepts_model(cfg, harness, model):
+            return model
+    own = (((cfg or {}).get("harnesses") or {}).get(harness) or {}).get("model")
+    return own if isinstance(own, str) and own else None
+
+
+def step_model(policy: dict, harness: str) -> str | None:
+    """The `model` an escalation entry for `harness` carries, if any."""
+    for step in policy.get("escalation") or []:
+        if isinstance(step, dict) and step.get("harness") == harness and isinstance(step.get("model"), str):
+            return step["model"]
+    return None
+
+
+def _label_models(cfg: dict) -> set[str] | None:
+    """Models a `model:` label may name: every model some harness lists. None when a
+    harness lists none, because it takes any name."""
+    out: set[str] = set()
+    for h in (cfg.get("harnesses") or {}).values():
+        listed = h.get("models") if isinstance(h, dict) else None
+        if not isinstance(listed, list):
+            return None
+        out |= {m for m in listed if isinstance(m, str)}
+    return out
+
+
+def label_overrides(labels: set[str], harnesses: set[str], fix_runs: int = MAX_FIX_ATTEMPTS,
+                    models: set[str] | None = None) -> dict:
     """What the labels on a ticket change in its policy. A label that names an
     unknown harness or mode is ignored, so a typo never strands a ticket.
 
       harness:<name>    reviewer:<name>    approval:auto|review|human
       escalate:<name>|none                 fallback:<name>|none
+      model:<name>      a model some harness lists in `models` (`models` None: any)
     """
     out: dict[str, Any] = {}
     for label in sorted(labels):
@@ -988,6 +1034,8 @@ def label_overrides(labels: set[str], harnesses: set[str], fix_runs: int = MAX_F
             out["escalation"] = []
         elif key == "escalate" and value in harnesses:
             out["escalation"] = [{"harness": value, "fix_runs": fix_runs}]
+        elif key == "model" and (models is None or value in models):
+            out["model"] = value
         elif key == "fallback" and value == "none":
             out["fallback_to"] = []
         elif key == "fallback" and value in harnesses:
@@ -1006,8 +1054,18 @@ def resolve_policy(cfg: dict | None, repo: str, role: str | None, labels: set[st
                   project, (project.get("roles") or {}).get(role)):
         policy.update(_policy_layer(layer))
     harnesses = set(cfg.get("harnesses") or {}) | {LEGACY_CREW}
-    over = label_overrides(labels, harnesses, int(policy["fix_runs"]))
+    over = label_overrides(labels, harnesses, int(policy["fix_runs"]), _label_models(cfg))
     to = over.pop("fallback_to", None)
+    # model layers, highest first; a harness that rejects one uses the next (model_for)
+    def layer_model(layer: Any) -> Any:
+        return layer.get("model") if isinstance(layer, dict) else None
+    roles = project.get("roles") if isinstance(project.get("roles"), dict) else {}
+    chain = [over.pop("model", None), layer_model(roles.get(role)), layer_model(project),
+             layer_model((defaults.get("roles") or {}).get(role)), layer_model(defaults)]
+    policy.pop("model", None)
+    chain = [m for m in chain if isinstance(m, str) and m]
+    if chain:
+        policy["model_layers"] = chain
     policy.update(over)
     fallback = dict(BUILTIN_POLICY["fallback"])
     fallback.update(policy["fallback"] if isinstance(policy["fallback"], dict) else {})

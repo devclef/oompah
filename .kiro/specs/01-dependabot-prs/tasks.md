@@ -102,7 +102,7 @@
     - New tests: `Globs` class in `tests/test_dependabot.py`.
   - _Requirements: R7.1, R7.2, R7.3_
 
-- [ ] 8. Ask the owner once per head SHA and gate untrusted or major pull requests
+- [x] 8. Ask the owner once per head SHA and gate untrusted or major pull requests
   - Agent: `dev` · Depends on: 5, 6, 7
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R6 Fix when red" (`Tick.ask_dependabot` only), "R2 Allowed authors, from the API only", "R5 Merge when green" (`_dependabot_gate`), "R8 Major-version bumps"

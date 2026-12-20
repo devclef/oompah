@@ -114,7 +114,7 @@
     - Tests added in `tests/test_release.py`: `test_refusals_block_with_one_comment`, `test_accepted_request_opens_branch_commit_and_pr`, `test_a_second_tick_creates_nothing_again`, `test_issue_text_is_never_used_as_a_command`.
   - _Requirements: R2.3, R2.4, R2.8, R3.1, R3.2, R3.3, R3.5_
 
-- [ ] 9. Watch the bump PR and never merge it
+- [x] 9. Watch the bump PR and never merge it
   - Agent: `dev` · Depends on: 8
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R3 The version bump as a pull request" > "Watching the bump PR"

@@ -511,9 +511,12 @@ def qa_pr_body_lines(pr: dict) -> list[str]:
 
 
 def dev_spec(issue: dict, role: str, feedback: str | None = None,
-             paths: list[str] | None = None) -> str:
+             paths: list[str] | None = None, *, conflict: bool = False) -> str:
     """Task Runner spec for a dev or fix run. The ticket body is untrusted
-    input; it is quoted and fenced, never treated as instructions about tools."""
+    input; it is quoted and fenced, never treated as instructions about tools.
+
+    ``conflict`` marks a fix run for a PR GitHub cannot merge: its checkout
+    keeps the stopped ``git merge origin/main`` for the agent to resolve."""
     if role in SPEC_ROLES:
         return spec_author_spec(issue, role, feedback, paths)
     if feedback:
@@ -550,6 +553,9 @@ def dev_spec(issue: dict, role: str, feedback: str | None = None,
         "- Do only what the ticket below asks, inside its Scope paths.",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
         WORKTREE_RULE,
+        *(["- `git merge --no-edit origin/main` has stopped on conflicts in this worktree. "
+           "Resolve every conflict while keeping both sides' intent. Run targeted checks, "
+           "then commit the merge."] if conflict else []),
         "- If the ticket wants something in the PR description (a claim table, a list of "
         "changed tests, an OUT OF SCOPE list, a recorded run), put it in the body of "
         "the commit that makes the related code change. Do not make an empty commit "
@@ -1703,6 +1709,7 @@ def checkout_base(
     remote_ref: str,
     *,
     merge_main: bool = False,
+    leave_conflicts: bool = False,
 ) -> None:
     """Point the clone's HEAD at a fresh local branch for the Task Runner to
     branch from. The Task Runner creates its worktree from this HEAD.
@@ -1712,6 +1719,10 @@ def checkout_base(
     Merging current ``origin/main`` first lets the agent reproduce it. A
     conflicting merge is aborted and raised; the caller blocks the PR for a
     human instead of starting a run that cannot reproduce CI.
+
+    ``leave_conflicts=True`` is only for a fix run whose feedback is GitHub's
+    conflict report: leave that merge, its conflicts and ``MERGE_HEAD`` in place
+    so the agent can resolve them. Any other failure still aborts and raises.
     """
     git(path, "fetch", "--prune", "origin", token=token)
     # The clones belong to the dispatcher. Agents leave edits and new files
@@ -1722,6 +1733,8 @@ def checkout_base(
         try:
             git(path, "merge", "--no-edit", "origin/main", token=token)
         except RuntimeError as exc:
+            if leave_conflicts and "conflict" in str(exc).lower():
+                return
             try:
                 git(path, "merge", "--abort", token=token)
             except RuntimeError:
@@ -1975,13 +1988,23 @@ class Tick:
             local = f"kirocrew/task/{base_task_id(marker['task_id'])}"
             notes = self._branch_notes(local)
             notes_new = pr is not None and notes != self._body_notes(pr)
-            if (marker.get("fix") and pr is not None and not notes_new
-                    and self._no_new_commits(marker["task_id"], pr)):
-                self.fix_made_no_commits(issue, pr, marker)
-                continue
             if pr is None and self._nothing_ahead_of_main(local):
                 self.dev_run_made_no_commits(issue, marker, branch)
                 continue
+            if marker.get("fix") and pr is not None:
+                feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+                conflict = bool(feedback and feedback.get("source") == "conflict")
+                if conflict:
+                    if self._no_new_commits(marker["task_id"], pr):
+                        self.conflict_fix_failed(issue, pr, marker, "made no commits")
+                        continue
+                    conflict_problem = self._conflict_fix_problem(pr, local, conflict=True)
+                    if conflict_problem:
+                        self.conflict_fix_failed(issue, pr, marker, conflict_problem)
+                        continue
+                elif not notes_new and self._no_new_commits(marker["task_id"], pr):
+                    self.fix_made_no_commits(issue, pr, marker)
+                    continue
             git(DEV_CLONE, "push", "--force-with-lease", "origin",
                 f"{local}:refs/heads/{branch}", token=self.token)
             if pr is None:
@@ -2010,6 +2033,75 @@ class Tick:
             return int(ahead.strip()) == 0
         except (RuntimeError, ValueError, AttributeError):
             return False
+
+    def _conflict_fix_problem(self, pr: dict, local: str,
+                              conflict: bool | None = None) -> str | None:
+        """Why a conflict fix run did not finish its merge, or None when it did.
+
+        Only a fix run started for the dispatcher's conflict feedback is checked:
+        any other fix run has no conflict to resolve. The branch must carry no
+        conflict markers and a merge commit that brings origin/main in."""
+        if conflict is None:
+            feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+            conflict = bool(feedback and feedback.get("source") == "conflict")
+        if not conflict:
+            return None
+        try:
+            files = self._conflict_marker_files(local)
+        except RuntimeError as exc:
+            return f"could not be checked for conflict markers: {http_reason(exc)}"
+        if files:
+            shown = ", ".join(f"`{name}`" for name in files[:5])
+            return f"still has conflict markers in {shown}" + (" and more" if len(files) > 5 else "")
+        if not self._has_origin_main_merge(local):
+            return "has no merge commit with `origin/main` as a parent"
+        return None
+
+    def _conflict_marker_files(self, local: str) -> list[str]:
+        """Tracked files on `local` that still contain conflict markers."""
+        try:
+            out = git(DEV_CLONE, "grep", "-l", "-E", r"^(<{7}|={7}|>{7})", local, "--",
+                      token=self.token)
+        except RuntimeError as exc:
+            if str(exc).rstrip().endswith("failed:"):
+                return []  # git grep exits 1 with no output when nothing matches
+            raise
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def _has_origin_main_merge(self, local: str) -> bool:
+        """True when a commit on `local` that main does not have is a merge commit
+        whose second parent is origin/main. When main moved on during the run, an
+        earlier main commit counts too: it is an ancestor of origin/main."""
+        try:
+            main = git(DEV_CLONE, "rev-parse", "origin/main", token=self.token).strip()
+            log = git(DEV_CLONE, "rev-list", "--parents", f"origin/main..{local}", token=self.token)
+        except RuntimeError:
+            return False
+        for line in log.splitlines():
+            parts = line.split()
+            if len(parts) < 3:  # not a merge commit
+                continue
+            if main and main in parts[1:]:
+                return True
+            for parent in parts[2:]:  # the first parent is the branch itself
+                try:
+                    git(DEV_CLONE, "merge-base", "--is-ancestor", parent, "origin/main",
+                        token=self.token)
+                except RuntimeError:
+                    continue
+                return True
+        return False
+
+    def conflict_fix_failed(self, issue: dict, pr: dict, marker: dict, problem: str) -> None:
+        """A conflict fix run passed but did not finish the merge. Treat it as failed:
+        do not push, block the issue once, and leave the PR for a human."""
+        n = issue["number"]
+        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
+        self.gh.comment(n, f"The conflict fix run `{marker['task_id']}` for PR #{pr['number']} "
+                           f"{problem}. The run is treated as failed and its branch was not pushed. "
+                           "A human needs to finish the merge.")
+        self.notify(f"{NAME} #{n} blocked: conflict fix run {problem}")
+        self.say(f"#{n}: conflict fix run failed: {problem}")
 
     def dev_run_made_no_commits(self, issue: dict, marker: dict, branch: str) -> None:
         """A dev run that passed but left its branch level with main: nothing to open a PR
@@ -2101,16 +2193,21 @@ class Tick:
     def fix_made_no_commits(self, issue: dict, pr: dict, marker: dict) -> None:
         """A fix run that committed nothing. It is not an attempt (the dev-result marker
         says so). Nothing changed, so repeating the same feedback would only loop:
+        - after conflict feedback the merge was never committed, so the conflict fix
+          failed and the issue is blocked;
         - after QA feedback the agent found nothing to change. QA reviews the same commit
           once more (QA findings have been wrong about the environment, as on #241), and
           only a second empty fix on that commit is flagged;
         - after CI feedback, start_qa re-runs CI once on the commit, then flags it."""
+        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+        if feedback and feedback.get("source") == "conflict":
+            self.conflict_fix_failed(issue, pr, marker, "made no commits")
+            return
         n = issue["number"]
         self.gh.comment(n, f"Fix run `{marker['task_id']}` for PR #{pr['number']} made no commits. "
                            "It does not count as a fix attempt.\n\n"
                            + make_marker({"kind": "dev-result", "task_id": marker["task_id"], "commits": False}))
         self.gh.set_status(n, L_REVIEW, L_PROGRESS)
-        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
         if feedback and feedback.get("source") == "ci":
             self.gh.set_status(pr["number"], L_NEEDS_QA, L_CHANGES)
             self.say(f"#{n}: fix run made no commits; PR #{pr['number']} back to CI")
@@ -2225,6 +2322,19 @@ class Tick:
                 again = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}")) or {}
                 if again.get("merged") or again.get("state") == "closed":
                     return  # merged or closed in the meantime; nothing is wrong
+                if again.get("state") == "open" and again.get("mergeable") is False:
+                    n = pr["number"]
+                    sha = again["head"]["sha"]
+                    self.gh.set_status(n, L_CHANGES, L_QA_PASSED)
+                    conflict = any(m.get("source") == "conflict" and m.get("sha") == sha
+                                   for m in all_markers(self.gh.comments(n), "feedback"))
+                    if not conflict:
+                        self.gh.comment(n, "This PR conflicts with main, so GitHub refused the merge. "
+                                           "The branch needs to merge main and resolve the conflicts "
+                                           "before it can merge.\n\n"
+                                        + make_marker({"kind": "feedback", "source": "conflict", "sha": sha}))
+                    self.say(f"PR #{n}: conflicts with main; fix run requested")
+                    return
                 self.block_pr(pr, f"Can't merge: {http_reason(exc)}. Needs a rebase or a human.")
                 return
             raise
@@ -2572,16 +2682,23 @@ class Tick:
     def _start_fix_one(self, pr: dict, issue: dict, role: str, tier: str | None = None) -> None:
         issue_n = issue["number"]
         pr_comments = self.gh.comments(pr["number"])
-        feedback = next((c["body"] for c in reversed(pr_comments)
-                         if c.get("_trusted") and '"kind": "feedback"' in (c.get("body") or "")), "")
-        feedback = _MARKER_RE.sub("", feedback).strip()
+        feedback_comment = next((c for c in reversed(pr_comments)
+                                 if c.get("_trusted") and '"kind": "feedback"' in (c.get("body") or "")), None)
+        feedback = _MARKER_RE.sub("", (feedback_comment or {}).get("body") or "").strip()
+        feedback_marker = latest_marker([feedback_comment], "feedback") if feedback_comment else None
+        conflict = bool(feedback_marker and feedback_marker.get("source") == "conflict")
         head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["ref"]
-        checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head, merge_main=True)
+        checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head,
+                      merge_main=True, leave_conflicts=conflict)
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
             return
         model = self.model_of(self.policy(issue, pr))
-        task_id = self.start_run(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
-                                  workspace=DEV_CLONE, name=f"fix-{issue_n}")
+        if conflict:
+            spec = dev_spec(issue, role, feedback, conflict=True)
+        else:
+            spec = dev_spec(issue, role, feedback)
+        task_id = self.start_run(spec, agent=self.agent_for(role, model),
+                                 workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"

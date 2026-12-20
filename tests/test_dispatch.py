@@ -142,6 +142,18 @@ class Specs(unittest.TestCase):
     def test_feedback_included(self):
         self.assertIn("Fix every blocker", d.dev_spec(issue(3, []), "backend-dev", "- blocker"))
 
+    def test_conflict_fix_task_says_how_to_finish_the_merge(self):
+        spec = d.dev_spec(issue(3, []), "backend-dev", "- conflict", conflict=True)
+        self.assertIn("`git merge --no-edit origin/main` has stopped on conflicts", spec)
+        self.assertIn("Resolve every conflict while keeping both sides' intent", spec)
+        self.assertIn("Run targeted checks", spec)
+        self.assertIn("commit the merge", spec)
+
+    def test_non_conflict_fix_task_has_no_merge_instruction(self):
+        spec = d.dev_spec(issue(3, []), "backend-dev", "- blocker")
+        self.assertNotIn("has stopped on conflicts", spec)
+        self.assertNotIn("commit the merge", spec)
+
     def test_dev_requirements_check_wording(self):
         spec = d.dev_spec(issue(3, []), "backend-dev")
         self.assertIn("runs `bash scripts/check.sh` after every step and it must pass", spec)
@@ -344,6 +356,38 @@ class CheckoutBase(unittest.TestCase):
                 d.checkout_base(Path("/c"), "tok", "br", "feature", merge_main=True)
         self.assertIn(("merge", "--abort"), calls)
 
+    def test_conflict_feedback_leaves_the_conflict_for_the_agent(self):
+        from unittest import mock
+        calls = []
+
+        def fake_git(path, *args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("merge", "--no-edit"):
+                raise RuntimeError("git merge failed: CONFLICT (content): Merge conflict in a.py")
+            return ""
+
+        with mock.patch.object(d, "git", side_effect=fake_git):
+            d.checkout_base(Path("/c"), "tok", "br", "feature",
+                            merge_main=True, leave_conflicts=True)
+        self.assertIn(("merge", "--no-edit", "origin/main"), calls)
+        self.assertNotIn(("merge", "--abort"), calls)
+
+    def test_leave_conflicts_still_aborts_a_non_conflict_failure(self):
+        from unittest import mock
+        calls = []
+
+        def fake_git(path, *args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("merge", "--no-edit"):
+                raise RuntimeError("git merge failed: local changes would be overwritten")
+            return ""
+
+        with mock.patch.object(d, "git", side_effect=fake_git):
+            with self.assertRaises(RuntimeError):
+                d.checkout_base(Path("/c"), "tok", "br", "feature",
+                                merge_main=True, leave_conflicts=True)
+        self.assertIn(("merge", "--abort"), calls)
+
 
 class RecGH:
     """GitHub double that records writes."""
@@ -491,6 +535,90 @@ class MergeReady(unittest.TestCase):
         self.assertIn(("status", 2, "status:blocked", ("status:qa-passed",)), gh.events)
         self.assertIn("Can't merge: Merge conflict. Needs a rebase or a human.", gh.has("comment", 1)[0][2])
         self.assertEqual(len(notes), 2)
+
+    def rejection_gh(self, again, comments=(), code=409):
+        """A PR whose merge is refused; the GET before and after the refusal can differ."""
+        gh = RecGH(merge_error=f'GitHub PUT /x -> {code}: {{"message": "Merge conflict."}}')
+        real = gh.call
+        replies = [{**again, "state": "open", "merged": False}, again]
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                reply = replies.pop(0) if len(replies) > 1 else replies[0]
+                return {**fake_pr(1), **reply}
+            return real(method, path, body)
+
+        gh.call = call
+        gh.comments_by[1] = list(comments)
+        return gh
+
+    def test_conflicting_merge_rejection_requests_changes_and_posts_feedback(self):
+        for code in (405, 409):
+            with self.subTest(code=code):
+                gh = self.rejection_gh(
+                    {"state": "open", "merged": False, "mergeable": False}, code=code)
+                tick, notes = make_tick(gh)
+                tick.merge_ready([pr_item(1, "status:qa-passed")])
+                self.assertEqual(gh.has("status", 1),
+                                 [("status", 1, "status:changes-requested", ("status:qa-passed",))])
+                comments = gh.has("comment", 1)
+                self.assertEqual(len(comments), 1)
+                self.assertIn("conflicts with main", comments[0][2])
+                feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+                self.assertEqual(feedback, {"kind": "feedback", "source": "conflict", "sha": "sha1"})
+                self.assertEqual(notes, [])
+
+    def test_non_conflicting_409_still_blocks(self):
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": True})
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertIn(("status", 1, "status:blocked", ("status:qa-passed",)), gh.events)
+        self.assertIn("Can't merge: Merge conflict. Needs a rebase or a human.",
+                      gh.has("comment", 1)[0][2])
+        self.assertIsNone(d.latest_marker(
+            [{"body": gh.has("comment", 1)[0][2], "_trusted": True}], "feedback"))
+
+    def test_closed_or_merged_pr_after_rejection_is_left_alone(self):
+        for state, merged in (("closed", False), ("closed", True), ("open", True)):
+            with self.subTest(state=state, merged=merged):
+                gh = self.rejection_gh({"state": state, "merged": merged, "mergeable": False})
+                tick, notes = make_tick(gh)
+                tick.merge_ready([pr_item(1, "status:qa-passed")])
+                self.assertEqual(gh.has("status"), [])
+                self.assertEqual(gh.has("comment"), [])
+                self.assertEqual(notes, [])
+
+    def test_conflict_feedback_is_not_posted_twice_for_the_same_head(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "conflict", "sha": "sha1"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(gh.has("comment"), [])
+        self.assertIn(("status", 1, "status:changes-requested", ("status:qa-passed",)), gh.events)
+
+    def test_other_feedback_for_the_same_head_does_not_hide_a_conflict(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "qa", "sha": "sha1"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+        self.assertEqual(feedback["source"], "conflict")
+
+    def test_conflict_feedback_for_an_old_head_does_not_hide_a_new_one(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "conflict", "sha": "old"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")["sha"],
+                         "sha1")
 
     def test_other_error_blocks_with_reason(self):
         gh = RecGH()
@@ -751,7 +879,114 @@ class StartFixes(unittest.TestCase):
                 mock.patch.object(d, "dev_spec", lambda *a: "s"):
             tick.start_fixes(prs, issues)
         self.assertTrue(seen.get("merge_main"))
+        self.assertFalse(seen.get("leave_conflicts"))
         self.assertEqual(tick.crew.start.call_count, 1)
+
+    @staticmethod
+    def feedback(source, trusted=True, sha="sha1"):
+        return {"body": d.make_marker({"kind": "feedback", "source": source, "sha": sha}),
+                "_trusted": trusted}
+
+    def run_fix(self, tick, checkout):
+        from unittest import mock
+        issues = [issue(101, ["status:in-review", "agent:backend-dev"])]
+        prs = [pr_item(1, "status:changes-requested")]
+        with mock.patch.object(d, "checkout_base", checkout):
+            return tick.start_fixes(prs, issues)
+
+    def test_conflict_feedback_leaves_merge_and_starts_run(self):
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        seen = {}
+        stopped = self.run_fix(tick, lambda *a, **kw: seen.update(kw))
+        self.assertTrue(stopped)
+        self.assertTrue(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 1)
+        spec = tick.crew.start.call_args.args[0]
+        self.assertIn("Resolve every conflict while keeping both sides' intent", spec)
+        self.assertIn("Run targeted checks", spec)
+        self.assertIn("commit the merge", spec)
+        self.assertNotIn("status:blocked", [e[2] for e in gh.has("status")])
+
+    def test_other_feedback_keeps_abort_and_block(self):
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("qa")]
+        tick, _ = make_tick(gh)
+        seen = {}
+
+        def checkout(*a, **kw):
+            seen.update(kw)
+            raise RuntimeError("git merge failed: CONFLICT (content): Merge conflict in a.py")
+
+        stopped = self.run_fix(tick, checkout)
+        self.assertTrue(stopped)
+        self.assertFalse(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 0)
+        self.assertIn(("status", 1, "status:blocked", ("status:changes-requested",)), gh.events)
+
+    def test_selected_feedback_source_controls_conflict_merge(self):
+        for markers, expected in (([("qa", True), ("conflict", True)], True),
+                                  ([("conflict", True), ("qa", True)], False),
+                                  ([("conflict", False)], False)):
+            with self.subTest(markers=markers):
+                gh = RecGH()
+                gh.comments_by[1] = [self.feedback(source, trusted=trusted)
+                                     for source, trusted in markers]
+                tick, _ = make_tick(gh)
+                seen = {}
+
+                def checkout(*a, **kw):
+                    seen.update(kw)
+                    if not kw["leave_conflicts"]:
+                        raise RuntimeError("git merge failed: CONFLICT")
+
+                self.run_fix(tick, checkout)
+                self.assertEqual(seen["leave_conflicts"], expected)
+
+    def test_conflict_fix_run_uses_policy_harness_and_counts_attempt(self):
+        gh = RecGH()
+        gh.comments_by[101] = [{"body": d.make_marker(
+            {"kind": "dev", "task_id": "old", "fix": True, "tier": "a"}), "_trusted": True}]
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        tick.me = "b"
+        tick.cfg = {"harnesses": {"a": {}, "b": {}},
+                    "defaults": {"harness": "a", "fix_runs": 1,
+                                 "escalation": [{"harness": "b", "fix_runs": 1}]}}
+        seen = {}
+        stopped = self.run_fix(tick, lambda *a, **kw: seen.update(kw))
+        self.assertTrue(stopped)
+        self.assertTrue(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 1)
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev")
+
+        started = gh.has("comment", 101)[0][2]
+        marker = d.latest_marker([{"body": started, "_trusted": True}], "dev")
+        self.assertTrue(marker["fix"])
+        self.assertEqual(marker["tier"], "b")
+        comments = gh.comments_by[101] + [{"body": started, "_trusted": True}]
+        counts = d.fix_attempts_by(comments)
+        self.assertEqual(counts, {"a": 1, "b": 1})
+        self.assertEqual(d.fix_attempts(comments), 2)
+        issue_obj = issue(101, ["status:in-review", "agent:backend-dev"])
+        self.assertEqual(d.fix_route(tick.policy(issue_obj, pr_item(1)), counts),
+                         ("b", 1, True))
+
+    def test_conflict_fix_does_not_start_on_another_harness(self):
+        from unittest import mock
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        tick.me = "b"
+        tick.cfg = {"harnesses": {"a": {}, "b": {}}, "defaults": {"harness": "a"}}
+        with mock.patch.object(d, "checkout_base") as checkout:
+            self.assertFalse(tick.start_fixes(
+                [pr_item(1, "status:changes-requested")],
+                [issue(101, ["status:in-review", "agent:backend-dev"])]))
+        checkout.assert_not_called()
+        tick.crew.start.assert_not_called()
+        self.assertEqual(gh.has("status"), [])
 
 
 class CIFeedback(unittest.TestCase):
@@ -1133,6 +1368,236 @@ class EmptyFixRun(unittest.TestCase):
         git_calls = self.run_finish(gh, "ci", "other")
         self.assertTrue(any(a[0] == "push" for a in git_calls))
         self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")), gh.events)
+
+
+class ConflictFixCompletion(unittest.TestCase):
+    """A conflict fix run is not done until the merge is committed without markers.
+
+    The Task Runner can call a run passed while the agent committed conflict
+    markers, or committed something else without ever committing the merge.
+    Both are treated as failed: nothing is pushed and the issue is blocked.
+    """
+
+    def finish(self, *, grep="", log="", main="mainsha", run="runsha", source="conflict"):
+        from unittest import mock
+        gh = RecGH()
+        gh.comments_by[105] = [{"body": d.make_marker({"kind": "dev", "task_id": "T1",
+                                                       "role": "backend-dev", "fix": True}),
+                                "_trusted": True}]
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "feedback", "source": source,
+                                                     "sha": "sha5"}), "_trusted": True}]
+        tick, notes = make_tick(gh)
+        git_calls = []
+
+        def fake_git(cwd, *args, token=None):
+            git_calls.append(args)
+            if args[0] == "grep":
+                return grep
+            if args[0] == "rev-parse":
+                return main if args[1] == "origin/main" else run
+            if args[0] == "rev-list":
+                return log
+            if args[0] == "merge-base":
+                return ""
+            return ""
+
+        with mock.patch.object(d, "git", fake_git):
+            tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                                 [pr_item(5, "status:changes-requested")],
+                                 {"T1": {"status": "completed"}})
+        return gh, notes, git_calls
+
+    def test_remaining_conflict_markers_fail_without_push(self):
+        gh, notes, git_calls = self.finish(grep="src/a.py\n", log="c1 p1 mainsha")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("conflict markers", note)
+        self.assertIn("src/a.py", note)
+        self.assertIn("treated as failed", note)
+        self.assertIn("not pushed", note)
+        self.assertTrue(notes)
+
+    def test_missing_origin_main_merge_parent_fails_without_push(self):
+        gh, notes, git_calls = self.finish(log="c1 p1")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("no merge commit with `origin/main` as a parent", note)
+        self.assertIn("treated as failed", note)
+        self.assertTrue(notes)
+
+    def test_empty_conflict_fix_fails_without_push_or_qa_retry(self):
+        gh, notes, git_calls = self.finish(run="sha5", log="c1 p1 mainsha")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        self.assertEqual(gh.has("comment", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("made no commits", note)
+        self.assertIn("treated as failed", note)
+        self.assertNotIn("qa-retry", note)
+        self.assertNotIn("dev-result", note)
+        self.assertTrue(notes)
+
+    def test_fix_made_no_commits_blocks_conflict_feedback(self):
+        gh = RecGH()
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "feedback", "source": "conflict",
+                                                     "sha": "sha5"}), "_trusted": True}]
+        tick, notes = make_tick(gh)
+        tick.fix_made_no_commits(issue(105, ["status:in-progress", "agent:backend-dev"]),
+                                 pr_item(5, "status:changes-requested"),
+                                 {"task_id": "T1", "role": "backend-dev", "fix": True})
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        self.assertEqual(gh.has("comment", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("made no commits", note)
+        self.assertIn("treated as failed", note)
+        self.assertNotIn("qa-retry", note)
+        self.assertTrue(notes)
+
+    def test_successful_conflict_fix_pushes_and_returns_to_needs_qa(self):
+        gh, _, git_calls = self.finish(log="c1 p1 mainsha")
+        push = next(a for a in git_calls if a[0] == "push")
+        self.assertEqual(push[-1], "kirocrew/task/T1:refs/heads/agent/backend-dev/issue-105")
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+        self.assertIn(("status", 105, "status:in-review", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 105)[0][2], "status:in-review")
+
+    def test_earlier_main_commit_counts_when_main_moved_during_the_run(self):
+        gh, _, git_calls = self.finish(log="c1 p1 oldmain", main="newmain")
+        self.assertTrue(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+
+    def test_non_conflict_fix_does_not_check_the_merge(self):
+        gh, _, git_calls = self.finish(grep="src/a.py\n", log="c1 p1", source="qa")
+        self.assertFalse(any(a[0] == "grep" for a in git_calls))
+        self.assertTrue(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+
+
+class ConflictRetryFlow(unittest.TestCase):
+    """A conflicting PR gets one feedback notice, a conflict fix run, then a fresh QA.
+
+    The fakes keep the comments and head SHA a real GitHub would keep, so the
+    whole retry loop runs without network, git or a clock.
+    """
+
+    def setUp(self):
+        from unittest import mock
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        p = mock.patch.object(d, "AUTO_MERGE", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.head = "sha1"
+        self.mergeable = False
+        self.git_calls = []
+        gh = RecGH()
+        real_call, real_comment = gh.call, gh.comment
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                gh.events.append((method, path))
+                return {**fake_pr(1), "state": "open", "merged": False,
+                        "mergeable": self.mergeable,
+                        "head": {**fake_pr(1)["head"], "sha": self.head}}
+            if method == "PUT" and path == "/pulls/1/merge":
+                gh.events.append((method, path))
+                if not self.mergeable:
+                    raise RuntimeError('GitHub PUT /x -> 405: {"message": "Merge conflict."}')
+                return {"merged": True}
+            return real_call(method, path, body)
+
+        def comment(n, body):
+            real_comment(n, body)  # record the write
+            gh.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+        gh.call, gh.comment = call, comment
+        self.gh = gh
+
+    def merge_tick(self):
+        tick, notes = make_tick(self.gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        return tick, notes
+
+    def test_repeated_conflict_rejections_post_one_feedback_notice(self):
+        self.merge_tick()
+        self.merge_tick()
+        comments = self.gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("conflicts with main", comments[0][2])
+        self.assertEqual(d.all_markers(self.gh.comments(1), "feedback"),
+                         [{"kind": "feedback", "source": "conflict", "sha": "sha1"}])
+        self.assertNotIn("status:blocked", [e[2] for e in self.gh.has("status")])
+
+    def test_conflict_fix_is_re_reviewed_before_it_can_merge(self):
+        from unittest import mock
+        self.gh.comments_by[1] = [{
+            "body": d.make_marker({"kind": "qa", "task_id": "Q0", "sha": "sha1"}),
+            "_trusted": True}]
+        self.merge_tick()  # GitHub refuses the merge: conflict feedback is posted
+
+        tick, _ = make_tick(self.gh)
+        seen = {}
+        with mock.patch.object(d, "checkout_base", lambda *a, **kw: seen.update(kw)):
+            started = tick.start_fixes(
+                [pr_item(1, "status:changes-requested")],
+                [issue(101, ["status:in-review", "agent:backend-dev"])])
+        self.assertTrue(started)
+        self.assertTrue(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 1)
+        started_marker = d.latest_marker(self.gh.comments(101), "dev")
+        self.assertEqual(started_marker["task_id"], "t1")
+
+        def fake_git(cwd, *args, token=None):
+            self.git_calls.append(args)
+            if args[0] == "rev-parse":
+                return "mainsha" if args[1] == "origin/main" else "runsha"
+            if args[0] == "rev-list":
+                return "runsha p1 mainsha"
+            if args[0] == "push":
+                self.head = "sha2"
+            return ""
+
+        tick, _ = make_tick(self.gh)
+        with mock.patch.object(d, "git", fake_git):
+            tick.finish_dev_runs(
+                [issue(101, ["status:in-progress", "agent:backend-dev"])],
+                [pr_item(1, "status:changes-requested")],
+                {"t1": {"status": "completed"}})
+        self.assertEqual(self.head, "sha2")
+        self.assertIn(("status", 1, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      self.gh.events)
+
+        # The PR moved: the old QA pass must not merge it.
+        tick, _ = make_tick(self.gh)
+        merges = len(self.gh.has("PUT"))
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(len(self.gh.has("PUT")), merges)
+        self.assertIn(("status", 1, "needs-qa", ("status:qa-passed",)), self.gh.events)
+
+        # A new QA run on the merged head passes, and only then does the merge go out.
+        self.gh.comments_by[1].append({
+            "body": d.make_marker({"kind": "qa", "task_id": "Q2", "sha": "sha2"}),
+            "_trusted": True})
+        tick, _ = make_tick(self.gh)
+        with mock.patch.object(d, "read_verdict", lambda *a: '{"verdict": "pass", "summary": "ok"}'):
+            tick.finish_qa_runs([pr_item(1, "status:qa-running")], {"Q2": {"status": "completed"}})
+        self.assertIn(("status", 1, "status:qa-passed", ("status:qa-running", "needs-qa")),
+                      self.gh.events)
+        self.mergeable = True
+        self.merge_tick()
+        self.assertEqual(self.gh.has("PUT")[-1][1], "/pulls/1/merge")
+        self.assertEqual(d.all_markers(self.gh.comments(1), "feedback"),
+                         [{"kind": "feedback", "source": "conflict", "sha": "sha1"}])
+        self.assertNotIn("status:blocked", [e[2] for e in self.gh.has("status")])
 
 
 class TransientRunRetry(unittest.TestCase):

@@ -1774,7 +1774,7 @@ class ModelAgents(unittest.TestCase):
 
 class FakeCrew:
     """Task Runner double shared by every project's Tick: a start adds a running run
-    whose workspace_dir is the folder it was started in, as the real gateway reports."""
+    whose work_dir is the folder it was started in, as the real gateway reports."""
 
     def __init__(self, runs=None):
         self.run_list = dict(runs or {})
@@ -1787,7 +1787,7 @@ class FakeCrew:
         task_id = f"TASK_{len(self.started) + 1}"
         self.started.append((name, Path(workspace)))
         self.run_list[task_id] = {"task_id": task_id, "running": True, "status": "running",
-                                  "workspace_dir": str(workspace)}
+                                  "work_dir": str(workspace)}
         return task_id
 
 
@@ -1956,10 +1956,18 @@ class RunsPerProject(unittest.TestCase):
             "TASK_beta": {"running": True, "workspace_dir": str(beta / "dev")},
             "TASK_lookalike": {"running": True, "workspace_dir": str(alpha) + "-2/dev"},
             "TASK_unknown": {"running": True},
+            # What the gateway's run list really reports: `work_dir`, the clone at
+            # first and then the run's worktree beside the clones.
+            "TASK_work": {"running": True, "work_dir": str(alpha / "dev")},
+            "TASK_worktree": {"running": True, "work_dir": str(alpha / ".kirocrew-work" / "TASK_worktree")},
+            "TASK_beta_work": {"running": True, "work_dir": str(beta / ".kirocrew-work" / "TASK_beta_work")},
+            "TASK_empty": {"running": True, "work_dir": ""},
         }
         self.assertEqual(set(d.project_runs(runs, alpha)),
-                         {"TASK_dev", "TASK_qa", "TASK_home", "TASK_unknown"})
-        self.assertEqual(set(d.project_runs(runs, beta)), {"TASK_beta", "TASK_unknown"})
+                         {"TASK_dev", "TASK_qa", "TASK_home", "TASK_unknown",
+                          "TASK_work", "TASK_worktree", "TASK_empty"})
+        self.assertEqual(set(d.project_runs(runs, beta)),
+                         {"TASK_beta", "TASK_unknown", "TASK_beta_work", "TASK_empty"})
         self.assertEqual(d.project_runs({}, alpha), {})
 
 

@@ -213,16 +213,18 @@ def live_runs(runs: dict[str, dict]) -> int:
 def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
     """The Task Runner runs that belong to the project whose folder is `home`.
 
-    A run belongs to a project when its `workspace_dir` (the folder Crew.start sends:
-    the project's DEV_CLONE or QA_CLONE, both under HOME) is `home` itself or a path
-    under it. Paths are compared part by part, so `~/kiro/a-crew-2` is not under
-    `~/kiro/a-crew`. A run that reports no `workspace_dir` can't be placed, so it
-    counts for every project: counting it too often only delays a start, while
+    A run belongs to a project when its `work_dir` is `home` itself or a path under
+    it. Task Runner's run list reports `work_dir`, not the `workspace_dir` that
+    Crew.start sends: first that folder (the project's DEV_CLONE or QA_CLONE), then
+    the run's worktree under `<HOME>/.kirocrew-work/`; all of them are under HOME.
+    `workspace_dir` is read too, in case a Crew release reports it. Paths are
+    compared part by part, so `~/kiro/a-crew-2` is not under `~/kiro/a-crew`. A run
+    that reports neither can't be placed, so it counts for every project: counting it too often only delays a start, while
     missing it could start one run too many."""
     root = Path(os.path.normpath(str(home)))
     kept = {}
     for task_id, r in runs.items():
-        ws = r.get("workspace_dir")
+        ws = r.get("work_dir") or r.get("workspace_dir")
         if not ws or Path(os.path.normpath(os.path.expanduser(str(ws)))).is_relative_to(root):
             kept[task_id] = r
     return kept

@@ -816,5 +816,70 @@ class EntryPoint(unittest.TestCase):
         self.assertIn("does not list", str(self.error))
 
 
+class ModelCheckAndExplain(unittest.TestCase):
+    def routing(self, **defaults):
+        routing = cfg(**defaults)
+        routing["harnesses"]["claude"]["models"] = ["opus", "sonnet"]
+        routing["harnesses"]["kiro"]["models"] = ["auto"]
+        routing["harnesses"]["local"]["models"] = ["small"]
+        return routing
+
+    def test_check_names_the_key_no_harness_accepts(self):
+        with self.assertRaisesRegex(ValueError, r"defaults\.model.*'gpt'.*no harness"):
+            d.check_routing(self.routing(model="gpt"))
+        bad = self.routing()
+        bad["projects"][REPO]["roles"] = {"dev": {"model": "gpt"}}
+        with self.assertRaisesRegex(ValueError, rf"projects\.{REPO}\.roles\.dev\.model"):
+            d.check_routing(bad)
+        with self.assertRaisesRegex(ValueError, r"defaults\.escalation\[0\]\.model"):
+            d.check_routing(self.routing(escalation=[{"harness": "claude", "model": "gpt"}]))
+
+    def test_check_rejects_wrong_types_and_accepts_good_models(self):
+        for bad in (self.routing(model=3), self.routing(model=""),
+                    self.routing(escalation=[{"harness": "claude", "model": 5}])):
+            with self.assertRaises(ValueError):
+                d.check_routing(bad)
+        d.check_routing(self.routing(model="opus", escalation=[{"harness": "claude", "model": "sonnet"}]))
+
+    def run_explain(self, routing, *args):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(routing))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = d._explain([str(path), REPO, "dev", *args])
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_explain_prints_the_model_beside_each_harness(self):
+        routing = self.routing(harness="claude", reviewer="kiro",
+                               escalation=[{"harness": "kiro", "fix_runs": 1}])
+        text = self.run_explain(routing, "model:opus")
+        self.assertIn("claude on opus (first run", text)
+        self.assertIn("review:  by kiro", text)  # kiro does not list opus: no model line
+        self.assertNotIn("kiro on opus", text)
+        routing = self.routing(harness="local", reviewer="claude",
+                               escalation=[{"harness": "claude", "fix_runs": 1, "model": "sonnet"}])
+        text = self.run_explain(routing, "model:opus")
+        self.assertIn("claude on sonnet (1 fix runs)", text)
+        self.assertIn("review:  by claude on opus", text)
+
+
+class SyncLabels(unittest.TestCase):
+    def test_one_model_label_per_accepted_model(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        try:
+            import sync_labels
+        finally:
+            sys.path.pop(0)
+        routing = {"harnesses": {"a": {"models": ["opus", "sonnet"]}, "b": {"models": ["opus"]}, "c": {}}}
+        names = [n for n, _c, _d in sync_labels.labels(routing)]
+        self.assertEqual(sorted(n for n in names if n.startswith("model:")), ["model:opus", "model:sonnet"])
+        self.assertIn("harness:c", names)
+        self.assertEqual(len(names), len(set(names)))
+
+
 if __name__ == "__main__":
     unittest.main()

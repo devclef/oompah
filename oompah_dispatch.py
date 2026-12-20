@@ -2393,6 +2393,12 @@ def check_routing(cfg: Any) -> dict:
             raise ValueError(f"{where} names unknown harness(es): {', '.join(unknown)}")
         if layer.get("merge") not in (None, "auto", "human"):
             raise ValueError(f"{where}.merge must be auto or human")
+        models = [(f"{where}.model", layer.get("model"))] if "model" in layer else []
+        models += [(f"{where}.escalation[{i}].model", step["model"])
+                   for i, step in enumerate(layer.get("escalation") or []) if "model" in step]
+        for path, model in models:
+            if not any(accepts_model(cfg, h, model) for h in known):
+                raise ValueError(f"{path} names model {model!r}, which no harness accepts")
     return cfg
 
 
@@ -2410,12 +2416,17 @@ def _check_types(where: str, layer: dict) -> None:
         raise ValueError(f"{where}.review must be true or false")
     if "fix_runs" in layer and not _count(layer["fix_runs"]):
         raise ValueError(f"{where}.fix_runs must be a whole number, 0 or more")
+    if "model" in layer and not (isinstance(layer["model"], str) and layer["model"]):
+        raise ValueError(f"{where}.model must be a model name")
     if "escalation" in layer:
         steps = layer["escalation"]
         if not isinstance(steps, list) or not all(
                 isinstance(step, dict) and isinstance(step.get("harness"), str)
-                and ("fix_runs" not in step or _count(step["fix_runs"])) for step in steps):
-            raise ValueError(f'{where}.escalation must be a list of {{"harness": name, "fix_runs": number}}')
+                and ("fix_runs" not in step or _count(step["fix_runs"]))
+                and ("model" not in step or (isinstance(step["model"], str) and step["model"]))
+                for step in steps):
+            raise ValueError(f'{where}.escalation must be a list of '
+                             f'{{"harness": name, "fix_runs": number, "model": name (optional)}}')
     if "fallback" in layer:
         fallback = layer["fallback"]
         if not isinstance(fallback, dict):
@@ -2585,10 +2596,15 @@ def _explain(argv: list[str]) -> int:
     policy = resolve_policy(cfg, argv[1], argv[2], set(argv[3:]))
     print(json.dumps(policy, indent=2))
     chain = tiers(policy)
+
+    def on(name: str, step: str | None = None) -> str:
+        model = model_for(cfg, policy, name, step)
+        return f"{name} on {model}" if model else name
     print("work:    " + " -> ".join(
-        f"{name} (first run + {runs} fix runs)" if i == 0 else f"{name} ({runs} fix runs)"
+        (f"{on(name)} (first run + {runs} fix runs)" if i == 0
+         else f"{on(name, step_model(policy, name))} ({runs} fix runs)")
         for i, (name, runs) in enumerate(chain)) + " -> human")
-    print("review:  " + (f"by {policy['reviewer']}" if policy["review"] else "none (green checks approve)"))
+    print("review:  " + (f"by {on(policy['reviewer'])}" if policy["review"] else "none (green checks approve)"))
     print("merge:   " + ("the dispatcher" if policy["merge"] == "auto" else "a human"))
     to = policy["fallback"].get("to") or []
     print("if down: " + (f"after {policy['fallback'].get('after_minutes')} min -> {', '.join(to)}"

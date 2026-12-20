@@ -120,6 +120,7 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
+RELEASE_BUMPS = ("patch", "minor", "major")      # release:<bump> labels
 
 _MARKER_RE = re.compile("")
 NOTES_START = NOTES_END = WORKTREE_RULE = ""
@@ -962,6 +963,80 @@ STATUS_LABELS = {L_READY, L_PROGRESS, L_REVIEW, L_NEEDS_QA, L_QA_RUNNING, L_QA_P
 
 def branch_for(issue_number: int, role: str) -> str:
     return f"agent/{role}/issue-{issue_number}"
+
+
+# ── Release versions (pure; unit tested) ─────────────────────────────────────
+
+_RELEASE_TITLE_RE = re.compile(r"(?i)release v?(\d+)\.(\d+)\.(\d+)")
+_SEMVER_RE = re.compile(r"\d+\.\d+\.\d+")
+
+
+def read_version(text: str, pattern: str) -> tuple[str | None, str | None]:
+    """(version, None) when `pattern` (re.M) matches `text` exactly once and its
+    group is X.Y.Z; (None, reason) otherwise."""
+    matches = list(re.compile(pattern, re.M).finditer(text))
+    if not matches:
+        return None, "The version pattern matches nothing in the version file."
+    if len(matches) > 1:
+        return None, (f"The version pattern matches {len(matches)} times in the "
+                      "version file; it must match exactly once.")
+    version = matches[0].group(1)
+    if version is None or not _SEMVER_RE.fullmatch(version):
+        return None, "The version in the version file is not X.Y.Z."
+    return version, None
+
+
+def _version_tuple(version: str) -> tuple[int, int, int]:
+    x, y, z = (int(p) for p in version.split("."))
+    return x, y, z
+
+
+def bump_version(current: str, part: str) -> str:
+    """'1.4.2', 'minor' -> '1.5.0'."""
+    x, y, z = _version_tuple(current)
+    if part == "patch":
+        return f"{x}.{y}.{z + 1}"
+    if part == "minor":
+        return f"{x}.{y + 1}.0"
+    if part == "major":
+        return f"{x + 1}.0.0"
+    raise ValueError(f"unknown version part: {part!r}")
+
+
+def plan_release(current: str, labels: set[str], title: str) -> tuple[str | None, str | None]:
+    """(new version, None) or (None, refusal reason) from the labels and the title.
+    The body is never read; only the digits of a matching title are used."""
+    bumps = sorted(labels & {f"release:{b}" for b in RELEASE_BUMPS})
+    m = _RELEASE_TITLE_RE.fullmatch(title.strip())
+    if len(bumps) > 1:
+        return None, f"More than one bump label: {', '.join(bumps)}. Keep one."
+    if bumps and m:
+        return None, ("The title names a version and a bump label is set. "
+                      "Use one or the other.")
+    if m:
+        wanted = tuple(int(g) for g in m.groups())
+        version = ".".join(str(n) for n in wanted)
+        if wanted <= _version_tuple(current):
+            return None, f"Version {version} is not greater than the current {current}."
+        return version, None
+    if bumps:
+        return bump_version(current, bumps[0].split(":", 1)[1]), None
+    return bump_version(current, "patch"), None
+
+
+def release_tag(tag_format: str, version: str) -> str:
+    """The tag name for `version`: '{version}' in `tag_format` replaced."""
+    return tag_format.replace("{version}", version)
+
+
+def replace_version(text: str, pattern: str, new: str) -> str:
+    """`text` with the one group of `pattern` (re.M) replaced by `new`;
+    every other character unchanged. Raises ValueError unless exactly one match."""
+    matches = list(re.compile(pattern, re.M).finditer(text))
+    if len(matches) != 1:
+        raise ValueError(f"version pattern matched {len(matches)} times, expected 1")
+    m = matches[0]
+    return text[:m.start(1)] + new + text[m.end(1):]
 
 
 # ── Routing (pure; unit tested) ──────────────────────────────────────────────

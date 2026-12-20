@@ -128,7 +128,10 @@ the run does not count as an attempt.
 
 All Crews use the same GitHub account's token, with access to your deployment
 repository (Contents R, Issues RW) and to every project (Contents RW, Pull requests RW,
-Issues RW, Actions RW, Checks R, Metadata R).
+Issues RW, Actions RW, Checks R, Metadata R). Only when a project turns on
+`rollout` in its `release` block does the token also need Contents RW and Pull
+requests RW on the deployment repository (see
+[Release on request](#release-on-request)).
 
 1. Name the Crew and point it at your deployment repository, in its pod:
    ```bash
@@ -190,7 +193,8 @@ Commands on a Crew go through the loader, with the release it last ran:
 
 To cut a release: set `__version__` in `oompah_dispatch.py`, merge, and push a
 tag `vX.Y.Z`. The release workflow checks the tag against `__version__` and
-publishes the file and its checksum.
+publishes the file and its checksum. The dispatcher can do this for you on
+request: see [Release on request](#release-on-request).
 
 ## Release on request
 

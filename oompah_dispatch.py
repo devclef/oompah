@@ -2521,7 +2521,13 @@ class Tick:
             return
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
+        # A release request belongs to Tick.release, never to a Task Runner
+        # run, even with an agent:<role> label (R2.7).
+        release_on = release_config(self.cfg, REPO) is not None
+
         def mine(issue: dict) -> bool:
+            if release_on and L_RELEASE in label_names(issue):
+                return False
             policy = self.policy(issue)
             return self.takes(policy["harness"], policy)
 

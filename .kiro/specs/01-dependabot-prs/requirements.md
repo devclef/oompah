@@ -29,7 +29,9 @@ Terms used below:
 - R1.3 With no `dependabot` object anywhere, a tick on a repository with open
   Dependabot PRs makes no GitHub write on them (no label, comment, push or
   merge) and starts no run for them. Existing tests in `tests/test_dispatch.py`
-  and `tests/test_routing.py` pass unchanged.
+  and `tests/test_routing.py` pass with no assertion changed; only their GitHub
+  doubles gain the `user` and `head` fields a real GitHub answer carries, which
+  R3 reads.
 - R1.4 With `merge` `"off"`, no Dependabot PR is merged by the dispatcher.
   With `fix` `"off"`, no fix run starts for a Dependabot PR. The two keys are
   independent: `merge: "on"` with `fix: "off"` merges green ones and leaves

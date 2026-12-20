@@ -2129,7 +2129,8 @@ class Tick:
             return
         if self.start_fixes(prs, issues):
             return
-        self.claim(issues, prs)
+        if self.claim(issues, prs):
+            return
 
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
@@ -3169,10 +3170,11 @@ class Tick:
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
-    def claim(self, issues: list[dict], prs: list[dict]) -> None:
+    def claim(self, issues: list[dict], prs: list[dict]) -> bool:
+        """Claim the next eligible ticket, True only when its run started."""
         self.note_waiting(issues, prs)
         if self.at_limit(issues, prs):
-            return
+            return False
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
         # A release request belongs to Tick.release, never to a Task Runner
@@ -3187,7 +3189,7 @@ class Tick:
 
         issue = pick_next_issue(issues, closed, set(), mine)
         if issue is None:
-            return
+            return False
         n, role = issue["number"], issue_role(issue)
         assert role
         try:
@@ -3195,7 +3197,7 @@ class Tick:
             # issue is untouched.
             checkout_base(DEV_CLONE, self.token, f"base/issue-{n}", "main")
             if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
-                return
+                return False
             model = self.model_of(self.policy(issue))
             task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
@@ -3211,8 +3213,9 @@ class Tick:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "
                               "Needs a human.", label_names(issue))
-            return  # the cause may be shared; don't block the rest of the queue
+            return False  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
+        return True
 
     def _speaks(self) -> bool:
         """One Crew speaks for a harness that is down, since its own Crew may be the one

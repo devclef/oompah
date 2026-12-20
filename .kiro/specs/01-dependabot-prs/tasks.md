@@ -68,7 +68,7 @@
     - New tests: `Labels` class in `tests/test_dependabot.py`.
   - _Requirements: R4.1, R4.2, R4.3, R4.4, R4.5_
 
-- [ ] 5. Recognise Dependabot pull requests and their commits from the API
+- [x] 5. Recognise Dependabot pull requests and their commits from the API
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R2 Allowed authors, from the API only", "R6 Fix when red" (`trusted_fix_shas` only)

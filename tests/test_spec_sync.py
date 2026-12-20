@@ -28,6 +28,56 @@ TASKS = """# Tasks: 01 Thing
   - Agent: `ops` · Depends on: none
 """
 
+TICKED = """# Tasks: 01 Thing
+
+- [x] 1. Already done
+  - Agent: `backend-dev` · Depends on: none
+  - Scope: `src/**`
+- [ ] 2. Uses the done work
+  - Agent: `backend-dev` · Depends on: 1
+  - Scope: `src/**`
+- [ ] 3. Needs work not opened yet
+  - Agent: `backend-dev` · Depends on: 2, 4
+  - Scope: `src/**`
+- [ ] 4. Open it later
+  - Agent: `backend-dev` · Depends on: none
+  - Scope: `src/**`
+"""
+
+MIXED = """# Tasks: 01 Thing
+
+- [x] 1. Done without an issue
+  - Agent: `backend-dev` · Depends on: none
+- [ ] 2. Needs done and tracked work
+  - Agent: `backend-dev` · Depends on: 1, 3
+- [x] 3. Done with an issue
+  - Agent: `backend-dev` · Depends on: none
+"""
+
+TITLE = """# Tasks: 01 Thing
+
+- [x] 1. Already done
+  - Agent: `backend-dev` · Depends on: none
+"""
+
+BLOCKED = """# Tasks: 01 Thing
+
+- [ ] 1. Needs missing work
+  - Agent: `backend-dev` · Depends on: 2
+- [ ] 2. Not opened
+  - Agent: `backend-dev` · Depends on: none
+"""
+
+LATE_TICKED = """# Tasks: 01 Thing
+
+- [ ] 1. Needs done work
+  - Agent: `backend-dev` · Depends on: 2
+  - Scope: `src/**`
+- [x] 2. Done without an issue
+  - Agent: `backend-dev` · Depends on: none
+  - Scope: `src/**`
+"""
+
 
 class FakeGitHub:
     def __init__(self, existing=(), request=None):
@@ -95,6 +145,91 @@ class Sync(unittest.TestCase):
         text = (self.root / ".kiro/specs/01-thing/tasks.md").read_text()
         self.assertIn("- [x] 1. Add the endpoint", text)
         self.assertIn("- [ ] 2. Show it", text)
+
+    def write(self, text):
+        (self.root / ".kiro/specs/01-thing/tasks.md").write_text(text)
+
+    def test_ticked_task_without_an_issue_is_done(self):
+        self.write(TICKED)
+        gh = FakeGitHub()
+        log = s.sync(gh)
+        self.assertIn("skipped 01-thing/1: already ticked", log)
+        self.assertNotIn("[backend-dev] Already done", [c["title"] for c in gh.created])
+
+    def test_only_ticked_tasks_open_nothing_and_ask_nothing(self):
+        self.write(TITLE)
+        gh = FakeGitHub()
+        log = s.sync(gh)
+        self.assertEqual(log, ["skipped 01-thing/1: already ticked"])
+        self.assertEqual((gh.created, gh.asked), ([], []))
+
+    def test_ticked_task_with_a_marker_is_left_alone(self):
+        self.write(TITLE)
+        gh = FakeGitHub([{"number": 9, "title": "x", "body": "<!-- spec-task: 01-thing/1 -->"}])
+        log = s.sync(gh)
+        self.assertEqual((log, gh.created, gh.asked), ([], [], []))
+
+    def test_ticked_dependency_without_an_issue_is_met_and_omitted(self):
+        self.write(TICKED)
+        gh = FakeGitHub()
+        s.sync(gh)
+        self.assertEqual([c["title"] for c in gh.created],
+                         ["[backend-dev] Uses the done work", "[backend-dev] Open it later"])
+        self.assertIn("**Depends on:** none\n", gh.created[0]["body"])
+
+    def test_ticked_dependency_after_its_dependent_is_still_met(self):
+        self.write(LATE_TICKED)
+        gh = FakeGitHub()
+        log = s.sync(gh)
+        self.assertEqual([c["title"] for c in gh.created], ["[backend-dev] Needs done work"])
+        self.assertIn("**Depends on:** none\n", gh.created[0]["body"])
+        self.assertIn("skipped 01-thing/2: already ticked", log)
+
+    def test_ticked_dependency_with_an_issue_is_still_named(self):
+        self.write(MIXED)
+        gh = FakeGitHub([{"number": 7, "title": "x", "body": "<!-- spec-task: 01-thing/3 -->"}])
+        log = s.sync(gh)
+        self.assertEqual([c["title"] for c in gh.created], ["[backend-dev] Needs done and tracked work"])
+        self.assertIn("**Depends on:** #7\n", gh.created[0]["body"])
+        self.assertNotIn("skipped 01-thing/3: already ticked", log)
+
+    def test_ticked_task_with_a_title_match_is_marked_as_before(self):
+        self.write(TITLE)
+        gh = FakeGitHub([{"number": 9, "title": "[backend-dev] Already done", "body": "old"}])
+        log = s.sync(gh)
+        self.assertEqual(log, ["marked #9 as 01-thing/1"])
+        self.assertIn("<!-- spec-task: 01-thing/1 -->", gh.created[0]["body"])
+
+    def test_dry_run_does_not_patch_a_title_match(self):
+        self.write(TITLE)
+        gh = FakeGitHub([{"number": 9, "title": "[backend-dev] Already done", "body": "old"}])
+        log = s.sync(gh, dry_run=True)
+        self.assertEqual(log, ["marked #9 as 01-thing/1"])
+        self.assertEqual(gh.created, [])
+
+    def test_unticked_dependency_without_an_issue_still_blocks(self):
+        self.write(BLOCKED)
+        gh = FakeGitHub()
+        log = s.sync(gh)
+        self.assertIn("skipped 01-thing/1: dependencies [2] have no issue yet", log)
+        self.assertEqual([c["title"] for c in gh.created], ["[backend-dev] Not opened"])
+
+    def test_dry_run_makes_the_same_ticked_decisions(self):
+        self.write(TICKED)
+        gh = FakeGitHub()
+        log = s.sync(gh, dry_run=True)
+        self.assertEqual(gh.created, [])
+        self.assertEqual(log, [
+            "skipped 01-thing/1: already ticked",
+            "would open [backend-dev] Uses the done work (deps [], labels [])",
+            "skipped 01-thing/3: dependencies [4] have no issue yet",
+            "would open [backend-dev] Open it later (deps [], labels [])",
+        ])
+
+    def test_parse_tasks_knows_which_tasks_are_ticked(self):
+        tasks = s.parse_tasks("01-thing", TICKED)
+        self.assertEqual([(t.number, t.ticked) for t in tasks],
+                         [(1, True), (2, False), (3, False), (4, False)])
 
     def test_request_of_reads_the_closing_pr(self):
         gh = s.GitHub("tok", "me/proj")

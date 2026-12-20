@@ -538,10 +538,6 @@ class ReleaseOne(unittest.TestCase):
                 self.assertNotIn("`id`", sent)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergeGuard(unittest.TestCase):
     """_merge_one never merges a release or rollout branch (R3.4, R6.4)."""
 
@@ -567,3 +563,7 @@ class MergeGuard(unittest.TestCase):
                     tick._merge_one(pr, {})
                 self.assertEqual(gh.events, [("GET", "/pulls/1")])  # no merge, no write
                 self.assertEqual(notes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

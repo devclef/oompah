@@ -1046,6 +1046,15 @@ def harness_unavailable(run: dict | None) -> bool:
     return any(t in text for t in UNAVAILABLE_ERRORS)
 
 
+def rejoining(beat: dict | None, now: datetime) -> bool:
+    """True on the first tick after this Crew was silent long enough to count as down
+    (or its first tick ever). `beat` is its own entry from sync_heartbeat."""
+    if not beat:
+        return False  # no status issue: nothing is known, nobody covers for anybody
+    previous = beat.get("previous_at")
+    return previous is None or now - previous > HEARTBEAT_STALE
+
+
 def parse_health(comments: list[dict]) -> dict[str, dict]:
     """Heartbeats from the status issue: {crew: {"at", "down_until", "comment_id"}}."""
     out: dict[str, dict] = {}
@@ -1471,6 +1480,17 @@ class Tick:
     def auto_merge(self, policy: dict) -> bool:
         return AUTO_MERGE and policy["merge"] == "auto"
 
+    def taken(self, number: int, *labels: str) -> bool:
+        """Look at the item again just before starting a run on it. The list this tick
+        works from is seconds old, and another Crew may have started on the item since
+        (two Crews can briefly disagree on routing, right after routing.json changes or
+        a harness comes back). True when it now carries one of `labels`."""
+        fresh = self.gh.call("GET", self.gh.r(f"/issues/{number}")) or {}
+        if label_names(fresh) & set(labels):
+            self.say(f"#{number}: another Crew took it first")
+            return True
+        return False
+
     def say(self, msg: str) -> None:
         self.log.append(msg)
 
@@ -1787,6 +1807,8 @@ class Tick:
 
     def _merge_one(self, pr: dict, policy: dict | None = None) -> None:
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
+        if full.get("state") == "closed":
+            return  # merged or closed since this tick listed it
         marker = latest_marker(self.gh.comments(pr["number"]), "qa")
         if marker and marker.get("sha") != full["head"]["sha"]:
             # New commits after QA: review again.
@@ -1965,6 +1987,8 @@ class Tick:
         # A leftover verdict from an earlier run must not be read as this PR's.
         (QA_CLONE / ".qa" / "verdict.json").unlink(missing_ok=True)
         checkout_base(QA_CLONE, self.token, f"qa/pr-{pr['number']}", full["head"]["ref"])
+        if self.taken(pr["number"], L_QA_RUNNING, L_QA_PASSED, L_CHANGES, L_BLOCKED):
+            return False
         task_id = self.crew.start(qa_spec(pr, issue), agent=agent_name("qa"), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
         self.gh.add_labels(pr["number"], L_QA_RUNNING)
@@ -2024,6 +2048,8 @@ class Tick:
         feedback = _MARKER_RE.sub("", feedback).strip()
         head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["ref"]
         checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head, merge_main=True)
+        if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
+            return
         task_id = self.crew.start(dev_spec(issue, role, feedback), agent=agent_name(role),
                                   workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
@@ -2053,6 +2079,8 @@ class Tick:
             # Start the run first: if the checkout or the start fails, the
             # issue is untouched.
             checkout_base(DEV_CLONE, self.token, f"base/issue-{n}", "main")
+            if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
+                return
             task_id = self.crew.start(dev_spec(issue, role), agent=agent_name(role),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
             self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
@@ -2187,6 +2215,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
     try:
         health = parse_health(control.comments(number))
         mine = health.get(me)
+        previous = mine["at"] if mine else None
         changed = mine is None or (mine.get("down_until") or None) != (down_until if down_until and down_until > now else None)
         if force or changed or now - mine["at"] >= HEARTBEAT_EVERY:
             body = {"body": heartbeat_body(me, now, down_until)}
@@ -2195,7 +2224,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
             else:
                 control.call("POST", control.r(f"/issues/{number}/comments"), body)
         health[me] = {"at": now, "down_until": down_until if down_until and down_until > now else None,
-                      "comment_id": (mine or {}).get("comment_id")}
+                      "comment_id": (mine or {}).get("comment_id"), "previous_at": previous}
         return health
     except RuntimeError:
         return {}
@@ -2219,6 +2248,11 @@ def run(ctx: Any) -> None:
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
     health = sync_heartbeat(control, cfg, me, now, down_until)
+    if rejoining(health.get(me), now) and not standing_down:
+        # The other Crews may still be covering for this one. They see the new
+        # heartbeat on their next tick; start work only from the tick after.
+        standing_down = True
+        log.append(f"`{me}` was silent; heartbeat sent, starting work from the next tick")
     failed: list[str] = []
     try:
         for repo, project in cfg["projects"].items():

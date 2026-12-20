@@ -219,6 +219,47 @@ class Claim(Base):
         self.assertFalse(self.claimed(gh2))
 
 
+class Races(Base):
+    """The tick's list is seconds old: look again before starting on an item."""
+
+    def test_claim_backs_off_when_another_crew_just_took_the_issue(self):
+        gh = RecGH([issue(1, ["status:ready", "agent:backend-dev"])])
+        gh.issue_labels = {1: ["status:in-progress"]}
+        tick = self.tick(gh, "local")
+        tick.claim(gh.issue_list, [])
+        self.assertFalse(tick.crew.start.called)
+        self.assertFalse(gh.has("status", 1))
+
+    def test_fix_backs_off_when_another_crew_just_started_one(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        gh.issue_labels = {101: ["status:in-progress"]}
+        tick = self.tick(gh, "local")
+        tick.start_fixes([pr_item(1, "status:changes-requested", "agent:backend-dev")], gh.issue_list)
+        self.assertFalse(tick.crew.start.called)
+
+    def test_review_backs_off_when_another_crew_just_started_one(self):
+        gh = RecGH()
+        gh.issue_labels = {1: ["status:qa-running"]}
+        tick = self.tick(gh, "local")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "QA_CLONE", Path(tmp)):
+            tick.start_qa([pr_item(1, "needs-qa", "agent:backend-dev")], [])
+        self.assertFalse(tick.crew.start.called)
+
+    def test_a_pr_merged_meanwhile_is_left_alone(self):
+        gh = RecGH()
+        gh.call = lambda method, path, body=None: gh.events.append((method, path)) or {
+            "state": "closed", "head": {"sha": "sha1", "ref": "b1"}}
+        self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
+        self.assertFalse([e for e in gh.events if e[0] == "PUT"])
+        self.assertFalse(gh.has("status"))
+
+    def test_a_crew_back_from_silence_sits_out_one_tick(self):
+        self.assertFalse(d.rejoining(None, NOW))
+        self.assertTrue(d.rejoining({"previous_at": None}, NOW))
+        self.assertTrue(d.rejoining({"previous_at": NOW - timedelta(minutes=11)}, NOW))
+        self.assertFalse(d.rejoining({"previous_at": NOW - timedelta(minutes=4)}, NOW))
+
+
 class FinishRuns(Base):
     def test_a_crew_leaves_another_crews_dev_run_alone(self):
         gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])

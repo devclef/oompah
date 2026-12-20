@@ -2116,6 +2116,7 @@ class Tick:
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
         self.merge_ready(prs)
+        self.merge_dependabot(prs)
         self.close_human_merged(issues, prs)
         self.release(issues, prs)
         if self.standing_down or self.stand_down:
@@ -2542,6 +2543,59 @@ class Tick:
                            + make_marker({"kind": "ready", "sha": sha}))
         self.notify(f"{NAME} PR #{n} is ready to merge: {pr['title']}")
         self.say(f"PR #{n}: ready for a human merge")
+
+    def merge_dependabot(self, prs: list[dict]) -> None:
+        """Merge green Dependabot PRs. Off with no `dependabot` object or `merge: "off"`:
+        then no GitHub call is made. Runs while standing down and at the run limits,
+        since a merge starts no run. Exactly one Crew acts on a PR: the one `takes`
+        picks for the PR's own labels."""
+        bot = dependabot_settings(self.cfg, REPO)
+        if not bot or bot.get("merge", "off") == "off":
+            return
+        for pr in sorted(prs, key=lambda p: p["number"]):
+            labels = label_names(pr)
+            if not mode_applies(bot["merge"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
+                continue
+            policy = resolve_policy(self.cfg, REPO, None, labels)
+            if not self.takes(policy["harness"], policy):
+                continue  # another Crew merges this PR
+            try:
+                self._merge_dependabot_one(pr, bot)
+            except RuntimeError as exc:
+                if self.transient(f"PR #{pr['number']}: Dependabot merge", exc):
+                    continue
+                sha = ((self.pull(pr["number"]).get("head") or {}).get("sha")) or ""
+                if not sha:
+                    self.say(f"PR #{pr['number']}: Dependabot merge failed: {http_reason(exc)}")
+                    continue
+                self.ask_dependabot(pr, sha, "error",
+                                    f"The dispatcher could not merge this Dependabot PR: {http_reason(exc)}.")
+
+    def _merge_dependabot_one(self, pr: dict, bot: dict) -> None:
+        """Squash-merge one Dependabot PR when the required checks are green on its
+        head commit. One try per tick; no issue is commented on or closed, and no
+        review run is started."""
+        n = pr["number"]
+        full = self.pull(n)
+        if not is_dependabot_pr(full, REPO, bot["authors"]):
+            return
+        sha = full["head"]["sha"]
+        if self._dependabot_gate(pr, full, bot, merge=True):
+            return
+        if self.gh.ci_state(sha) != "success":
+            return  # pending or red: the fix path or a later tick handles it
+        try:
+            self.gh.call("PUT", self.gh.r(f"/pulls/{n}/merge"), {"merge_method": "squash", "sha": sha})
+        except RuntimeError as exc:
+            if not re.search(r"-> (405|409)\b", str(exc)):
+                raise
+            again = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
+            if again.get("merged") or again.get("state") == "closed":
+                return  # merged or closed in the meantime; nothing is wrong
+            self.ask_dependabot(pr, sha, "merge", f"Can't merge: {http_reason(exc)}.")
+            return
+        self.say(f"PR #{n}: Dependabot PR merged")
+        self.notify(f"{NAME} Dependabot PR #{n} merged: {pr.get('title', '')}")
 
     def ask_dependabot(self, pr: dict, sha: str, why: str, text: str) -> None:
         """Ask the owner about a Dependabot PR, once per head commit: comment with a

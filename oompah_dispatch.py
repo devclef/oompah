@@ -499,9 +499,12 @@ def qa_pr_body_lines(pr: dict) -> list[str]:
 
 
 def dev_spec(issue: dict, role: str, feedback: str | None = None,
-             paths: list[str] | None = None) -> str:
+             paths: list[str] | None = None, *, conflict: bool = False) -> str:
     """Task Runner spec for a dev or fix run. The ticket body is untrusted
-    input; it is quoted and fenced, never treated as instructions about tools."""
+    input; it is quoted and fenced, never treated as instructions about tools.
+
+    ``conflict`` marks a fix run for a PR GitHub cannot merge: its checkout
+    keeps the stopped ``git merge origin/main`` for the agent to resolve."""
     if role in SPEC_ROLES:
         return spec_author_spec(issue, role, feedback, paths)
     if feedback:
@@ -538,6 +541,9 @@ def dev_spec(issue: dict, role: str, feedback: str | None = None,
         "- Do only what the ticket below asks, inside its Scope paths.",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
         WORKTREE_RULE,
+        *(["- `git merge --no-edit origin/main` has stopped on conflicts in this worktree. "
+           "Resolve every conflict while keeping both sides' intent. Run targeted checks, "
+           "then commit the merge."] if conflict else []),
         "- If the ticket wants something in the PR description (a claim table, a list of "
         "changed tests, an OUT OF SCOPE list, a recorded run), put it in the body of "
         "the commit that makes the related code change. Do not make an empty commit "
@@ -1691,6 +1697,7 @@ def checkout_base(
     remote_ref: str,
     *,
     merge_main: bool = False,
+    leave_conflicts: bool = False,
 ) -> None:
     """Point the clone's HEAD at a fresh local branch for the Task Runner to
     branch from. The Task Runner creates its worktree from this HEAD.
@@ -1700,6 +1707,10 @@ def checkout_base(
     Merging current ``origin/main`` first lets the agent reproduce it. A
     conflicting merge is aborted and raised; the caller blocks the PR for a
     human instead of starting a run that cannot reproduce CI.
+
+    ``leave_conflicts=True`` is only for a fix run whose feedback is GitHub's
+    conflict report: leave that merge, its conflicts and ``MERGE_HEAD`` in place
+    so the agent can resolve them. Any other failure still aborts and raises.
     """
     git(path, "fetch", "--prune", "origin", token=token)
     # The clones belong to the dispatcher. Agents leave edits and new files
@@ -1710,6 +1721,8 @@ def checkout_base(
         try:
             git(path, "merge", "--no-edit", "origin/main", token=token)
         except RuntimeError as exc:
+            if leave_conflicts and "conflict" in str(exc).lower():
+                return
             try:
                 git(path, "merge", "--abort", token=token)
             except RuntimeError:
@@ -2453,16 +2466,23 @@ class Tick:
     def _start_fix_one(self, pr: dict, issue: dict, role: str, tier: str | None = None) -> None:
         issue_n = issue["number"]
         pr_comments = self.gh.comments(pr["number"])
-        feedback = next((c["body"] for c in reversed(pr_comments)
-                         if c.get("_trusted") and '"kind": "feedback"' in (c.get("body") or "")), "")
-        feedback = _MARKER_RE.sub("", feedback).strip()
+        feedback_comment = next((c for c in reversed(pr_comments)
+                                 if c.get("_trusted") and '"kind": "feedback"' in (c.get("body") or "")), None)
+        feedback = _MARKER_RE.sub("", (feedback_comment or {}).get("body") or "").strip()
+        feedback_marker = latest_marker([feedback_comment], "feedback") if feedback_comment else None
+        conflict = bool(feedback_marker and feedback_marker.get("source") == "conflict")
         head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["ref"]
-        checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head, merge_main=True)
+        checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head,
+                      merge_main=True, leave_conflicts=conflict)
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
             return
         model = self.model_of(self.policy(issue, pr))
-        task_id = self.start_run(dev_spec(issue, role, feedback), agent=self.agent_for(role, model),
-                                  workspace=DEV_CLONE, name=f"fix-{issue_n}")
+        if conflict:
+            spec = dev_spec(issue, role, feedback, conflict=True)
+        else:
+            spec = dev_spec(issue, role, feedback)
+        task_id = self.start_run(spec, agent=self.agent_for(role, model),
+                                 workspace=DEV_CLONE, name=f"fix-{issue_n}")
         self.gh.remove_label(pr["number"], L_CHANGES)
         self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"

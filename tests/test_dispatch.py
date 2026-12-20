@@ -142,6 +142,18 @@ class Specs(unittest.TestCase):
     def test_feedback_included(self):
         self.assertIn("Fix every blocker", d.dev_spec(issue(3, []), "backend-dev", "- blocker"))
 
+    def test_conflict_fix_task_says_how_to_finish_the_merge(self):
+        spec = d.dev_spec(issue(3, []), "backend-dev", "- conflict", conflict=True)
+        self.assertIn("`git merge --no-edit origin/main` has stopped on conflicts", spec)
+        self.assertIn("Resolve every conflict while keeping both sides' intent", spec)
+        self.assertIn("Run targeted checks", spec)
+        self.assertIn("commit the merge", spec)
+
+    def test_non_conflict_fix_task_has_no_merge_instruction(self):
+        spec = d.dev_spec(issue(3, []), "backend-dev", "- blocker")
+        self.assertNotIn("has stopped on conflicts", spec)
+        self.assertNotIn("commit the merge", spec)
+
     def test_dev_requirements_check_wording(self):
         spec = d.dev_spec(issue(3, []), "backend-dev")
         self.assertIn("runs `bash scripts/check.sh` after every step and it must pass", spec)
@@ -342,6 +354,38 @@ class CheckoutBase(unittest.TestCase):
         with mock.patch.object(d, "git", side_effect=fake_git):
             with self.assertRaises(RuntimeError):
                 d.checkout_base(Path("/c"), "tok", "br", "feature", merge_main=True)
+        self.assertIn(("merge", "--abort"), calls)
+
+    def test_conflict_feedback_leaves_the_conflict_for_the_agent(self):
+        from unittest import mock
+        calls = []
+
+        def fake_git(path, *args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("merge", "--no-edit"):
+                raise RuntimeError("git merge failed: CONFLICT (content): Merge conflict in a.py")
+            return ""
+
+        with mock.patch.object(d, "git", side_effect=fake_git):
+            d.checkout_base(Path("/c"), "tok", "br", "feature",
+                            merge_main=True, leave_conflicts=True)
+        self.assertIn(("merge", "--no-edit", "origin/main"), calls)
+        self.assertNotIn(("merge", "--abort"), calls)
+
+    def test_leave_conflicts_still_aborts_a_non_conflict_failure(self):
+        from unittest import mock
+        calls = []
+
+        def fake_git(path, *args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("merge", "--no-edit"):
+                raise RuntimeError("git merge failed: local changes would be overwritten")
+            return ""
+
+        with mock.patch.object(d, "git", side_effect=fake_git):
+            with self.assertRaises(RuntimeError):
+                d.checkout_base(Path("/c"), "tok", "br", "feature",
+                                merge_main=True, leave_conflicts=True)
         self.assertIn(("merge", "--abort"), calls)
 
 
@@ -835,7 +879,114 @@ class StartFixes(unittest.TestCase):
                 mock.patch.object(d, "dev_spec", lambda *a: "s"):
             tick.start_fixes(prs, issues)
         self.assertTrue(seen.get("merge_main"))
+        self.assertFalse(seen.get("leave_conflicts"))
         self.assertEqual(tick.crew.start.call_count, 1)
+
+    @staticmethod
+    def feedback(source, trusted=True, sha="sha1"):
+        return {"body": d.make_marker({"kind": "feedback", "source": source, "sha": sha}),
+                "_trusted": trusted}
+
+    def run_fix(self, tick, checkout):
+        from unittest import mock
+        issues = [issue(101, ["status:in-review", "agent:backend-dev"])]
+        prs = [pr_item(1, "status:changes-requested")]
+        with mock.patch.object(d, "checkout_base", checkout):
+            return tick.start_fixes(prs, issues)
+
+    def test_conflict_feedback_leaves_merge_and_starts_run(self):
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        seen = {}
+        stopped = self.run_fix(tick, lambda *a, **kw: seen.update(kw))
+        self.assertTrue(stopped)
+        self.assertTrue(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 1)
+        spec = tick.crew.start.call_args.args[0]
+        self.assertIn("Resolve every conflict while keeping both sides' intent", spec)
+        self.assertIn("Run targeted checks", spec)
+        self.assertIn("commit the merge", spec)
+        self.assertNotIn("status:blocked", [e[2] for e in gh.has("status")])
+
+    def test_other_feedback_keeps_abort_and_block(self):
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("qa")]
+        tick, _ = make_tick(gh)
+        seen = {}
+
+        def checkout(*a, **kw):
+            seen.update(kw)
+            raise RuntimeError("git merge failed: CONFLICT (content): Merge conflict in a.py")
+
+        stopped = self.run_fix(tick, checkout)
+        self.assertTrue(stopped)
+        self.assertFalse(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 0)
+        self.assertIn(("status", 1, "status:blocked", ("status:changes-requested",)), gh.events)
+
+    def test_selected_feedback_source_controls_conflict_merge(self):
+        for markers, expected in (([("qa", True), ("conflict", True)], True),
+                                  ([("conflict", True), ("qa", True)], False),
+                                  ([("conflict", False)], False)):
+            with self.subTest(markers=markers):
+                gh = RecGH()
+                gh.comments_by[1] = [self.feedback(source, trusted=trusted)
+                                     for source, trusted in markers]
+                tick, _ = make_tick(gh)
+                seen = {}
+
+                def checkout(*a, **kw):
+                    seen.update(kw)
+                    if not kw["leave_conflicts"]:
+                        raise RuntimeError("git merge failed: CONFLICT")
+
+                self.run_fix(tick, checkout)
+                self.assertEqual(seen["leave_conflicts"], expected)
+
+    def test_conflict_fix_run_uses_policy_harness_and_counts_attempt(self):
+        gh = RecGH()
+        gh.comments_by[101] = [{"body": d.make_marker(
+            {"kind": "dev", "task_id": "old", "fix": True, "tier": "a"}), "_trusted": True}]
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        tick.me = "b"
+        tick.cfg = {"harnesses": {"a": {}, "b": {}},
+                    "defaults": {"harness": "a", "fix_runs": 1,
+                                 "escalation": [{"harness": "b", "fix_runs": 1}]}}
+        seen = {}
+        stopped = self.run_fix(tick, lambda *a, **kw: seen.update(kw))
+        self.assertTrue(stopped)
+        self.assertTrue(seen["leave_conflicts"])
+        self.assertEqual(tick.crew.start.call_count, 1)
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev")
+
+        started = gh.has("comment", 101)[0][2]
+        marker = d.latest_marker([{"body": started, "_trusted": True}], "dev")
+        self.assertTrue(marker["fix"])
+        self.assertEqual(marker["tier"], "b")
+        comments = gh.comments_by[101] + [{"body": started, "_trusted": True}]
+        counts = d.fix_attempts_by(comments)
+        self.assertEqual(counts, {"a": 1, "b": 1})
+        self.assertEqual(d.fix_attempts(comments), 2)
+        issue_obj = issue(101, ["status:in-review", "agent:backend-dev"])
+        self.assertEqual(d.fix_route(tick.policy(issue_obj, pr_item(1)), counts),
+                         ("b", 1, True))
+
+    def test_conflict_fix_does_not_start_on_another_harness(self):
+        from unittest import mock
+        gh = RecGH()
+        gh.comments_by[1] = [self.feedback("conflict")]
+        tick, _ = make_tick(gh)
+        tick.me = "b"
+        tick.cfg = {"harnesses": {"a": {}, "b": {}}, "defaults": {"harness": "a"}}
+        with mock.patch.object(d, "checkout_base") as checkout:
+            self.assertFalse(tick.start_fixes(
+                [pr_item(1, "status:changes-requested")],
+                [issue(101, ["status:in-review", "agent:backend-dev"])]))
+        checkout.assert_not_called()
+        tick.crew.start.assert_not_called()
+        self.assertEqual(gh.has("status"), [])
 
 
 class CIFeedback(unittest.TestCase):

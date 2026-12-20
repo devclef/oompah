@@ -1030,6 +1030,19 @@ class ReleaseRouting(unittest.TestCase):
                 self.assertIs(block["allowed"], False)
                 self.assertIsNone(d.release_config(example, repo))
 
+    def test_release_line(self):
+        self.assertEqual(d.release_line(self.routing(), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": False}), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": True}), "devclef/unknown"), "release: off")
+        self.assertEqual(
+            d.release_line(self.routing({"allowed": True}), REPO),
+            "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: no)")
+        custom = self.routing({"allowed": True, "version_file": "pkg/version.py", "tag_format": "release-{version}",
+                               "auto_after_merge": True, "rollout": True})
+        self.assertEqual(
+            d.release_line(custom, REPO),
+            "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: yes)")
+
 
 if __name__ == "__main__":
     unittest.main()

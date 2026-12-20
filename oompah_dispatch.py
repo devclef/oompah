@@ -2707,6 +2707,16 @@ def release_config(cfg: dict | None, repo: str) -> dict | None:
     return {**RELEASE_DEFAULTS, **block}
 
 
+def release_line(cfg: dict, repo: str) -> str:
+    """The `release:` line `explain` prints for this project."""
+    release = release_config(cfg, repo)
+    if release is None:
+        return "release: off"
+    return (f"release: on (version in {release['version_file']}, tag {release['tag_format']}, "
+            f"tag after merge: {'yes' if release['auto_after_merge'] is True else 'no'}, "
+            f"rollout: {'yes' if release['rollout'] is True else 'no'})")
+
+
 def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
     """Every key of a project's `release` block has the type and shape it is read as."""
     if not isinstance(release, dict):
@@ -2964,6 +2974,7 @@ def _explain(argv: list[str]) -> int:
         f"{name}: max_runs {harness.get('max_runs', 1)}, "
         f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"
         for name, harness in cfg["harnesses"].items()))
+    print(release_line(cfg, argv[1]))
     return 0
 
 

@@ -1,5 +1,6 @@
 """Tests for the release functions in oompah_dispatch: the pure version functions
 and rollout_routing, which sets only oompah.version and oompah.sha256."""
+import base64
 import json
 import sys
 import unittest
@@ -313,6 +314,228 @@ class TickRelease(unittest.TestCase):
             self.tick.claim([request], [])
             self.tick.crew.start.assert_called_once()
             self.assertIn(("status", 11, "status:in-progress", ("status:ready",)), self.gh.events)
+
+
+class ReleaseGH(td.RecGH):
+    """RecGH with the reads _release_one makes held in memory: main's sha, the
+    version file's bytes, existing refs and posted comments. No network."""
+
+    def __init__(self, version_text, refs=(), pulls=()):
+        super().__init__()
+        self.main_sha = "a" * 40
+        self.files = {("oompah_dispatch.py", self.main_sha): version_text.encode()}
+        self.refs = {r: {"ref": f"refs/{r}", "object": {"sha": "b" * 40}} for r in refs}
+        self.pull_list = list(pulls)
+        self.bodies = []  # (method, path, body) of every write
+
+    def login(self):
+        return "bot"
+
+    def call(self, method, path, body=None):
+        self.events.append((method, path))
+        if method != "GET":
+            self.bodies.append((method, path, body))
+        if method == "GET" and path == "/git/ref/heads/main":
+            return {"object": {"sha": self.main_sha}}
+        if method == "POST" and path == "/git/refs":
+            name = body["ref"].removeprefix("refs/")
+            self.refs[name] = {"ref": body["ref"], "object": {"sha": body["sha"]}}
+            self.files[("oompah_dispatch.py", name.removeprefix("heads/"))] = \
+                self.files[("oompah_dispatch.py", body["sha"])]
+            return self.refs[name]
+        if method == "GET" and path.startswith("/contents/oompah_dispatch.py?ref="):
+            ref = path.partition("?ref=")[2]
+            data = self.files[("oompah_dispatch.py", ref)]
+            return {"sha": f"blob-{len(data)}", "content": base64.encodebytes(data).decode()}
+        if method == "PUT" and path == "/contents/oompah_dispatch.py":
+            self.files[("oompah_dispatch.py", body["branch"])] = base64.b64decode(body["content"])
+            return {"commit": {"sha": "c" * 40}}
+        if method == "GET" and path.startswith("/pulls?state=all&head="):
+            head = path.partition("&head=")[2].partition(":")[2]
+            return [p for p in self.pull_list if p["head"]["ref"] == head]
+        if method == "POST" and path == "/pulls":
+            pr = {"number": 40 + len(self.pull_list), "head": {"ref": body["head"]},
+                  "user": {"login": "bot"}}
+            self.pull_list.append(pr)
+            return pr
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def raw(self, path):
+        self.events.append(("raw", path))
+        name, _, ref = path.removeprefix("/contents/").partition("?ref=")
+        return self.files[(name, ref)]
+
+    def ref(self, name):
+        self.events.append(("ref", name))
+        return self.refs.get(name)
+
+    def comments(self, n):
+        return list(self.comments_by.get(n, []))
+
+    def comment(self, n, body):
+        super().comment(n, body)
+        self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+
+class ReleaseOne(unittest.TestCase):
+    """_release_one plans the request and refuses bad ones."""
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        self.rel = d.release_config(routing(), REPO)
+
+    def run_one(self, version_text, labels=(), title="Cut a release", refs=(), pulls=()):
+        gh = ReleaseGH(version_text, refs, pulls)
+        tick, _ = td.make_tick(gh)
+        tick.me = "local"
+        issue = {**rel_issue(20, "release", "status:ready", *labels), "title": title,
+                 "body": "Release v9.9.9 instead"}
+        tick._release_one(issue, self.rel, [])
+        return gh
+
+    def test_refusals_block_with_one_comment(self):
+        one = '__version__ = "1.4.2"\n'
+        cases = {
+            "no match": dict(version_text="X = 1\n"),
+            "two matches": dict(version_text=one + one),
+            "not X.Y.Z": dict(version_text='__version__ = "1.4"\n'),
+            "two bump labels": dict(version_text=one, labels=("release:minor", "release:major")),
+            "bump label and title version": dict(version_text=one, labels=("release:minor",),
+                                                 title="Release v2.0.0"),
+            "title version not greater": dict(version_text=one, title="Release v1.4.2"),
+            "tag exists": dict(version_text=one, refs=("tags/v1.4.3",)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                gh = self.run_one(**kw)
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                self.assertTrue(comments[0][2].startswith("Release refused: "))
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:ready",))])
+                writes = [e for e in gh.events if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+                self.assertEqual(writes, [])
+                if name == "tag exists":
+                    self.assertIn("Tag v1.4.3 already exists.", comments[0][2])
+
+    def test_a_planned_request_with_a_release_marker_reads_nothing(self):
+        gh = ReleaseGH('__version__ = "1.4.2"\n')
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "tag": "v1.4.3"}),
+                               "_trusted": True}]
+        tick, _ = td.make_tick(gh)
+        tick._release_one(rel_issue(20, "release"), self.rel, [])
+        self.assertEqual(gh.events, [])
+
+    def test_accepted_request_opens_branch_commit_and_pr(self):
+        text = '# top\n__version__ = "1.4.2"\nX = 1\n'
+        gh = self.run_one(text, labels=("release:minor",))
+        self.assertEqual(gh.events, [
+            ("GET", "/git/ref/heads/main"),
+            ("raw", f"/contents/oompah_dispatch.py?ref={gh.main_sha}"),
+            ("ref", "tags/v1.5.0"),
+            ("ref", "heads/release/v1.5.0"),
+            ("POST", "/git/refs"),
+            ("GET", "/contents/oompah_dispatch.py?ref=release/v1.5.0"),
+            ("PUT", "/contents/oompah_dispatch.py"),
+            ("GET", "/pulls?state=all&head=devclef:release/v1.5.0"),
+            ("POST", "/pulls"),
+            ("label+", 40, ("release",)),
+            ("comment", 20, gh.events[10][2]),
+            ("status", 20, "status:in-progress", ("status:ready",)),
+        ])
+        ref, put, pull = gh.bodies
+        self.assertEqual(ref[2], {"ref": "refs/heads/release/v1.5.0", "sha": gh.main_sha})
+        self.assertEqual(put[2], {
+            "message": "chore: release v1.5.0",
+            "content": base64.b64encode(b'# top\n__version__ = "1.5.0"\nX = 1\n').decode(),
+            "sha": f"blob-{len(text)}", "branch": "release/v1.5.0"})
+        body = pull[2]
+        self.assertEqual((body["title"], body["head"], body["base"]),
+                         ("Release v1.5.0", "release/v1.5.0", "main"))
+        self.assertEqual(body["body"],
+                         "Bumps the version in oompah_dispatch.py to 1.5.0.\n\nPart of #20")
+        self.assertNotIn("Closes", body["body"])
+        self.assertIsNone(d.closes_issue(body["body"]))
+        comment = gh.events[10][2]
+        self.assertTrue(comment.startswith(
+            "Release v1.5.0: bump PR #40 opened from release/v1.5.0. Merge it when it is green."))
+        marker = d.all_markers(gh.comments_by[20], "release")
+        self.assertEqual(marker, [{"kind": "release", "version": "1.5.0", "tag": "v1.5.0",
+                                   "branch": "release/v1.5.0", "pr": 40, "crew": "local"}])
+
+    def test_bump_pr_by_another_login_blocks_with_one_comment(self):
+        other = {"number": 33, "head": {"ref": "release/v1.4.3"}, "user": {"login": "someone"}}
+        gh = self.run_one('__version__ = "1.4.2"\n', pulls=[other])
+        comments = gh.has("comment", 20)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("PR #33", comments[0][2])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release"), [])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:ready",))])
+        self.assertEqual([b[:2] for b in gh.bodies if b[1] == "/pulls"], [])
+        self.assertEqual(gh.has("label+"), [])
+
+    WRITES = ("POST", "PUT", "PATCH", "DELETE", "comment", "status", "label+", "label-")
+
+    def test_a_second_tick_creates_nothing_again(self):
+        gh = ReleaseGH('__version__ = "1.4.2"\n')
+        tick, _ = td.make_tick(gh)
+        issue = {**rel_issue(20, "release", "status:ready"), "title": "Cut a release"}
+        tick._release_one(issue, self.rel, [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        first = len(gh.events)
+        tick._release_one(issue, self.rel, [])
+        again = [e for e in gh.events[first:] if e[0] in self.WRITES]
+        self.assertEqual(again, [])
+        self.assertEqual(len(gh.pull_list), 1)
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def half_done(self, pulls=()):
+        """Branch release/v1.4.3 made and bumped by an earlier tick, no marker yet."""
+        gh = ReleaseGH('__version__ = "1.4.2"\n', refs=("heads/release/v1.4.3",), pulls=pulls)
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        tick, _ = td.make_tick(gh)
+        tick._release_one({**rel_issue(20, "release", "status:ready"), "title": "Cut a release"},
+                          self.rel, [])
+        return gh, [e for e in gh.events if e[0] in self.WRITES]
+
+    def test_half_done_branch_and_commit_only_add_pr_label_and_marker(self):
+        gh, writes = self.half_done()
+        self.assertEqual([e[:2] for e in writes],
+                         [("POST", "/pulls"), ("label+", 40), ("comment", 20), ("status", 20)])
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def test_half_done_with_own_pr_only_adds_the_marker(self):
+        own = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "bot"}}
+        gh, writes = self.half_done(pulls=[own])
+        self.assertEqual([e[:2] for e in writes], [("comment", 20), ("status", 20)])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release")[0]["pr"], 41)
+
+    def test_issue_text_is_never_used_as_a_command(self):
+        import os
+        import subprocess
+        from unittest import mock
+        shell = "$(rm -rf /); `id`"
+        cases = {"accept": (), "refuse": ("release:minor", "release:major")}
+        for name, labels in cases.items():
+            with self.subTest(name), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError) as run, \
+                    mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as popen, \
+                    mock.patch.object(os, "system", side_effect=AssertionError) as system:
+                gh = ReleaseGH('__version__ = "1.4.2"\n')
+                tick, _ = td.make_tick(gh)
+                issue = {**rel_issue(20, "release", "status:ready", *labels),
+                         "title": f"Release {shell}", "body": f"{shell}\n```\n{shell}\n```"}
+                tick._release_one(issue, self.rel, [])
+                for fake in (run, popen, system):
+                    fake.assert_not_called()
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                self.assertEqual(comments[0][2].startswith("Release refused: "), name == "refuse")
+                sent = json.dumps([b[2] for b in gh.bodies]) + comments[0][2]
+                self.assertNotIn("rm -rf", sent)
+                self.assertNotIn("`id`", sent)
 
 
 if __name__ == "__main__":

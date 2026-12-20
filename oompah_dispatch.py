@@ -2588,6 +2588,24 @@ def check_pin(where: str, pin: Any) -> None:
         raise ValueError(f"{where}.repo must be owner/repo")
 
 
+def rollout_routing(text: str, tag: str, sha256: str) -> str:
+    """routing.json text with oompah.version and oompah.sha256 set; every other key and
+    value as it was. Raises ValueError when there is no `oompah` object."""
+    cfg = json.loads(text)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("oompah"), dict):
+        raise ValueError("routing.json has no top-level oompah object")
+    original = json.loads(text)
+    cfg["oompah"]["version"] = tag
+    cfg["oompah"]["sha256"] = sha256
+    new = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    expected = original
+    expected["oompah"]["version"] = tag
+    expected["oompah"]["sha256"] = sha256
+    if json.loads(new) != expected:
+        raise ValueError("rollout changed routing.json beyond oompah.version and oompah.sha256")
+    return new
+
+
 def check_dependabot(where: str, value: Any) -> None:
     """The `dependabot` object under defaults or a project: known keys, each of its type."""
     if not isinstance(value, dict):

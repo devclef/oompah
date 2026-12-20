@@ -2543,6 +2543,50 @@ class Tick:
         self.notify(f"{NAME} PR #{n} is ready to merge: {pr['title']}")
         self.say(f"PR #{n}: ready for a human merge")
 
+    def ask_dependabot(self, pr: dict, sha: str, why: str, text: str) -> None:
+        """Ask the owner about a Dependabot PR, once per head commit: comment with a
+        `dependabot-ask` marker keyed on `sha`, block the PR and notify. Only trusted
+        markers count, so an untrusted comment can neither stop the ask nor fake one."""
+        n = pr["number"]
+        if marker_comments(self.gh.comments(n), "dependabot-ask", sha):
+            self.say(f"PR #{n}: already asked about {sha[:7]}")
+            return
+        self.gh.comment(n, text + "\n\nNeeds a human. Remove `status:blocked` to let the dispatcher try again.\n\n"
+                        + make_marker({"kind": "dependabot-ask", "sha": sha, "why": why}))
+        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
+        self.notify(f"{NAME} Dependabot PR #{n} needs a human: {why}")
+        self.say(f"PR #{n}: asked a human ({why})")
+
+    def _dependabot_gate(self, pr: dict, full: dict, settings: dict, merge: bool) -> bool:
+        """True when this Dependabot PR must not be acted on this tick: it has a commit
+        no listed author signed, it is a major bump while `dependabot.major` is false,
+        or (when merging) it changes `.github/`. Reads only API facts and trusted
+        markers; every notice is posted once per head SHA or once per PR."""
+        n = pr["number"]
+        sha = full["head"]["sha"]
+        comments = self.gh.comments(n)
+        commits = self.gh.pr_commits(n)
+        bad = untrusted_commits(commits, settings["authors"], trusted_fix_shas(comments))
+        if bad:
+            named = ", ".join(str(s)[:7] for s in bad[:5])
+            self.ask_dependabot(pr, sha, "commits",
+                                f"This Dependabot PR has commits from an unknown or unverified author: {named}.")
+            return True
+        if is_major_bump(commits, settings["authors"]) and not settings["major"]:
+            if not any(c.get("_trusted") and latest_marker([c], "dependabot-major") for c in comments):
+                self.gh.comment(n, "This is a major version update (or its size is not stated). "
+                                   "`dependabot.major` is false, so the dispatcher leaves it to you.\n\n"
+                                   + make_marker({"kind": "dependabot-major"}))
+                self.notify(f"{NAME} Dependabot PR #{n} is a major update; left to you")
+                self.say(f"PR #{n}: major Dependabot update, left to a human")
+            return True
+        if merge and any(p.startswith(".github/") for p in self.gh.pr_files(n)):
+            self.ask_dependabot(pr, sha, "workflows",
+                                "This Dependabot PR changes `.github/`. The dispatcher's token cannot "
+                                "merge workflow changes; merge it yourself.")
+            return True
+        return False
+
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""

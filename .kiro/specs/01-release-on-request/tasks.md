@@ -35,7 +35,7 @@
     - Tests added in `tests/test_routing.py` class `ReleaseRouting`: `test_no_release_block_is_off`, `test_allowed_false_is_off`, `test_defaults_fill_missing_keys`, `test_check_refuses_release_not_an_object`, `test_check_refuses_unknown_key`, `test_check_refuses_non_bool_flags`, `test_check_refuses_bad_version_file`, `test_check_refuses_bad_pattern`, `test_check_refuses_tag_format_without_one_version`, `test_check_refuses_rollout_with_other_tag_format`, `test_check_refuses_rollout_outside_the_oompah_repo`, `test_check_accepts_rollout_on_the_oompah_repo`.
   - _Requirements: R1.1, R1.2, R1.3, R1.4, R1.5_
 
-- [ ] 2. Print the release line in explain
+- [x] 2. Print the release line in explain
   - Agent: `dev` · Depends on: 1
   - Scope: `oompah_dispatch.py`, `tests/test_routing.py`
   - Design: "R1 A `release` block per project, off by default" > "`explain`"

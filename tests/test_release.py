@@ -9,6 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import oompah_dispatch as d  # noqa: E402
 
+# RecGH, FakeCrew and make_tick. Imported at load time, by the name `unittest
+# discover -s tests` gives it: a later import could pick up the stand-in module
+# test_loader puts in sys.modules["oompah_dispatch"].
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_dispatch as td  # noqa: E402
+
 PATTERN = r'^__version__ = "([^"]+)"'
 
 
@@ -175,13 +181,6 @@ REPO = "devclef/relapp"
 PROJECT = {"name": "relapp", "marker": "relapp-dispatch", "role_names": ["dev"]}
 
 
-def _gh_doubles():
-    """RecGH, FakeCrew and make_tick from test_dispatch, imported late: that module
-    activates its own project on import, which setUp then overrides."""
-    from tests import test_dispatch as td
-    return td
-
-
 def rel_issue(n, *labels, login="bot"):
     return {"number": n, "title": f"Release {n}", "body": "",
             "labels": [{"name": lbl} for lbl in labels], "user": {"login": login}}
@@ -199,7 +198,6 @@ class TickRelease(unittest.TestCase):
 
     def setUp(self):
         from unittest import mock
-        td = _gh_doubles()
         self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
         d.activate(REPO, PROJECT)
 
@@ -236,7 +234,6 @@ class TickRelease(unittest.TestCase):
 
     def test_release_off_makes_no_call(self):
         from unittest import mock
-        td = _gh_doubles()
         self.tick.cfg = routing(allowed=False)
         self.tick.release([rel_issue(1, "release"), rel_issue(2, "release", login="someone")], [])
         self.assertEqual(self.gh.events, [])

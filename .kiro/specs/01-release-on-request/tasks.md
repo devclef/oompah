@@ -138,7 +138,7 @@
     - Tests added in `tests/test_release.py`: `test_tag_created_only_on_main_and_green`, `test_manual_tag_mode_comments_once_and_waits`, `test_tag_on_another_commit_blocks_and_is_never_moved`.
   - _Requirements: R4.1, R4.2, R4.3, R4.4, R4.5_
 
-- [ ] 11. Watch the Release workflow and re-run it once
+- [x] 11. Watch the Release workflow and re-run it once
   - Agent: `dev` · Depends on: 10
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R5 When the release workflow fails"

@@ -29,6 +29,7 @@ lost tick never loses work, and a different Crew can pick an item up.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1516,20 +1517,30 @@ class GitHub:
     def text(self, path: str) -> str:
         """Plain-text body (job logs). The API answers 302 to a signed download URL. That URL
         must not get the token: the storage host rejects it, so the redirect is followed by hand."""
+        return self._redirected(path, "application/vnd.github+json", "log").decode(errors="replace")
+
+    def asset(self, asset_id: int | str) -> bytes:
+        """The bytes of release asset `asset_id`. The API answers 302 to a signed download
+        URL, which is followed without the token, as in `text`."""
+        return self._redirected(self.r(f"/releases/assets/{asset_id}"),
+                                "application/octet-stream", "asset")
+
+    def _redirected(self, path: str, accept: str, what: str) -> bytes:
+        """GET `path` with the token, expect a redirect, and fetch its target without it."""
         url = path if path.startswith("https://") else f"https://api.github.com{path}"
         opener = urllib.request.build_opener(_NoRedirect)
         try:
-            opener.open(urllib.request.Request(url, headers=self._headers()), timeout=60)
-            raise RuntimeError(f"GitHub GET {path} -> no redirect to the log")
+            opener.open(urllib.request.Request(url, headers=self._headers(accept)), timeout=60)
+            raise RuntimeError(f"GitHub GET {path} -> no redirect to the {what}")
         except urllib.error.HTTPError as exc:
             location = exc.headers.get("Location")
             if exc.code not in (301, 302, 307, 308) or not location:
-                raise RuntimeError(f"GitHub GET {path} -> {exc.code}: log not available") from None
+                raise RuntimeError(f"GitHub GET {path} -> {exc.code}: {what} not available") from None
         try:
             with urllib.request.urlopen(urllib.request.Request(location), timeout=60) as resp:
-                return resp.read().decode(errors="replace")
+                return resp.read()
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"log download -> {exc.code}: log not available") from None
+            raise RuntimeError(f"{what} download -> {exc.code}: {what} not available") from None
 
     def r(self, path: str) -> str:
         return f"/repos/{self.repo}{path}"
@@ -2665,7 +2676,8 @@ class Tick:
         `release-rerun` marker read before the POST. A failure of a later attempt
         blocks once with each failed job's steps and log tail. The tag is never
         touched. On success the release must exist; a missing one waits. With
-        rollout off the request is then closed (R5.5); rollout (R6) is not built yet."""
+        rollout off the request is then closed (R5.5); with rollout on, _rollout
+        opens the rollout PR on the deployment repository (R6)."""
         n, tag = issue["number"], marker["tag"]
         run = self.gh.release_run(tag, merge_sha)
         if run is None or run.get("status") != "completed":
@@ -2697,8 +2709,81 @@ class Tick:
         if release is None:
             return  # the release is made by the run's last step; check again next tick
         if rel.get("rollout") is True:
-            return  # R6: the rollout PR starts here; until then the request stays open
+            self._rollout(issue, rel, release)
+            return
         self._close_released(issue, tag, release)
+
+    def _rollout(self, issue: dict, rel: dict, release: dict) -> None:  # noqa: ARG002
+        """Open the rollout PR on the deployment repository (design R6, steps 2-6).
+        The SHA-256 of the tagged ROLLOUT_FILE must match the release asset of that
+        name; a missing or differing asset blocks once. The new routing.json must
+        pass check_routing; else block once with no write. Then one branch
+        `oompah/rollout-<tag>` from main, one routing.json commit on it and one PR
+        to main, never merged here. The request gets one `release-rollout` marker,
+        loses status:in-progress and is closed as completed. At most once per tag
+        (R6.6): before any SHA or write work, a trusted marker only closes the
+        request, and an existing branch or PR gets the marker and the close but
+        no new ref, file or PR."""
+        n, names, tag = issue["number"], label_names(issue), release["tag_name"]
+        if all_markers(self.gh.comments(n), "release-rollout"):
+            self._close_request(issue)
+            return
+        control = GitHub(self.token, control_repo())
+        branch = f"oompah/rollout-{tag}"
+        owner = control.repo.split("/")[0]
+        pulls = control.call("GET", control.r(f"/pulls?state=all&head={owner}:{branch}")) or []
+        if pulls or control.ref(f"heads/{branch}") is not None:
+            pr = pulls[0]["number"] if pulls else None
+            where = f"{control.repo}#{pr}" if pr else f"branch {branch} on {control.repo}"
+            self.gh.comment(n, f"Rollout PR already exists: {where}\n\n"
+                               + make_marker({"kind": "release-rollout", "tag": tag, "pr": pr}))
+            self.say(f"#{n}: rollout for {tag} already exists ({where}); opened nothing")
+            self._close_request(issue)
+            return
+        data =self.gh.raw(self.gh.r(f"/contents/{ROLLOUT_FILE}?ref={tag}"))
+        sha = hashlib.sha256(data).hexdigest()
+        asset = next((a for a in release.get("assets") or [] if a.get("name") == ROLLOUT_FILE), None)
+        if asset is None:
+            self.block(n, f"Release {tag} has no {ROLLOUT_FILE} asset to check the SHA-256 "
+                          "against. No rollout PR.", names)
+            return
+        if hashlib.sha256(self.gh.asset(asset["id"])).hexdigest() != sha:
+            self.block(n, f"The {ROLLOUT_FILE} asset of release {tag} differs from the file "
+                          f"at the tag. No rollout PR.", names)
+            return
+        got = control.call("GET", control.r("/contents/routing.json?ref=main"))
+        try:
+            new = rollout_routing(base64.b64decode(got["content"]).decode(), tag, sha)
+            check_routing(json.loads(new))
+        except ValueError as exc:
+            self.block(n, f"The new routing.json does not pass check: {exc}. No rollout PR.", names)
+            return
+        main_sha = control.ref("heads/main")["object"]["sha"]
+        title = f"Run oompah {tag} on every Crew"
+        control.call("POST", control.r("/git/refs"), {"ref": f"refs/heads/{branch}", "sha": main_sha})
+        control.call("PUT", control.r("/contents/routing.json"),
+                     {"message": title, "content": base64.b64encode(new.encode()).decode(),
+                      "sha": got["sha"], "branch": branch})
+        body = (f"Release: {release.get('html_url')}\nRequest: {REPO}#{n}\n\n"
+                f"Sets oompah.version to {tag} and oompah.sha256 to {sha}. "
+                "Merge it yourself; the dispatcher never merges this PR.")
+        pr = control.call("POST", control.r("/pulls"),
+                          {"title": title, "head": branch, "base": "main", "body": body})
+        self.gh.comment(n, f"Rollout PR: {control.repo}#{pr['number']}\n\n"
+                           + make_marker({"kind": "release-rollout", "tag": tag,
+                                          "sha256": sha, "pr": pr["number"]}))
+        self.say(f"#{n}: rollout PR {control.repo}#{pr['number']} opened for {tag}")
+        self._close_request(issue)
+
+    def _close_request(self, issue: dict) -> None:
+        """Drop status:in-progress if present and close the request as completed
+        unless it is already closed. Posts nothing."""
+        n = issue["number"]
+        if L_PROGRESS in label_names(issue):
+            self.gh.remove_label(n, L_PROGRESS)
+        if issue.get("state") != "closed":
+            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
+                         {"state": "closed", "state_reason": "completed"})
 
     def _close_released(self, issue: dict, tag: str, release: dict) -> None:
         """With rollout off, finish the request once its release exists (R5.5): one
@@ -2710,11 +2795,7 @@ class Tick:
             self.gh.comment(n, f"Released {tag}: {release.get('html_url')}\n\n"
                                + make_marker({"kind": "release-done", "tag": tag}))
             self.say(f"#{n}: released {tag}")
-        if L_PROGRESS in label_names(issue):
-            self.gh.remove_label(n, L_PROGRESS)
-        if issue.get("state") != "closed":
-            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
-                         {"state": "closed", "state_reason": "completed"})
+        self._close_request(issue)
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

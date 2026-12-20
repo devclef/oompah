@@ -1778,6 +1778,13 @@ class RunsPerProject(unittest.TestCase):
         self.run_tick()
         self.assertEqual(self.crew.started, [])
 
+    def test_run_without_workspace_dir_holds_every_project(self):
+        # It can't be placed, so it counts for each project: no second run beside it.
+        self.crew.run_list["TASK_x"] = {"task_id": "TASK_x", "running": True, "status": "running"}
+        self.configure(3, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [])
+
     def test_project_runs_matches_by_workspace_dir(self):
         alpha, beta = self.home("devclef/alpha"), self.home("devclef/beta")
         runs = {

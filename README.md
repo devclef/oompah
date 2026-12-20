@@ -220,6 +220,10 @@ publishes the file and its checksum.
      (`false`). `tag_format` must contain exactly one `{version}`. `rollout`
      needs `tag_format` `v{version}` and works only on the oompah repo
      (`oompah.repo`, default `devclef/oompah`). Any other key is refused.
+     The dispatcher watches the bump PR it opens on `release/<tag>`: one
+     comment per head commit when its checks go green or fail, and a block on
+     the request when the PR is closed unmerged. It never merges a
+     `release/` or `oompah/rollout-` branch; a human does.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

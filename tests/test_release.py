@@ -606,14 +606,34 @@ class WatchBumpPR(unittest.TestCase):
         self.assertEqual(self.gh.has("status"), [])  # no block
         self.assertEqual(self.notes, [])
 
-    def test_pending_or_closed_bump_pr_does_nothing(self):
-        for state, ci in (("open", "pending"), ("closed", "success")):
+    def test_pending_or_merged_bump_pr_does_nothing(self):
+        for state, ci, merged in (("open", "pending", False), ("closed", "success", True)):
             with self.subTest(state=state, ci=ci):
                 self.gh.events.clear()
-                self.pr["state"], self.gh.ci = state, ci
+                self.pr["state"], self.pr["merged"], self.gh.ci = state, merged, ci
                 self.tick_once()
                 writes = [e for e in self.gh.events if e[0] in ReleaseOne.WRITES]
                 self.assertEqual(writes, [])
+
+    def test_bump_pr_closed_unmerged_blocks(self):
+        self.pr["state"], self.pr["merged"] = "closed", False
+        self.tick.cfg = routing()
+        self.tick.me = "local"
+        self.tick.release([self.issue], [])
+        posted = self.gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][2], "Bump PR #40 was closed without merging.")
+        self.assertEqual(self.gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.assertEqual(len(self.notes), 1)
+
+        # The next tick sees status:blocked and leaves the request alone.
+        blocked = rel_issue(20, "release", "status:blocked")
+        first = len(self.gh.events)
+        self.tick.release([blocked], [])
+        again = [e for e in self.gh.events[first:] if e[0] in ReleaseOne.WRITES]
+        self.assertEqual(again, [])
+        self.assertEqual(len(self.notes), 1)
 
 
 class MergeGuard(unittest.TestCase):

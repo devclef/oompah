@@ -2465,11 +2465,14 @@ class Tick:
         """Watch the bump PR the `release` marker names (design R3.4, R3.5). On green
         required checks, one "ready" comment on the bump PR per head commit; on a
         failure, one comment on the request per head commit naming only the failed
-        checks, no block. Pending waits. The per-sha markers stop a second notice."""
+        checks, no block. Pending waits. The per-sha markers stop a second notice.
+        Closed unmerged blocks the request (R3.6); release() then skips it."""
         n, pr = issue["number"], marker["pr"]
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr}"))
         if full.get("state") != "open":
-            # Merged: the tag step (R4) hooks in here. Closed unmerged: R3.6.
+            if not full.get("merged"):
+                self.block(n, f"Bump PR #{pr} was closed without merging.", label_names(issue))
+            # Merged: the tag step (R4) hooks in here.
             return
         sha = full["head"]["sha"]
         state = self.gh.ci_state(sha)

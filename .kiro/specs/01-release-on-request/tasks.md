@@ -161,7 +161,7 @@
     - Tests added in `tests/test_release.py`: `test_rollout_routing_changes_only_two_values`, `test_rollout_routing_without_oompah_raises`.
   - _Requirements: R6.2_
 
-- [ ] 13. Open the rollout PR on the deployment repository
+- [x] 13. Open the rollout PR on the deployment repository
   - Agent: `dev` · Depends on: 11, 12
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R6 The rollout PR on the deployment repository" (`Tick._rollout`, `GitHub.asset`)

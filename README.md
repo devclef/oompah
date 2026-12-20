@@ -2,18 +2,31 @@
 
 One dispatcher that runs the ticket loop on several [Kiro Crew](https://kiro.dev/docs/crew.md)
 instances, one per agent harness, for any number of projects. Which harness
-does what is decided by `routing.json` in this repository and by labels on the
-ticket.
+does what is decided by a `routing.json` in a repository of your own and by
+labels on the ticket.
 
 Named for the tuba's part: the steady beat underneath that keeps every section
 of the band in time and tells each one when to come in.
 
 - `oompah_dispatch.py`: the dispatcher. The same script is installed as a
   script cron on every Crew.
-- `routing.json`: the harnesses, the default policy, and the projects. Read from
-  `main` on every tick: a change here takes effect within a tick, with nothing to
-  deploy or re-approve.
+- `routing.example.json`: a starting point for your own `routing.json`.
 - `tools/sync_labels.py`: creates the routing labels on a project.
+
+## Your deployment repository
+
+This repository is the framework. Your setup lives in a second repository that
+you own, public or private, with two things in it:
+
+- `routing.json` at its root: your harnesses, your default policy and your
+  projects. The dispatchers read it from `main` on every tick, so a change takes
+  effect within a tick, with nothing to deploy or re-approve. Start from
+  `routing.example.json` and check it with
+  `python3 oompah_dispatch.py check routing.json`.
+- One issue for heartbeats. Put its number in `routing.json` as
+  `"control": {"status_issue": N}`.
+
+Each Crew is told which repository that is in `~/kiro/oompah/control`.
 
 ## How a ticket is routed
 
@@ -49,7 +62,7 @@ A label that names an unknown harness or mode is ignored.
 
 To see what a ticket would do without creating it:
 
-    python3 oompah_dispatch.py explain routing.json devclef/oxidize backend-dev harness:claude
+    python3 oompah_dispatch.py explain routing.json your-org/your-repo backend-dev harness:claude
 
 ### The three situations
 
@@ -84,12 +97,16 @@ the run does not count as an attempt.
 
 ## Set up a Crew
 
-All Crews use the same GitHub account's token, with access to this repository
-(Contents R, Issues RW) and to every project (Contents RW, Pull requests RW,
+All Crews use the same GitHub account's token, with access to your deployment
+repository (Contents R, Issues RW) and to every project (Contents RW, Pull requests RW,
 Issues RW, Actions RW, Checks R, Metadata R).
 
-1. Name the Crew, in its pod: `mkdir -p ~/kiro/oompah && echo kiro > ~/kiro/oompah/crew`
-   (the name must be a key of `harnesses` in `routing.json`).
+1. Name the Crew and point it at your deployment repository, in its pod:
+   ```bash
+   mkdir -p ~/kiro/oompah
+   echo kiro > ~/kiro/oompah/crew                       # a key of `harnesses` in routing.json
+   echo your-org/your-deployment > ~/kiro/oompah/control
+   ```
 2. Task Runner settings, then restart the gateway:
    ```bash
    kirocrew config set taskrunner.test_command '["bash", "scripts/check.sh"]'
@@ -120,7 +137,7 @@ the `CI OK` and `policy` checks, and the status labels. Then:
 
 1. Add it under `projects` in `routing.json`. Useful keys: `name`,
    `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`.
-2. `python3 tools/sync_labels.py owner/repo`
+2. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 3. Give the token access to it, then run `install-agents` on each Crew.
 
 Agents are installed as `<project>-<role>` so projects don't collide on a Crew.

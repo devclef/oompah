@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Create the labels a project needs for routing, from routing.json.
 
-    python3 tools/sync_labels.py owner/repo            # needs the gh CLI, signed in
-    python3 tools/sync_labels.py owner/repo --dry-run
+    python3 tools/sync_labels.py owner/repo path/to/routing.json   # needs the gh CLI, signed in
+    python3 tools/sync_labels.py owner/repo path/to/routing.json --dry-run
 
 One label per harness for each of harness:, reviewer:, escalate: and fallback:,
 plus the three approval modes and the two `none` labels. Existing labels are
@@ -15,7 +15,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROUTING = Path(__file__).resolve().parents[1] / "routing.json"
 
 
 def labels(routing: dict) -> list[tuple[str, str, str]]:
@@ -38,11 +37,12 @@ def labels(routing: dict) -> list[tuple[str, str, str]]:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0].startswith("-"):
+    args = [a for a in argv if not a.startswith("-")]
+    if len(args) != 2:
         print(__doc__)
         return 2
-    repo, dry = argv[0], "--dry-run" in argv
-    for name, color, description in labels(json.loads(ROUTING.read_text())):
+    repo, dry = args[0], "--dry-run" in argv
+    for name, color, description in labels(json.loads(Path(args[1]).read_text())):
         cmd = ["gh", "label", "create", name, "--repo", repo, "--color", color,
                "--description", description, "--force"]
         print(" ".join(cmd[:4]), "->", repo)

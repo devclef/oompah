@@ -21,7 +21,7 @@ Role agents never see the token.
 Self-contained by design: Crew pins a granted script's body, so it must not
 import project code. Everything that changes over time (which harness does
 what, escalation, fallback, the project list) is in routing.json, which is read
-from the control repository's main branch on every tick. Install with:
+from the main branch of your deployment repository on every tick. Install with:
     python3 oompah_dispatch.py install
 State lives on GitHub (labels plus hidden marker comments), so a restart or a
 lost tick never loses work, and a different Crew can pick an item up.
@@ -47,11 +47,12 @@ from typing import Any, Callable
 # ── This Crew ────────────────────────────────────────────────────────────────
 
 TOKEN_ENV = "OOMPAH_GITHUB_TOKEN"
-# The repository that holds routing.json (and the heartbeat issue).
-CONTROL_REPO = os.environ.get("OOMPAH_CONTROL_REPO", "devclef/oompah")
 ROUTING_PATH = "routing.json"
 BASE = Path(os.environ.get("OOMPAH_HOME", Path.home() / "kiro" / "oompah"))
 CREW_FILE = BASE / "crew"  # one line: this Crew's harness name
+# One line: owner/repo of the deployment repository, which holds routing.json and
+# the heartbeat issue. It is not in this script, so the script is the same for everyone.
+CONTROL_FILE = BASE / "control"
 ROUTING_CACHE = BASE / "routing.cache.json"
 STATE_FILE = BASE / "state.json"
 # Markers written before routing existed carry no crew; they belong to this one.
@@ -2240,6 +2241,17 @@ def crew_name() -> str:
     return name
 
 
+def control_repo() -> str:
+    """The deployment repository: OOMPAH_CONTROL_REPO, or the one line in ~/kiro/oompah/control."""
+    name = os.environ.get("OOMPAH_CONTROL_REPO", "").strip()
+    if not name and CONTROL_FILE.is_file():
+        name = CONTROL_FILE.read_text().strip()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", name or ""):
+        raise RuntimeError("this Crew has no deployment repository: write owner/repo (the one that "
+                           f"holds routing.json) to {CONTROL_FILE}")
+    return name
+
+
 def check_routing(cfg: Any) -> dict:
     """Refuse a routing file that would strand work: every harness a policy names must
     be declared under `harnesses`."""
@@ -2378,7 +2390,7 @@ def run(ctx: Any) -> None:
         raise RuntimeError(f"{TOKEN_ENV} is not set; approve the secret grant on the Schedule page")
     me = crew_name()
     log: list[str] = []
-    control = GitHub(token, CONTROL_REPO)
+    control = GitHub(token, control_repo())
     cfg = load_routing(control, log.append)
     if me not in (cfg.get("harnesses") or {}):
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")

@@ -14,7 +14,7 @@ import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
 
 REPO = "devclef/oxidize"
-ROUTING = json.loads((Path(__file__).resolve().parents[1] / "routing.json").read_text())
+ROUTING = json.loads((Path(__file__).resolve().parents[1] / "routing.example.json").read_text())
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
 
@@ -88,7 +88,7 @@ class ResolvePolicy(unittest.TestCase):
         policy = d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {"escalate:claude"})
         self.assertEqual(d.tiers(policy), [("local", 2), ("claude", 2)])
 
-    def test_shipped_routing_file(self):
+    def test_example_routing_file(self):
         d.check_routing(ROUTING)
         dev = d.resolve_policy(ROUTING, REPO, "backend-dev", set())
         self.assertEqual(d.tiers(dev), [("local", 3), ("kiro", 3)])
@@ -602,6 +602,20 @@ class RoutingFile(unittest.TestCase):
             self.assertEqual(d.crew_name(), "kiro")
 
 
+class ControlRepo(unittest.TestCase):
+    def test_the_deployment_repository_must_be_named(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "CONTROL_FILE", Path(tmp) / "control"), \
+                mock.patch.dict(d.os.environ, {}, clear=False):
+            d.os.environ.pop("OOMPAH_CONTROL_REPO", None)
+            with self.assertRaises(RuntimeError):
+                d.control_repo()
+            (Path(tmp) / "control").write_text("me/deploy\n")
+            self.assertEqual(d.control_repo(), "me/deploy")
+            (Path(tmp) / "control").write_text("not a repo\n")
+            with self.assertRaises(RuntimeError):
+                d.control_repo()
+
+
 class Heartbeat(unittest.TestCase):
     def control(self, comments):
         gh = mock.Mock()
@@ -675,7 +689,8 @@ class EntryPoint(unittest.TestCase):
         if state:
             self.state.write_text(json.dumps(state))
         patches = [
-            mock.patch.dict(d.os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "kiro"}),
+            mock.patch.dict(d.os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "kiro",
+                                           "OOMPAH_CONTROL_REPO": "me/deploy"}),
             mock.patch.object(d, "load_routing", lambda control, say: routing),
             mock.patch.object(d, "sync_heartbeat", return_value={}),
             mock.patch.object(d, "STATE_FILE", self.state), mock.patch.object(d, "BASE", tmp),

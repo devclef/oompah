@@ -813,5 +813,55 @@ class MergeGuard(unittest.TestCase):
                 self.assertEqual(notes, [])
 
 
+def wf_run(run_id, created, name=d.RELEASE_WORKFLOW, branch="v1.2.3", event="push"):
+    return {"id": run_id, "name": name, "head_branch": branch, "event": event,
+            "created_at": created}
+
+
+class ReleaseLookup(unittest.TestCase):
+    """GitHub.release_run and GitHub.release_by_tag: one read each, nothing written."""
+
+    def run_lookup(self, runs):
+        from unittest import mock
+        gh = d.GitHub("tok", "o/r")
+        with mock.patch.object(gh, "call", return_value={"workflow_runs": runs}) as call:
+            got = gh.release_run("v1.2.3", "abc123")
+        self.assertEqual([c.args[:2] for c in call.call_args_list],
+                         [("GET", "/repos/o/r/actions/runs?head_sha=abc123&event=push&per_page=100")])
+        return got
+
+    def test_release_run_picks_the_newest_matching_run(self):
+        runs = [wf_run(1, "2026-01-01T00:00:00Z"), wf_run(3, "2026-01-03T00:00:00Z"),
+                wf_run(2, "2026-01-02T00:00:00Z")]
+        self.assertEqual(self.run_lookup(runs)["id"], 3)
+
+    def test_release_run_skips_other_workflows_branches_and_events(self):
+        runs = [wf_run(1, "2026-01-01T00:00:00Z"),
+                wf_run(2, "2026-01-05T00:00:00Z", name="CI"),
+                wf_run(3, "2026-01-05T00:00:00Z", branch="main"),
+                wf_run(4, "2026-01-05T00:00:00Z", event="workflow_dispatch")]
+        self.assertEqual(self.run_lookup(runs)["id"], 1)
+
+    def test_release_run_none_when_nothing_matches(self):
+        self.assertIsNone(self.run_lookup([]))
+        self.assertIsNone(self.run_lookup([wf_run(2, "2026-01-05T00:00:00Z", name="CI"),
+                                           wf_run(3, "2026-01-05T00:00:00Z", branch="v9.9.9")]))
+
+    def test_release_by_tag_returns_release_or_none_on_404(self):
+        from unittest import mock
+        gh = d.GitHub("tok", "o/r")
+        path = "/repos/o/r/releases/tags/v1.2.3"
+        missing = RuntimeError(f"GitHub GET {path} -> 404: Not Found")
+        with mock.patch.object(gh, "call", side_effect=missing) as call:
+            self.assertIsNone(gh.release_by_tag("v1.2.3"))
+        self.assertEqual([c.args[:2] for c in call.call_args_list], [("GET", path)])
+        with mock.patch.object(gh, "call", return_value={"tag_name": "v1.2.3"}):
+            self.assertEqual(gh.release_by_tag("v1.2.3"), {"tag_name": "v1.2.3"})
+        denied = RuntimeError(f"GitHub GET {path} -> 403: Forbidden")
+        with mock.patch.object(gh, "call", side_effect=denied):
+            with self.assertRaises(RuntimeError):
+                gh.release_by_tag("v1.2.3")
+
+
 if __name__ == "__main__":
     unittest.main()

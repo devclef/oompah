@@ -1469,6 +1469,24 @@ class GitHub:
                 raise
             return None
 
+    def release_run(self, tag: str, sha: str) -> dict | None:
+        """The newest run of the Release workflow that the push of `tag` at `sha` started,
+        or None. One page of 100 runs is read: a tag's runs are few."""
+        data = self.call("GET", self.r(f"/actions/runs?head_sha={sha}&event=push&per_page=100"))
+        runs = [run for run in (data or {}).get("workflow_runs", [])
+                if run.get("name") == RELEASE_WORKFLOW and run.get("head_branch") == tag
+                and run.get("event", "push") == "push"]
+        return max(runs, key=lambda run: run.get("created_at") or "", default=None)
+
+    def release_by_tag(self, tag: str) -> dict | None:
+        """The GitHub release for `tag`, or None when it does not exist."""
+        try:
+            return self.call("GET", self.r(f"/releases/tags/{urllib.request.quote(tag, safe='')}"))
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return None
+
     def login(self) -> str:
         if self._login is None:
             self._login = self.call("GET", "/user")["login"]

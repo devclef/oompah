@@ -2442,7 +2442,7 @@ class Tick:
         n = issue["number"]
         planned = all_markers(self.gh.comments(n), "release")
         if planned:
-            self._watch_bump_pr(issue, planned[-1])
+            self._watch_bump_pr(issue, planned[-1], rel)
             return None
         names = label_names(issue)
         main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
@@ -2461,7 +2461,7 @@ class Tick:
         self._open_bump_pr(issue, rel, main_sha, current, version, tag)
         return None
 
-    def _watch_bump_pr(self, issue: dict, marker: dict) -> None:
+    def _watch_bump_pr(self, issue: dict, marker: dict, rel: dict) -> None:
         """Watch the bump PR the `release` marker names (design R3.4, R3.5). On green
         required checks, one "ready" comment on the bump PR per head commit; on a
         failure, one comment on the request per head commit naming only the failed
@@ -2472,7 +2472,8 @@ class Tick:
         if full.get("state") != "open":
             if not full.get("merged"):
                 self.block(n, f"Bump PR #{pr} was closed without merging.", label_names(issue))
-            # Merged: the tag step (R4) hooks in here.
+            elif full.get("merge_commit_sha"):
+                self._tag_release(issue, marker, rel, full["merge_commit_sha"])
             return
         sha = full["head"]["sha"]
         state = self.gh.ci_state(sha)
@@ -2491,6 +2492,73 @@ class Tick:
             self.gh.comment(n, f"Bump PR #{pr}: required checks failed on {sha[:7]}: {failed}.\n\n"
                                + make_marker({"kind": "release-ci", "sha": sha}))
             self.say(f"#{n}: bump PR #{pr} checks failed on {sha[:7]}")
+
+    def _tag_commit(self, tag: str) -> str | None:
+        """The commit tag `tag` points at, or None when there is no such tag. An
+        annotated tag is followed through its tag object to the commit."""
+        ref = self.gh.ref(f"tags/{tag}")
+        if ref is None:
+            return None
+        obj = ref.get("object") or {}
+        if obj.get("type") == "tag":
+            obj = self.gh.call("GET", self.gh.r(f"/git/tags/{obj['sha']}")).get("object") or {}
+        return obj.get("sha")
+
+    def _tag_release(self, issue: dict, marker: dict, rel: dict, merge_sha: str) -> None:
+        """Tag the merged bump commit (design R4). A tag already on merge_sha gets
+        one `release-tag` marker; a tag on another commit blocks once and is never
+        moved. Without auto_after_merge, one `release-push` comment per merge
+        commit tells a human how to tag it. With it, the tag is made only when
+        main contains merge_sha, CI_CHECK is green on it and its version file holds
+        the planned version: one POST /git/refs, never PATCH or DELETE. The marker
+        check and the ref read before the POST keep it to one tag and one notice."""
+        n, tag, sha7 = issue["number"], marker["tag"], merge_sha[:7]
+        if all_markers(self.gh.comments(n), "release-tag"):
+            return
+        found = self._tag_commit(tag)
+        if found == merge_sha:
+            self.gh.comment(n, f"Tag {tag} is on {sha7}.\n\n"
+                               + make_marker({"kind": "release-tag", "tag": tag, "sha": merge_sha}))
+            self.say(f"#{n}: tag {tag} found on {sha7}")
+            return
+        if found is not None:
+            self.block(n, f"Tag {tag} exists on {found[:7]}, not on the merge commit {sha7}. "
+                          "The dispatcher never moves a tag.", label_names(issue))
+            return
+        if rel.get("auto_after_merge") is not True:
+            if marker_comments(self.gh.comments(n), "release-push", merge_sha):
+                return
+            self.gh.comment(n, f"Bump PR merged as {sha7}. Tag it to release: "
+                               f"`git tag {tag} {merge_sha} && git push origin {tag}`.\n\n"
+                               + make_marker({"kind": "release-push", "sha": merge_sha}))
+            self.say(f"#{n}: bump PR merged as {sha7}; waiting for a human to tag {tag}")
+            return
+        cmp = self.gh.call("GET", self.gh.r(f"/compare/{merge_sha}...main"))
+        if (cmp or {}).get("status") not in ("identical", "ahead"):
+            return  # main does not contain the merge commit yet
+        state = self.gh.ci_state(merge_sha, (CI_CHECK,))
+        if state == "pending":
+            return
+        if state == "failure":
+            self.block(n, f"Checks failed on {sha7}; no tag.", label_names(issue))
+            return
+        path = urllib.parse.quote(rel["version_file"])
+        text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={merge_sha}")).decode()
+        version = read_version(text, rel["version_pattern"])[0]
+        if version != marker.get("version"):
+            self.block(n, f"The version file on {sha7} holds {version or 'no version'}, "
+                          f"not {marker.get('version')}; no tag.", label_names(issue))
+            return
+        try:
+            self.gh.call("POST", self.gh.r("/git/refs"), {"ref": f"refs/tags/{tag}", "sha": merge_sha})
+        except RuntimeError as exc:
+            if "-> 422" not in str(exc):
+                raise
+            self.say(f"#{n}: tag {tag} appeared meanwhile; the next tick checks it")
+            return
+        self.gh.comment(n, f"Tagged {tag} on {sha7}.\n\n"
+                           + make_marker({"kind": "release-tag", "tag": tag, "sha": merge_sha}))
+        self.say(f"#{n}: tagged {tag} on {sha7}")
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

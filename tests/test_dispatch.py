@@ -1583,7 +1583,7 @@ class GlobalAgentsWarning(unittest.TestCase):
 
 
 class ModelAgents(unittest.TestCase):
-    """The model a run uses decides the agent it starts as: `<name>@<model>`."""
+    """The model a run uses decides the agent it starts as: `<name>--<model>`."""
 
     CFG = {"harnesses": {"a": {"model": "m0", "models": ["m0", "m1"]}},
            "defaults": {"model": "m1", "harness": "a"},
@@ -1607,9 +1607,9 @@ class ModelAgents(unittest.TestCase):
 
     def test_names(self):
         self.assertEqual(d.agent_name("qa"), "qa")
-        self.assertEqual(d.agent_name("qa", "m1"), "qa@m1")
+        self.assertEqual(d.agent_name("qa", "m1"), "qa--m1")
         self.assertEqual(json.loads(d.render_agent(self.SPEC, "qa", "m1", tagged=True)),
-                         {"name": "qa@m1", "prompt": "p", "model": "m1"})
+                         {"name": "qa--m1", "prompt": "p", "model": "m1"})
         self.assertEqual(json.loads(d.render_agent(self.SPEC, "qa", "m0"))["name"], "qa")
 
     def test_models_that_get_an_agent(self):
@@ -1618,7 +1618,7 @@ class ModelAgents(unittest.TestCase):
 
     def test_claim_starts_the_tagged_agent_and_records_the_model(self):
         tick, gh = self.claim()
-        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev@m1")
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev--m1")
         bodies = [str(e) for e in gh.events]
         self.assertEqual(sum('"model": "m1"' in b for b in bodies), 1)  # one notice
 
@@ -1633,7 +1633,7 @@ class ModelAgents(unittest.TestCase):
 
     def test_resumed_check_expects_the_tagged_agent(self):
         tick, _ = self.tick()
-        self.assertEqual(tick.agent_for("qa", "m1"), "qa@m1")
+        self.assertEqual(tick.agent_for("qa", "m1"), "qa--m1")
         self.assertEqual(tick.agent_for("qa", "m0"), "qa")
         self.assertEqual(tick.agent_for("qa", None), "qa")
 
@@ -1644,9 +1644,9 @@ class ModelAgents(unittest.TestCase):
             (home / "qa.json").write_text(d.render_agent(self.SPEC, "qa", "m0"))
             with mock.patch.object(d, "project_agents", return_value={"qa": self.SPEC}), \
                     mock.patch.object(d, "git"), mock.patch.object(d, "GLOBAL_AGENTS", home):
-                self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), ["qa@m1"])
-                self.assertIn("qa@m1", d.global_agents_warning(home, "tok", "m0", ["m1"]))
-                (home / "qa@m1.json").write_text(d.render_agent(self.SPEC, "qa", "m1", tagged=True))
+                self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), ["qa--m1"])
+                self.assertIn("qa--m1", d.global_agents_warning(home, "tok", "m0", ["m1"]))
+                (home / "qa--m1.json").write_text(d.render_agent(self.SPEC, "qa", "m1", tagged=True))
                 self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), [])
                 self.assertIsNone(d.global_agents_warning(home, "tok", "m0", ["m1"]))
 

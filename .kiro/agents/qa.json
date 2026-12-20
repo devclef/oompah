@@ -36,7 +36,8 @@
           "scripts/check.sh",
           "CLAUDE.md",
           "AGENTS.md",
-          "tools/pr_policy.py"
+          "tools/pr_policy.py",
+          "oompah_loader.py"
         ],
         "effect": "deny"
       },

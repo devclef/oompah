@@ -86,7 +86,7 @@ default.
 
 Models in more detail: a harness may list the models it accepts in `models`
 (no list: any). Each accepted model gets its own agent, named
-`<project>-<role>@<model>`. An escalation step may set `model` to run a stronger
+`<project>-<role>--<model>`. An escalation step may set `model` to run a stronger
 model on that step, and a fallback harness uses its own model, because a model
 that the first harness accepts may not exist on the next. A `model:` label holds
 for review and fix runs too, but each run recomputes the model for the harness it
@@ -123,21 +123,55 @@ Issues RW, Actions RW, Checks R, Metadata R).
    kirocrew config set taskrunner.max_parallel_steps 1
    kirocrew config set agent.dangerously_skip_permissions true
    ```
-3. Install the dispatcher and its cron:
+3. Install the loader and its cron, and name a release in your `routing.json`
+   (see "Releases and upgrades"):
    ```bash
-   python3 oompah_dispatch.py install
+   python3 oompah_loader.py install
    kirocrew cron add oompah "agent loop dispatcher" \
-     --script ~/.kiro/crew/crons/oompah_dispatch.py:run --every 60
+     --script ~/.kiro/crew/crons/oompah_loader.py:run --every 60 --timeout-secs 120
    ```
 4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
    request for the `oompah` job mapping `OOMPAH_GITHUB_TOKEN` to it, and
-   approve it under **Schedule → oompah → Secrets**. Any change to the
-   installed script needs the grant approved again.
+   approve it under **Schedule → oompah → Secrets**. Only a change to the
+   loader needs the grant approved again; a new dispatcher release does not.
 5. After the first tick has cloned the projects, install the role agents from a
    terminal (Crew seals `~/.kiro/agents` from crons):
-   `python3 ~/.kiro/crew/crons/oompah_dispatch.py install-agents`.
+   `python3 ~/.kiro/crew/crons/oompah_loader.py install-agents`.
    Run it again when a project's agents or a harness's model change; the
    dispatcher logs "global agents need refreshing" until you do.
+
+## Releases and upgrades
+
+What a Crew runs as its script cron is `oompah_loader.py`, a small file that
+rarely changes. The dispatcher is a release it fetches. Your deployment
+repository says which one, in `routing.json`:
+
+    "oompah": {"version": "v0.2.0", "sha256": "<sha-256 of that release's oompah_dispatch.py>"}
+
+Each release's notes give that entry ready to paste. To upgrade every Crew,
+change it and merge: each Crew downloads the release on its next tick, checks
+the SHA-256 and runs it. To go back, restore the old entry. No file is copied to
+a Crew and no secret grant is approved again.
+
+- `"crews": {"claude": {"version": "v0.3.0", "sha256": "..."}}` inside the entry
+  runs another release on one Crew, to try it there first.
+- `"repo": "you/oompah"` takes releases from a fork.
+- A file whose checksum does not match is never run. When the entry can't be
+  read, isn't valid or the download fails, the Crew keeps running the last
+  release it ran and tells you once.
+- Each Crew's heartbeat comment says which release it is on.
+
+This moves the gate. Crew's secret grant now pins only the loader, so what
+stops changed dispatcher code from using your token is that entry: protect the
+deployment repository's `main` branch and merge changes to it yourself.
+
+Commands on a Crew go through the loader, with the release it last ran:
+`python3 ~/.kiro/crew/crons/oompah_loader.py install-agents` (also `version`,
+`explain`, `check`).
+
+To cut a release: set `__version__` in `oompah_dispatch.py`, merge, and push a
+tag `vX.Y.Z`. The release workflow checks the tag against `__version__` and
+publishes the file and its checksum.
 
 ## Add a project
 

@@ -1,0 +1,39 @@
+name: Release
+
+# A tag like v0.2.0 becomes a release whose notes give the routing.json entry
+# that makes every Crew run it. The tag must match __version__ in the dispatcher.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checks
+        run: bash scripts/check.sh
+      - name: Tag matches the dispatcher's version
+        run: |
+          have="v$(python3 oompah_dispatch.py --version)"
+          if [ "$have" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but oompah_dispatch.py says $have"
+            exit 1
+          fi
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(sha256sum oompah_dispatch.py | cut -d' ' -f1)"
+          {
+            echo "To run this release on every Crew, set this in your deployment repository's \`routing.json\`:"
+            echo
+            echo '```json'
+            echo "\"oompah\": {\"version\": \"$GITHUB_REF_NAME\", \"sha256\": \"$sha\"}"
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" oompah_dispatch.py --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes

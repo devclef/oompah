@@ -159,7 +159,8 @@ class ResolvePolicy(unittest.TestCase):
     def test_example_routing_file_uses_model_keys(self):
         d.check_routing(ROUTING)
         self.assertIn("models", ROUTING["harnesses"]["kiro"])
-        self.assertIn("model", ROUTING["defaults"])
+        self.assertIn("model", ROUTING["defaults"]["roles"]["spec-author"])
+        self.assertEqual(ROUTING["harnesses"]["local"]["models"], [])  # local takes no model from a layer or label
         self.assertTrue(any("model" in s for s in ROUTING["defaults"]["escalation"]))
 
 
@@ -885,6 +886,34 @@ class SyncLabels(unittest.TestCase):
         self.assertEqual(sorted(n for n in names if n.startswith("model:")), ["model:opus", "model:sonnet"])
         self.assertIn("harness:c", names)
         self.assertEqual(len(names), len(set(names)))
+
+
+
+class Pin(unittest.TestCase):
+    """The `oompah` key: the dispatcher release the loader runs."""
+    GOOD = {"version": "v0.2.0", "sha256": "a" * 64}
+
+    def cfg(self, pin):
+        return {**json.loads(json.dumps(ROUTING)), "oompah": pin}
+
+    def test_good_pin_and_per_crew_override(self):
+        d.check_routing(self.cfg(self.GOOD))
+        d.check_routing(self.cfg({**self.GOOD, "repo": "me/fork", "crews": {"claude": {"version": "v0.3.0", "sha256": "b" * 64}}}))
+
+    def test_bad_pins_are_refused(self):
+        for bad in ({"version": "0.2.0", "sha256": "a" * 64}, {"version": "main", "sha256": "a" * 64},
+                    {"version": "v0.2.0", "sha256": "abc"}, {"version": "v0.2.0"}, "v0.2.0",
+                    {**self.GOOD, "repo": "not a repo"},
+                    {**self.GOOD, "crews": {"nobody": self.GOOD}},
+                    {**self.GOOD, "crews": {"claude": {"version": "v1"}}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                d.check_routing(self.cfg(bad))
+
+    def test_heartbeat_carries_the_version(self):
+        body = d.heartbeat_body("kiro", NOW, None)
+        self.assertIn(f"oompah {d.__version__}", body)
+        self.assertIn(f'"version": "{d.__version__}"', body)
+        self.assertIn("kiro", d.parse_health([{"body": body, "_trusted": True, "updated_at": "2026-12-20T10:00:00Z"}]))
 
 
 if __name__ == "__main__":

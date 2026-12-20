@@ -44,6 +44,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+__version__ = "0.2.0"
+
 # ── This Crew ────────────────────────────────────────────────────────────────
 
 TOKEN_ENV = "OOMPAH_GITHUB_TOKEN"
@@ -57,6 +59,8 @@ ROUTING_CACHE = BASE / "routing.cache.json"
 STATE_FILE = BASE / "state.json"
 # Markers written before routing existed carry no crew; they belong to this one.
 LEGACY_CREW = "local"
+# How to run this script's commands on a Crew. The loader sets it to itself.
+CLI = os.environ.get("OOMPAH_CLI") or "python3 ~/.kiro/crew/crons/oompah_dispatch.py"
 
 # ── The active project ───────────────────────────────────────────────────────
 # One project is active at a time: activate() rebinds these before each
@@ -163,10 +167,12 @@ def activate(repo: str, project: dict | None = None) -> None:
 def agent_name(role: str, model: str | None = None) -> str:
     """The Crew agent a role runs as. Agents are installed globally on a Crew that
     serves several projects, so the name carries the project unless told otherwise.
-    With a model, the agent that runs on that model: `<name>@<model>`. The plain name
-    is the agent on the harness's own default model."""
+    With a model, the agent that runs on that model: `<name>--<model>`. The plain name
+    is the agent on the harness's own default model. Crew allows only letters,
+    digits, `_`, `-` and `.` in an agent name, so any other character in the model
+    (the `/` in `llama_cpp/qwen`) becomes `-`."""
     name = AGENT_NAME.format(project=NAME, role=role)
-    return f"{name}@{model}" if model else name
+    return f"{name}--{re.sub(r'[^A-Za-z0-9_.-]', '-', model).strip('.-_')}" if model else name
 
 
 # ── Pure helpers (unit tested) ───────────────────────────────────────────────
@@ -1178,19 +1184,19 @@ def parse_health(comments: list[dict]) -> dict[str, dict]:
 
 def heartbeat_body(crew: str, now: datetime, down_until: datetime | None) -> str:
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    data = {"crew": crew, "at": stamp}
+    data = {"crew": crew, "at": stamp, "version": __version__}
     state = "up"
     if down_until and down_until > now:
         data["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
         state = f"standing down until {data['down_until']} (out of credits or over its limit)"
-    return (f"Crew `{crew}`: {state}. Last tick {stamp}.\n\n"
+    return (f"Crew `{crew}`: {state}. oompah {__version__}. Last tick {stamp}.\n\n"
             f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
 
 def render_agent(spec_text: str, role: str, model: str | None, tagged: bool = False) -> str:
     """The agent file installed on this Crew for a role: the project's own
     .kiro/agents/<role>.json with the Crew-wide name and a model. `tagged` names the
-    agent `<name>@<model>`: the copy a run on that model starts."""
+    agent `<name>--<model>`: the copy a run on that model starts."""
     spec = json.loads(spec_text)
     spec["name"] = agent_name(role, model if tagged else None)
     if model:
@@ -1404,7 +1410,7 @@ def project_agents(clone: Path) -> dict[str, str]:
 
 
 def agent_models(cfg: dict | None, harness: str) -> list[str]:
-    """The models a harness gets its own agent for (`<name>@<model>`): every model
+    """The models a harness gets its own agent for (`<name>--<model>`): every model
     its `models` list names, plus every `model` the routing names that it accepts,
     except its own default (the plain agent runs that)."""
     cfg = cfg or {}
@@ -1477,7 +1483,7 @@ def global_agents_warning(clone: Path, token: str, model: str | None = None,
     if not stale:
         return None
     return (f"global agents need refreshing ({', '.join(stale)}). Crew lets only the operator "
-            "write them: run `python3 ~/.kiro/crew/crons/oompah_dispatch.py install-agents` "
+            f"write them: run `{CLI} install-agents` "
             "from a terminal outside Crew's sandbox (e.g. kubectl exec).")
 
 
@@ -1593,7 +1599,7 @@ class Tick:
 
     def agent_for(self, role: str, model: str | None) -> str:
         """The agent that runs `role` on `model`: the plain one on this harness's own
-        default model, `<name>@<model>` on any other."""
+        default model, `<name>--<model>` on any other."""
         own = (((self.cfg or {}).get("harnesses") or {}).get(self.me) or {}).get("model")
         return agent_name(role, model if model and model != own else None)
 
@@ -2361,6 +2367,16 @@ def control_repo() -> str:
     return name
 
 
+def check_pin(where: str, pin: Any) -> None:
+    """The dispatcher release the loader runs: {"version": "v0.2.0", "sha256": 64 hex}."""
+    if not isinstance(pin, dict) or not re.fullmatch(r"v\d+\.\d+\.\d+|[0-9a-f]{40}", str(pin.get("version") or "")):
+        raise ValueError(f"{where}.version must be a release tag like v0.2.0 (or a full commit id)")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(pin.get("sha256") or "")):
+        raise ValueError(f"{where}.sha256 must be the 64-character SHA-256 of that release's oompah_dispatch.py")
+    if "repo" in pin and not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", str(pin["repo"])):
+        raise ValueError(f"{where}.repo must be owner/repo")
+
+
 def check_routing(cfg: Any) -> dict:
     """Refuse a routing file that would strand work: every harness a policy names must
     be declared under `harnesses`."""
@@ -2369,6 +2385,13 @@ def check_routing(cfg: Any) -> dict:
     known = set(cfg.get("harnesses") or {})
     if not known:
         raise ValueError("routing.json needs a `harnesses` object")
+    pin = cfg.get("oompah")
+    if pin is not None:
+        check_pin("oompah", pin)
+        for crew, own in (pin.get("crews") or {}).items():
+            if crew not in known:
+                raise ValueError(f"oompah.crews names unknown harness {crew}")
+            check_pin(f"oompah.crews.{crew}", own)
     defaults = cfg.get("defaults") or {}
     layers = [("defaults", defaults)] + [(f"defaults.roles.{r}", v) for r, v in (defaults.get("roles") or {}).items()]
     for name, harness in cfg["harnesses"].items():
@@ -2612,16 +2635,22 @@ def _explain(argv: list[str]) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
+def main(args: list[str]) -> int:
     if args == ["install"]:
         _install()
     elif args == ["install-agents"]:
-        sys.exit(_install_agents())
+        return _install_agents()
     elif args[:1] == ["explain"]:
-        sys.exit(_explain(args[1:]))
+        return _explain(args[1:])
     elif args[:1] == ["check"] and len(args) == 2:
         check_routing(json.loads(Path(args[1]).read_text()))
         print(f"{args[1]}: OK")
+    elif args == ["--version"]:
+        print(__version__)
     else:
         print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

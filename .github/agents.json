@@ -20,7 +20,8 @@
     "python3 *"
   ],
   "owner_only": [
-    "tools/pr_policy.py"
+    "tools/pr_policy.py",
+    "oompah_loader.py"
   ],
   "exclude_from_size": [],
   "max_changed_lines": 1500

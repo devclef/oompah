@@ -232,6 +232,14 @@ publishes the file and its checksum.
      it posts one comment per merge commit with the `git tag` and
      `git push` commands, and records the tag once a human pushes it. A tag
      that already exists on another commit blocks the request.
+
+     Once the tag is recorded, the dispatcher watches the `Release` workflow
+     run for it. A missing or unfinished run waits. A failed run gets its
+     failed jobs re-run once. If that fails too, it blocks the request with
+     each failed job's step and log tail, and leaves the tag. With `rollout`
+     off, once the run is green and the release exists, it posts one
+     `Released <tag>: <url>` comment, drops `status:in-progress` and closes
+     the request as completed.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

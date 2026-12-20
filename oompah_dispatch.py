@@ -2587,8 +2587,8 @@ class Tick:
         completed waits. A first failure re-runs the failed jobs once, recorded by a
         `release-rerun` marker read before the POST. A failure of a later attempt
         blocks once with each failed job's steps and log tail. The tag is never
-        touched. On success the release must exist; a missing one waits. Rollout
-        (R5.5, R6) is not started here yet."""
+        touched. On success the release must exist; a missing one waits. With
+        rollout off the request is then closed (R5.5); rollout (R6) is not built yet."""
         n, tag = issue["number"], marker["tag"]
         run = self.gh.release_run(tag, merge_sha)
         if run is None or run.get("status") != "completed":
@@ -2616,8 +2616,28 @@ class Tick:
             self.block(n, f"Release workflow failed again on {tag} after one re-run. "
                           f"The tag stays. Needs a human.\n\n{logs}", label_names(issue))
             return
-        if self.gh.release_by_tag(tag) is None:
+        release = self.gh.release_by_tag(tag)
+        if release is None:
             return  # the release is made by the run's last step; check again next tick
+        if rel.get("rollout") is True:
+            return  # R6: the rollout PR starts here; until then the request stays open
+        self._close_released(issue, tag, release)
+
+    def _close_released(self, issue: dict, tag: str, release: dict) -> None:
+        """With rollout off, finish the request once its release exists (R5.5): one
+        `release-done` comment, read before posting so it is never posted twice,
+        then drop status:in-progress and close the issue as completed. A request
+        that already has the marker is only closed, never commented on again."""
+        n = issue["number"]
+        if not all_markers(self.gh.comments(n), "release-done"):
+            self.gh.comment(n, f"Released {tag}: {release.get('html_url')}\n\n"
+                               + make_marker({"kind": "release-done", "tag": tag}))
+            self.say(f"#{n}: released {tag}")
+        if L_PROGRESS in label_names(issue):
+            self.gh.remove_label(n, L_PROGRESS)
+        if issue.get("state") != "closed":
+            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
+                         {"state": "closed", "state_reason": "completed"})
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

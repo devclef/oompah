@@ -392,6 +392,8 @@ class ReleaseGH(td.RecGH):
             return {}
         if method == "GET" and path.startswith("/actions/runs/") and "/jobs?" in path:
             return {"jobs": self.jobs}
+        if method == "PATCH" and path.startswith("/issues/"):
+            return {}
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -922,6 +924,42 @@ class WatchRelease(unittest.TestCase):
                     self.assertEqual(gh.has("comment", 20), [])
                 self.assertEqual(name == "success, release missing",
                                  ("release_by_tag", "v1.4.3") in gh.events)
+
+    def test_success_without_rollout_closes_the_request(self):
+        url = "https://example.invalid/releases/v1.4.3"
+        close = ("PATCH", "/issues/20", {"state": "closed", "state_reason": "completed"})
+        gh, tick, notes = self.make()
+        gh.run, gh.release = self.fake_run(conclusion="success"), {"html_url": url}
+        self.tick_once(tick)
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith(f"Released v1.4.3: {url}"))
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-done"),
+                         [{"kind": "release-done", "tag": "v1.4.3"}])
+        self.assertEqual(gh.has("label-", 20), [("label-", 20, "status:in-progress")])
+        self.assertEqual(gh.bodies, [close])
+        self.assertEqual(gh.has("status"), [])
+
+        # A second tick on the closed request posts and changes nothing.
+        done = {**rel_issue(20, "release"), "state": "closed"}
+        tick._release_one(done, self.rel, [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(len(gh.has("label-", 20)), 1)
+        self.assertEqual(gh.bodies, [close])
+
+        # A request still open with the marker (the close failed) is only closed.
+        self.tick_once(tick)
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(gh.bodies, [close, close])
+
+    def test_success_with_rollout_on_leaves_the_request_open(self):
+        gh, tick, _ = self.make()
+        gh.run, gh.release = self.fake_run(conclusion="success"), {"html_url": "x"}
+        tick._release_one(rel_issue(20, "release", "status:in-progress"),
+                          {**self.rel, "rollout": True}, [])
+        self.assertEqual(gh.bodies, [])
+        self.assertEqual(gh.has("comment", 20), [])
+        self.assertEqual(gh.has("label-", 20), [])
 
     def test_a_tag_marker_for_another_commit_is_not_watched(self):
         gh, tick, _ = self.make()

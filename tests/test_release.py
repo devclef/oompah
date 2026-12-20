@@ -1048,5 +1048,53 @@ class ReleaseLookup(unittest.TestCase):
                 gh.release_by_tag("v1.2.3")
 
 
+class GitHubAsset(unittest.TestCase):
+    """GitHub.asset asks the API with the token, then fetches the redirect without it."""
+
+    def test_asset_bytes_come_back_and_token_stays_off_the_redirect(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        gh = d.GitHub("fake-token", "o/r")
+        api_seen, host_seen = [], []
+        location = "https://objects.example.test/fake-asset?sig=fake"
+
+        class Opener:
+            def open(self, req, timeout=60):
+                api_seen.append(req)
+                raise urllib.error.HTTPError(req.full_url, 302, "Found",
+                                             {"Location": location}, io.BytesIO(b""))
+
+        class Resp:
+            def read(self):
+                return b"\x00fake asset bytes\xff"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=60):
+            host_seen.append(req)
+            return Resp()
+
+        with mock.patch.object(d.urllib.request, "build_opener", lambda *h: Opener()), \
+                mock.patch.object(d.urllib.request, "urlopen", fake_urlopen):
+            out = gh.asset(42)
+
+        self.assertEqual(out, b"\x00fake asset bytes\xff")
+        self.assertEqual(len(api_seen), 1)
+        self.assertEqual(api_seen[0].full_url,
+                         "https://api.github.com/repos/o/r/releases/assets/42")
+        self.assertEqual(api_seen[0].get_header("Accept"), "application/octet-stream")
+        self.assertEqual(api_seen[0].get_header("Authorization"), "Bearer fake-token")
+        self.assertEqual(len(host_seen), 1)
+        self.assertEqual(host_seen[0].full_url, location)
+        self.assertIsNone(host_seen[0].get_header("Authorization"))
+        self.assertNotIn("fake-token", repr(host_seen[0].header_items()))
+
+
 if __name__ == "__main__":
     unittest.main()

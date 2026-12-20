@@ -1516,20 +1516,30 @@ class GitHub:
     def text(self, path: str) -> str:
         """Plain-text body (job logs). The API answers 302 to a signed download URL. That URL
         must not get the token: the storage host rejects it, so the redirect is followed by hand."""
+        return self._redirected(path, "application/vnd.github+json", "log").decode(errors="replace")
+
+    def asset(self, asset_id: int | str) -> bytes:
+        """The bytes of release asset `asset_id`. The API answers 302 to a signed download
+        URL, which is followed without the token, as in `text`."""
+        return self._redirected(self.r(f"/releases/assets/{asset_id}"),
+                                "application/octet-stream", "asset")
+
+    def _redirected(self, path: str, accept: str, what: str) -> bytes:
+        """GET `path` with the token, expect a redirect, and fetch its target without it."""
         url = path if path.startswith("https://") else f"https://api.github.com{path}"
         opener = urllib.request.build_opener(_NoRedirect)
         try:
-            opener.open(urllib.request.Request(url, headers=self._headers()), timeout=60)
-            raise RuntimeError(f"GitHub GET {path} -> no redirect to the log")
+            opener.open(urllib.request.Request(url, headers=self._headers(accept)), timeout=60)
+            raise RuntimeError(f"GitHub GET {path} -> no redirect to the {what}")
         except urllib.error.HTTPError as exc:
             location = exc.headers.get("Location")
             if exc.code not in (301, 302, 307, 308) or not location:
-                raise RuntimeError(f"GitHub GET {path} -> {exc.code}: log not available") from None
+                raise RuntimeError(f"GitHub GET {path} -> {exc.code}: {what} not available") from None
         try:
             with urllib.request.urlopen(urllib.request.Request(location), timeout=60) as resp:
-                return resp.read().decode(errors="replace")
+                return resp.read()
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"log download -> {exc.code}: log not available") from None
+            raise RuntimeError(f"{what} download -> {exc.code}: {what} not available") from None
 
     def r(self, path: str) -> str:
         return f"/repos/{self.repo}{path}"

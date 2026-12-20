@@ -192,6 +192,77 @@ To cut a release: set `__version__` in `oompah_dispatch.py`, merge, and push a
 tag `vX.Y.Z`. The release workflow checks the tag against `__version__` and
 publishes the file and its checksum.
 
+## Release on request
+
+The dispatcher can cut a release when you ask for one in an issue. It is off
+unless the project's entry in `routing.json` has a `release` block with
+`"allowed": true`. With no block, or `"allowed": false`, the dispatcher makes
+no release call and adds no release label.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `allowed` | bool | `false` | `true` turns release on request on for this project. |
+| `version_file` | path | `oompah_dispatch.py` | The file holding the version, inside the repository. |
+| `version_pattern` | regex | `^__version__ = "(\d+\.\d+\.\d+)"$` | Finds the version in `version_file`. Exactly one group, matching `X.Y.Z`. |
+| `tag_format` | string | `v{version}` | The tag name. Contains `{version}` exactly once. |
+| `auto_after_merge` | bool | `false` | `true`: the dispatcher creates the tag. `false`: it tells you the `git tag` and `git push` commands. |
+| `rollout` | bool | `false` | `true`: open the rollout PR on the deployment repository. Only for the oompah repo (`oompah.repo`, default `devclef/oompah`), with `tag_format` `v{version}`. |
+
+Any other key is refused by `check`. `routing.example.json` shows the block,
+turned off.
+
+`tools/sync_labels.py` adds four labels to a project with release turned on:
+
+| Label | Meaning |
+|---|---|
+| `release` | Cut a release of this project. Put it on the request issue. |
+| `release:patch` | Raise the patch version (`1.4.2` → `1.4.3`). The default. |
+| `release:minor` | Raise the minor version (`1.4.2` → `1.5.0`). |
+| `release:major` | Raise the major version (`1.4.2` → `2.0.0`). |
+
+Instead of a bump label, the title `Release vX.Y.Z` names the version; it must
+be higher than the current one. A bump label together with such a title, or
+two bump labels, blocks the request.
+
+From request to rollout PR:
+
+    request ─▶ bump PR open ─▶ bump PR merged ─▶ tag ─▶ Release workflow green
+            ─▶ (rollout false) close request
+            ─▶ (rollout true)  rollout PR on the deployment repository ─▶ close request
+
+1. Open an issue labelled `release` from the dispatcher's account. Issues
+   opened by any other account get one `Ignored` comment and nothing else.
+   The body is never read. Only the oldest request is worked; later ones
+   wait.
+2. The dispatcher reads the current version from `version_file` on `main`
+   and works out the new one. A version it can't read, or a tag that already
+   exists, blocks the request.
+3. It opens the bump PR from `release/<tag>`, changing only the version, and
+   comments when its checks go green or fail.
+4. A human merges the bump PR.
+5. The dispatcher tags the merge commit only when `main` contains it, the CI
+   check is green on it and its version file holds the new version
+   (`auto_after_merge` on). Otherwise it posts the commands and waits for
+   you to push the tag. It never moves or deletes a tag.
+6. The project's `Release` workflow runs on the tag and publishes the
+   release.
+7. With `rollout` off, the dispatcher comments `Released <tag>: <url>` and
+   closes the request. With `rollout` on, it checks the SHA-256 of
+   `oompah_dispatch.py` at the tag against the release asset, then opens
+   one rollout PR from `oompah/rollout-<tag>` on the deployment repository.
+   It sets `oompah.version` and `oompah.sha256` in `routing.json`, which
+   must pass `check` first. Then it closes the request.
+
+When the `Release` workflow fails, the dispatcher re-runs its failed jobs
+once. If that run fails too, it blocks the request with each failed job's
+step and log tail. The tag stays.
+
+The dispatcher never merges the bump PR or the rollout PR. A human always
+merges both.
+
+`rollout` needs the token to have Contents RW and Pull requests RW on the
+deployment repository.
+
 ## Add a project
 
 1. In a clone of the project: `python3 tools/project.py init <project dir>`.

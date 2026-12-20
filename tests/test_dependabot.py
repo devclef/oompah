@@ -267,6 +267,63 @@ class Author(unittest.TestCase):
                 self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
 
 
+class Commits(unittest.TestCase):
+    AUTHORS = ["dependabot[bot]"]
+
+    def commit(self, sha, login="dependabot[bot]", verified=True):
+        return {"sha": sha,
+                "author": {"login": login} if login is not None else None,
+                "commit": {"verification": {"verified": verified}}}
+
+    def test_pr_commits_reads_the_pulls_commits_endpoint(self):
+        class Pulls:
+            def __init__(self):
+                self.paths = []
+
+            def r(self, path):
+                return f"/repos/{REPO}{path}"
+
+            def list(self, path):
+                self.paths.append(path)
+                return [{"sha": "a"}]
+
+        gh = Pulls()
+        self.assertEqual(d.GitHub.pr_commits(gh, 7), [{"sha": "a"}])
+        self.assertEqual(gh.paths, [f"/repos/{REPO}/pulls/7/commits"])
+
+    def test_verified_listed_author_is_accepted(self):
+        commits = [self.commit("a"), self.commit("b")]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, set()), [])
+
+    def test_trusted_fix_sha_is_accepted(self):
+        commits = [self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, {"fix"}), [])
+
+    def test_unverified_commit_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([self.commit("a", verified=False)],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_strangers_commit_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([self.commit("a", login="someone-else")],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_missing_author_data_is_untrusted(self):
+        commits = [{"sha": "a", "commit": {"verification": {"verified": True}}},
+                   self.commit("b", login=None)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, set()), ["a", "b"])
+
+    def test_missing_commit_data_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([{"sha": "a", "author": {"login": "dependabot[bot]"}}],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_mixed_commits_keep_only_untrusted_shas(self):
+        commits = [self.commit("ok"), self.commit("bad", verified=False),
+                   self.commit("stranger", login="someone-else"),
+                   self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, {"fix"}),
+                         ["bad", "stranger"])
+
+
 class Labels(unittest.TestCase):
     def test_label_constants(self):
         self.assertEqual(d.L_DEP_AUTO, "dependabot:auto")

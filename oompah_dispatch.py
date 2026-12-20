@@ -312,6 +312,23 @@ def is_dependabot_pr(full: dict, repo: str, authors: list[str]) -> bool:
             and head_repo.get("full_name") == repo)
 
 
+def untrusted_commits(commits: list[dict], authors: list[str], trusted: set[str]) -> list[str]:
+    """SHAs of commits that are neither a verified commit by a listed author nor
+    in `trusted` (the dispatcher's own fix-result SHAs). Missing author or
+    verification data leaves a commit untrusted."""
+    out = []
+    for c in commits:
+        if c.get("sha") in trusted:
+            continue
+        author = c.get("author")
+        verification = (c.get("commit") or {}).get("verification") or {}
+        if (isinstance(author, dict) and author.get("login") in authors
+                and verification.get("verified") is True):
+            continue
+        out.append(c.get("sha"))
+    return out
+
+
 def make_marker(data: dict) -> str:
     return f"<!-- {MARKER} {json.dumps(data, sort_keys=True)} -->"
 
@@ -1505,6 +1522,9 @@ class GitHub:
 
     def open_pulls(self) -> list[dict]:
         return self.list(self.r("/pulls?state=open"))
+
+    def pr_commits(self, n: int) -> list[dict]:
+        return self.list(self.r(f"/pulls/{n}/commits"))
 
     def comments(self, number: int) -> list[dict]:
         me = self.login()

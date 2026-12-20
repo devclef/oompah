@@ -2302,6 +2302,8 @@ class Tick:
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
+        if full["head"]["ref"].startswith(("release/", "oompah/rollout-")):
+            return  # a human merges the bump and rollout PRs, never the dispatcher
         if self.own_ticket_issue(pr) is None:
             return  # never merge a PR the dispatcher did not open for a ticket
         marker = latest_marker(self.gh.comments(pr["number"]), "qa")

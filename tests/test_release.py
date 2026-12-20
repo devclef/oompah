@@ -540,3 +540,30 @@ class ReleaseOne(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeGuard(unittest.TestCase):
+    """_merge_one never merges a release or rollout branch (R3.4, R6.4)."""
+
+    def test_merge_one_never_merges_a_release_branch(self):
+        from unittest import mock
+        for ref in ("release/v1.2.3", "oompah/rollout-v1.2.3"):
+            with self.subTest(ref=ref):
+                gh = td.RecGH()
+                real = gh.call
+
+                def call(method, path, body=None, real=real, ref=ref):
+                    if method == "GET" and path == "/pulls/1":
+                        gh.events.append((method, path))
+                        pr = td.fake_pr(1)
+                        return {**pr, "state": "open", "head": {**pr["head"], "ref": ref}}
+                    return real(method, path, body)
+
+                gh.call = call
+                tick, notes = td.make_tick(gh)
+                pr = td.pr_item(1, "status:qa-passed")
+                with mock.patch.object(d, "AUTO_MERGE", True), \
+                        mock.patch.object(tick, "own_ticket_issue", return_value={"number": 101}):
+                    tick._merge_one(pr, {})
+                self.assertEqual(gh.events, [("GET", "/pulls/1")])  # no merge, no write
+                self.assertEqual(notes, [])

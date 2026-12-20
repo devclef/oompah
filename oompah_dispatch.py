@@ -1635,6 +1635,16 @@ class GitHub:
             return "failure"
         return "pending" if "pending" in states else "success"
 
+    def check_states(self, sha: str) -> dict[str, str]:
+        """The state of each required check on a commit, keyed by check name.
+        Reads the same check-runs data as ci_state; REQUIRED_CHECKS is read here,
+        as load_project rebinds it."""
+        states = {}
+        for name in REQUIRED_CHECKS:
+            runs = self.call("GET", self.r(check_runs_path(sha, name)))
+            states[name] = check_state(runs.get("check_runs", []))
+        return states
+
     def failed_checks(self, sha: str) -> list[dict]:
         """Required checks that failed on a commit. ci-gate also carries the failing job
         logs, because its own annotation is only "exit code 1"."""

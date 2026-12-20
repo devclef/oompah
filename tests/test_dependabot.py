@@ -390,6 +390,71 @@ class Commits(unittest.TestCase):
                                              d.trusted_fix_shas([comment])), ["fix"])
 
 
+class Counting(unittest.TestCase):
+    """R6: check_states reads every required check; ci_state is unchanged."""
+
+    SHA = "deadbeef"
+
+    class GH:
+        def __init__(self, replies):
+            self.replies = replies
+            self.calls = []
+
+        def call(self, method, path, body=None):
+            self.calls.append((method, path))
+            return {"check_runs": self.replies[path]}
+
+        def r(self, path):
+            return f"/repos/{REPO}{path}"
+
+    def setUp(self):
+        self.addCleanup(setattr, d, "REQUIRED_CHECKS", d.REQUIRED_CHECKS)
+        d.REQUIRED_CHECKS = ("CI OK", "policy")
+
+    @staticmethod
+    def check_run(conclusion=None, started="2026-01-01T00:00:00Z"):
+        if conclusion is None:
+            return {"status": "in_progress", "started_at": started}
+        return {"status": "completed", "conclusion": conclusion, "started_at": started}
+
+    def gh(self, runs_by_name):
+        replies = {f"/repos/{REPO}{d.check_runs_path(self.SHA, name)}": runs
+                   for name, runs in runs_by_name.items()}
+        return self.GH(replies)
+
+    def test_check_states_has_one_entry_per_required_check(self):
+        d.REQUIRED_CHECKS = ("CI OK", "policy", "lint")
+        gh = self.gh({"CI OK": [self.check_run("success")],
+                      "policy": [self.check_run("failure")],
+                      "lint": []})
+        self.assertEqual(d.GitHub.check_states(gh, self.SHA),
+                         {"CI OK": "success", "policy": "failure", "lint": "pending"})
+        self.assertEqual(gh.calls, [("GET", f"/repos/{REPO}{d.check_runs_path(self.SHA, name)}")
+                                    for name in d.REQUIRED_CHECKS])
+
+    def test_check_states_uses_the_newest_run(self):
+        d.REQUIRED_CHECKS = ("CI OK",)
+        gh = self.gh({"CI OK": [self.check_run("failure", "2026-01-01T00:00:00Z"),
+                                self.check_run("success", "2026-01-02T00:00:00Z")]})
+        self.assertEqual(d.GitHub.check_states(gh, self.SHA), {"CI OK": "success"})
+
+    def test_ci_state_still_combines_required_checks(self):
+        green = self.gh({"CI OK": [self.check_run("success")],
+                         "policy": [self.check_run("success")]})
+        self.assertEqual(d.GitHub.ci_state(green, self.SHA), "success")
+        self.assertEqual(green.calls, [("GET", f"/repos/{REPO}{d.check_runs_path(self.SHA, name)}")
+                                       for name in d.REQUIRED_CHECKS])
+
+        pending = self.gh({"CI OK": [self.check_run("success")], "policy": []})
+        self.assertEqual(d.GitHub.ci_state(pending, self.SHA), "pending")
+        self.assertEqual(d.GitHub.ci_state(pending, self.SHA, ["policy"]), "pending")
+
+        failing = self.gh({"CI OK": [self.check_run("failure")],
+                           "policy": [self.check_run("success")]})
+        self.assertEqual(d.GitHub.ci_state(failing, self.SHA), "failure")
+        self.assertEqual(d.GitHub.ci_state(failing, self.SHA, ["policy"]), "success")
+
+
 class Labels(unittest.TestCase):
     def test_label_constants(self):
         self.assertEqual(d.L_DEP_AUTO, "dependabot:auto")

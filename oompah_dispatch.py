@@ -1269,16 +1269,24 @@ class GitHub:
         """One GitHub API call. Safe requests (reads, deletes, label adds) are retried on
         a 5xx, 429 or network error; a comment, PR or merge is never sent twice. A failure
         that is still transient at the end raises TransientError."""
-        url = path if path.startswith("https://") else f"https://api.github.com{path}"
         data = json.dumps(body).encode() if body is not None else None
         safe = method in ("GET", "DELETE") or (method == "POST" and path.endswith("/labels"))
+        raw = self._send(method, path, data, safe)
+        return json.loads(raw) if raw else None
+
+    def raw(self, path: str) -> bytes:
+        """One GET that returns the body as it is (a file's bytes), with no JSON decoding."""
+        return self._send("GET", path, None, True, "application/vnd.github.raw")
+
+    def _send(self, method: str, path: str, data: bytes | None, safe: bool,
+              accept: str = "application/vnd.github+json") -> bytes:
+        url = path if path.startswith("https://") else f"https://api.github.com{path}"
         delays = list(RETRY_DELAYS) if safe else []
         while True:
-            req = urllib.request.Request(url, data=data, method=method, headers=self._headers())
+            req = urllib.request.Request(url, data=data, method=method, headers=self._headers(accept))
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    raw = resp.read()
-                    return json.loads(raw) if raw else None
+                    return resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode(errors="replace")[:300]
                 msg = f"GitHub {method} {path} -> {exc.code}: {detail}"
@@ -1290,10 +1298,10 @@ class GitHub:
                 raise TransientError(msg)
             _sleep(delays.pop(0))
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, accept: str = "application/vnd.github+json") -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.token}",
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "oompah-dispatcher",
         }
@@ -1318,6 +1326,15 @@ class GitHub:
 
     def r(self, path: str) -> str:
         return f"/repos/{self.repo}{path}"
+
+    def ref(self, name: str) -> dict | None:
+        """The git ref `name` (e.g. `heads/main`), or None when it does not exist."""
+        try:
+            return self.call("GET", self.r(f"/git/ref/{name}"))
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return None
 
     def login(self) -> str:
         if self._login is None:
@@ -1368,10 +1385,11 @@ class GitHub:
             if lbl != add:
                 self.remove_label(number, lbl)
 
-    def ci_state(self, sha: str) -> str:
-        """success / failure / pending across the required checks on a commit."""
+    def ci_state(self, sha: str, names: list[str] | tuple[str, ...] | None = None) -> str:
+        """success / failure / pending across the given checks on a commit, by default
+        the required ones. REQUIRED_CHECKS is read here: load_project rebinds it."""
         states = []
-        for name in REQUIRED_CHECKS:
+        for name in REQUIRED_CHECKS if names is None else tuple(names):
             runs = self.call("GET", self.r(check_runs_path(sha, name)))
             states.append(check_state(runs.get("check_runs", [])))
         if "failure" in states:

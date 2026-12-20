@@ -1494,6 +1494,77 @@ class TransientGitHub(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(d.http_reason(res), "HTTP 500 with no message")
 
+    def test_raw_sends_the_raw_accept_header(self):
+        from unittest import mock
+        seen = []
+
+        class Resp:
+            def read(self):
+                return b"fake: yes"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=30):
+            seen.append(req)
+            return Resp()
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            out = self.gh.raw("/repos/o/r/contents/fake.yml")
+        self.assertEqual(out, b"fake: yes")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].get_method(), "GET")
+        self.assertEqual(seen[0].full_url, "https://api.github.com/repos/o/r/contents/fake.yml")
+        self.assertEqual(seen[0].get_header("Accept"), "application/vnd.github.raw")
+
+    def test_ref_returns_none_on_404(self):
+        self.gh = d.GitHub("tok", "o/r")
+        res, calls = self._run_ref("heads/fake", [404])
+        self.assertIsNone(res)
+        self.assertEqual(calls, ["https://api.github.com/repos/o/r/git/ref/heads/fake"])
+        body = b'{"ref": "refs/heads/fake", "object": {"sha": "abc123"}}'
+        res, _ = self._run_ref("heads/fake", [body])
+        self.assertEqual(res, {"ref": "refs/heads/fake", "object": {"sha": "abc123"}})
+        res, calls = self._run_ref("heads/fake", [403])
+        self.assertIsInstance(res, RuntimeError)
+        self.assertIn("-> 403", str(res))
+        self.assertEqual(len(calls), 1)
+
+    def _run_ref(self, name, outcomes):
+        import io
+        import urllib.error
+        from unittest import mock
+        calls = []
+
+        class Resp:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=30):
+            calls.append(req.full_url)
+            out = outcomes.pop(0)
+            if isinstance(out, int):
+                raise urllib.error.HTTPError(req.full_url, out, "x", {}, io.BytesIO(b""))
+            return Resp(out)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            try:
+                return self.gh.ref(name), calls
+            except RuntimeError as exc:
+                return exc, calls
+
     def test_4xx_is_not_transient_and_not_retried(self):
         res, calls = self._run("GET", "/repos/o/r/pulls/1", [422])
         self.assertNotIsInstance(res, d.TransientError)
@@ -1581,6 +1652,20 @@ class CheckRunsPath(unittest.TestCase):
         paths = [c.args[1] for c in call.call_args_list]
         self.assertIn("/repos/devclef/oxidize/commits/abc/check-runs?check_name=CI%20OK", paths)
         self.assertTrue(all(" " not in p for p in paths))
+
+    def test_ci_state_with_names_checks_only_those(self):
+        from unittest import mock
+        gh = d.GitHub("tok")
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc", names=["release"])
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", "release"))])
+        for name in d.REQUIRED_CHECKS:
+            self.assertNotIn(gh.r(d.check_runs_path("abc", name)), paths)
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc")
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", n)) for n in d.REQUIRED_CHECKS])
 
 
 

@@ -90,7 +90,7 @@
     - New tests: `Major` class in `tests/test_dependabot.py`.
   - _Requirements: R8.1, R8.2_
 
-- [ ] 7. Choose the fix role from the changed files
+- [x] 7. Choose the fix role from the changed files
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R7 Choosing the fix role"

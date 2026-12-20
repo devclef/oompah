@@ -327,6 +327,11 @@ class ReleaseGH(td.RecGH):
         self.refs = {r: {"ref": f"refs/{r}", "object": {"sha": "b" * 40}} for r in refs}
         self.pull_list = list(pulls)
         self.bodies = []  # (method, path, body) of every write
+        self.ci = "pending"  # state of the required checks on every commit
+
+    def ci_state(self, sha):
+        self.events.append(("ci", sha))
+        return self.ci
 
     def login(self):
         return "bot"
@@ -354,10 +359,13 @@ class ReleaseGH(td.RecGH):
             head = path.partition("&head=")[2].partition(":")[2]
             return [p for p in self.pull_list if p["head"]["ref"] == head]
         if method == "POST" and path == "/pulls":
-            pr = {"number": 40 + len(self.pull_list), "head": {"ref": body["head"]},
-                  "user": {"login": "bot"}}
+            pr = {"number": 40 + len(self.pull_list), "state": "open",
+                  "head": {"ref": body["head"], "sha": "d" * 40}, "user": {"login": "bot"}}
             self.pull_list.append(pr)
             return pr
+        if method == "GET" and path.startswith("/pulls/"):
+            n = int(path.rsplit("/", 1)[1])
+            return next(p for p in self.pull_list if p["number"] == n)
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -419,13 +427,15 @@ class ReleaseOne(unittest.TestCase):
                 if name == "tag exists":
                     self.assertIn("Tag v1.4.3 already exists.", comments[0][2])
 
-    def test_a_planned_request_with_a_release_marker_reads_nothing(self):
-        gh = ReleaseGH('__version__ = "1.4.2"\n')
-        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "tag": "v1.4.3"}),
+    def test_a_planned_request_only_watches_its_bump_pr(self):
+        pr = {"number": 40, "state": "open", "head": {"ref": "release/v1.4.3", "sha": "e" * 40},
+              "user": {"login": "bot"}}
+        gh = ReleaseGH('__version__ = "1.4.2"\n', pulls=[pr])
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "tag": "v1.4.3", "pr": 40}),
                                "_trusted": True}]
         tick, _ = td.make_tick(gh)
         tick._release_one(rel_issue(20, "release"), self.rel, [])
-        self.assertEqual(gh.events, [])
+        self.assertEqual(gh.events, [("GET", "/pulls/40"), ("ci", "e" * 40)])  # pending: no write
 
     def test_accepted_request_opens_branch_commit_and_pr(self):
         text = '# top\n__version__ = "1.4.2"\nX = 1\n'
@@ -536,6 +546,74 @@ class ReleaseOne(unittest.TestCase):
                 sent = json.dumps([b[2] for b in gh.bodies]) + comments[0][2]
                 self.assertNotIn("rm -rf", sent)
                 self.assertNotIn("`id`", sent)
+
+
+class WatchBumpPR(unittest.TestCase):
+    """_watch_bump_pr announces a green or failed bump PR once per head commit."""
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        self.rel = d.release_config(routing(), REPO)
+        self.pr = {"number": 40, "state": "open", "head": {"ref": "release/v1.4.3", "sha": "1" * 40},
+                   "user": {"login": "bot"}}
+        self.gh = ReleaseGH('__version__ = "1.4.2"\n', pulls=[self.pr])
+        self.gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "tag": "v1.4.3",
+                                                           "pr": 40}), "_trusted": True}]
+        self.tick, self.notes = td.make_tick(self.gh)
+        self.issue = rel_issue(20, "release", "status:in-progress")
+
+    def tick_once(self):
+        self.tick._release_one(self.issue, self.rel, [])
+
+    def test_bump_pr_green_is_announced_once_per_head(self):
+        self.gh.ci = "success"
+        self.tick_once()
+        self.tick_once()
+        ready = self.gh.has("comment", 40)
+        self.assertEqual(len(ready), 1)
+        self.assertTrue(ready[0][2].startswith(
+            "The required checks are green on 1111111. Ready for a human to merge."))
+        self.assertEqual(len(d.marker_comments(self.gh.comments_by[40], "release-ready", "1" * 40)), 1)
+        self.assertEqual(len(self.notes), 1)
+
+        self.pr["head"]["sha"] = "2" * 40  # a new head commit
+        self.tick_once()
+        self.tick_once()
+        self.assertEqual(len(self.gh.has("comment", 40)), 2)
+        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(self.gh.has("comment", 20), [])  # nothing on the request
+        self.assertEqual(self.gh.has("status"), [])
+
+    def test_failed_checks_comment_once_per_head_naming_only_the_checks(self):
+        self.gh.ci = "failure"
+        self.gh.failed = [{"name": "ci-gate", "annotations": "SECRET-LOG-LINE", "logs": "tail"},
+                          {"name": "policy", "annotations": "x"}]
+        self.tick_once()
+        self.tick_once()
+        posted = self.gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        body = posted[0][2]
+        self.assertIn("ci-gate, policy", body)
+        self.assertNotIn("SECRET-LOG-LINE", body)
+        self.assertNotIn("tail", body)
+        self.assertEqual(len(d.marker_comments(self.gh.comments_by[20], "release-ci", "1" * 40)), 1)
+
+        self.pr["head"]["sha"] = "3" * 40
+        self.tick_once()
+        self.assertEqual(len(self.gh.has("comment", 20)), 2)
+        self.assertEqual(self.gh.has("comment", 40), [])
+        self.assertEqual(self.gh.has("status"), [])  # no block
+        self.assertEqual(self.notes, [])
+
+    def test_pending_or_closed_bump_pr_does_nothing(self):
+        for state, ci in (("open", "pending"), ("closed", "success")):
+            with self.subTest(state=state, ci=ci):
+                self.gh.events.clear()
+                self.pr["state"], self.gh.ci = state, ci
+                self.tick_once()
+                writes = [e for e in self.gh.events if e[0] in ReleaseOne.WRITES]
+                self.assertEqual(writes, [])
 
 
 class MergeGuard(unittest.TestCase):

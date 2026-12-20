@@ -2543,6 +2543,20 @@ class Tick:
         self.notify(f"{NAME} PR #{n} is ready to merge: {pr['title']}")
         self.say(f"PR #{n}: ready for a human merge")
 
+    def ask_dependabot(self, pr: dict, sha: str, why: str, text: str) -> None:
+        """Ask the owner about a Dependabot PR, once per head commit: comment with a
+        `dependabot-ask` marker keyed on `sha`, block the PR and notify. Only trusted
+        markers count, so an untrusted comment can neither stop the ask nor fake one."""
+        n = pr["number"]
+        if marker_comments(self.gh.comments(n), "dependabot-ask", sha):
+            self.say(f"PR #{n}: already asked about {sha[:7]}")
+            return
+        self.gh.comment(n, text + "\n\nNeeds a human. Remove `status:blocked` to let the dispatcher try again.\n\n"
+                        + make_marker({"kind": "dependabot-ask", "sha": sha, "why": why}))
+        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
+        self.notify(f"{NAME} Dependabot PR #{n} needs a human: {why}")
+        self.say(f"PR #{n}: asked a human ({why})")
+
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""

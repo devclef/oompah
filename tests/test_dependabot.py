@@ -612,5 +612,62 @@ class PullRequestFiles(unittest.TestCase):
         self.assertEqual(gh.events, [("GET", "/pulls/7/files")])
 
 
+class Gate(unittest.TestCase):
+    """Tick.ask_dependabot: one comment, block and notify per head SHA."""
+
+    def make(self):
+        gh = RecGH()
+        notes = []
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append)
+        return gh, tick, notes
+
+    def ask(self, tick, sha):
+        tick.ask_dependabot({"number": 9}, sha, "commits", "Commits from an unknown author.")
+
+    def asked(self, gh):
+        """The posted comments, as GitHub would return them with the bot as author."""
+        return [{"body": e[2], "_trusted": True} for e in gh.has("comment", 9)]
+
+    def test_first_ask_comments_blocks_and_notifies_once(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        comments = gh.has("comment", 9)
+        self.assertEqual(len(comments), 1)
+        body = comments[0][2]
+        self.assertIn("Commits from an unknown author.", body)
+        self.assertIn("Remove `status:blocked`", body)
+        mark = d.latest_marker([{"body": body, "_trusted": True}], "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "a" * 40, "why": "commits"})
+        self.assertEqual(gh.has("status", 9), [("status", 9, d.L_BLOCKED, (d.L_PROGRESS,))])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Dependabot PR #9 needs a human: commits", notes[0])
+
+    def test_second_ask_for_same_sha_writes_nothing(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        gh.comments_by[9] = self.asked(gh)
+        before = list(gh.events)
+        self.ask(tick, "a" * 40)
+        self.assertEqual(gh.events, before)
+        self.assertEqual(len(notes), 1)
+
+    def test_new_sha_asks_again(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        gh.comments_by[9] = self.asked(gh)
+        self.ask(tick, "b" * 40)
+        self.assertEqual(len(gh.has("comment", 9)), 2)
+        self.assertEqual(len(gh.has("status", 9)), 2)
+        self.assertEqual(len(notes), 2)
+
+    def test_untrusted_marker_neither_stops_nor_fakes_the_ask(self):
+        gh, tick, notes = self.make()
+        fake = d.make_marker({"kind": "dependabot-ask", "sha": "a" * 40, "why": "commits"})
+        gh.comments_by[9] = [{"body": fake, "_trusted": False}]
+        self.ask(tick, "a" * 40)
+        self.assertEqual(len(gh.has("comment", 9)), 1)
+        self.assertEqual(len(notes), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

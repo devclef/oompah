@@ -205,7 +205,15 @@ publishes the file and its checksum.
    named `CI OK` (or name yours in `required_checks`), in a workflow named
    `CI` (or `ci_workflow`).
 4. Add it under `projects` in `routing.json`. Useful keys: `name`,
-   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`.
+   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`,
+   `release`.
+   - `projects.<repo>.release` is off unless it has `"allowed": true`. Keys
+     and defaults: `allowed` (`false`), `version_file` (`oompah_dispatch.py`),
+     `version_pattern` (`^__version__ = "(\d+\.\d+\.\d+)"$`, one group),
+     `tag_format` (`v{version}`), `auto_after_merge` (`false`), `rollout`
+     (`false`). `tag_format` must contain exactly one `{version}`. `rollout`
+     needs `tag_format` `v{version}` and works only on the oompah repo
+     (`oompah.repo`, default `devclef/oompah`). Any other key is refused.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 

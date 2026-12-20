@@ -22,7 +22,7 @@
   assertions in `tests/test_dispatch.py` and `tests/test_routing.py` stay as
   they are; only their GitHub doubles may gain fields.
 
-- [ ] 1. Add dependabot routing keys and their check_routing validation
+- [x] 1. Add dependabot routing keys and their check_routing validation
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `routing.example.json`, `tests/test_dependabot.py`
   - Design: "R1 Off unless routing.json turns it on", "R12 check_routing and explain"

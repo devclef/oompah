@@ -1081,6 +1081,86 @@ def fix_attempts_by(comments: list[dict]) -> dict[str, int]:
     return out
 
 
+def dependabot_fix_attempts_by(comments: list[dict]) -> dict[str, int]:
+    """Started Dependabot fix runs by tier, from trusted markers on the PR.
+
+    A start is keyed by its `tier`, else the `crew` that made it, else
+    LEGACY_CREW. A result with `commits: false` removes its task id, so a run
+    that pushed nothing does not count. A trusted `fix-reset` empties the
+    starts. Head SHAs are not part of the key: a rebase does not reset the
+    count (R6.3, R9.4)."""
+    started: list[tuple[str, str]] = []
+    empty: set[str] = set()
+    for c in comments:
+        if not isinstance(c, dict) or not c.get("_trusted"):
+            continue
+        body = c.get("body")
+        if not isinstance(body, str):
+            continue
+        for m in _MARKER_RE.finditer(body):
+            try:
+                data = json.loads(m.group(1))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            kind = data.get("kind")
+            if kind == "fix-reset":
+                started = []
+                continue
+            task_id = data.get("task_id")
+            if not isinstance(task_id, str) or not task_id:
+                continue
+            if kind == "dependabot-fix":
+                tier, crew = data.get("tier"), data.get("crew")
+                if tier is None or tier == "":
+                    if crew is None or crew == "":
+                        harness = LEGACY_CREW
+                    elif isinstance(crew, str):
+                        harness = crew
+                    else:
+                        continue
+                elif isinstance(tier, str):
+                    harness = tier
+                else:
+                    continue
+                started.append((task_id, harness))
+            elif kind == "dependabot-fix-result" and data.get("commits") is False:
+                empty.add(task_id)
+    out: dict[str, int] = {}
+    for task_id, harness in started:
+        if task_id not in empty:
+            out[harness] = out.get(harness, 0) + 1
+    return out
+
+
+def dependabot_empty_runs(comments: list[dict], sha: str) -> int:
+    """Trusted Dependabot fix results with no commits for `sha`.
+
+    Results marked `unavailable: true` are harness failures, not empty runs,
+    so they do not count toward the second-empty-run stop (R6.7, R6.9)."""
+    count = 0
+    for c in comments:
+        if not isinstance(c, dict) or not c.get("_trusted"):
+            continue
+        body = c.get("body")
+        if not isinstance(body, str):
+            continue
+        for m in _MARKER_RE.finditer(body):
+            try:
+                data = json.loads(m.group(1))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if (data.get("kind") == "dependabot-fix-result"
+                    and data.get("commits") is False
+                    and data.get("sha") == sha
+                    and data.get("unavailable") is not True):
+                count += 1
+    return count
+
+
 def transient_run_failure(run: dict | None) -> bool:
     """True when the run failed inside the Task Runner (not in the agent's work), so a
     fresh run of the same spec is likely to go through."""

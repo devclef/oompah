@@ -57,6 +57,8 @@ Labels that override the policy for one ticket (put them on the issue):
 | `approval:auto` | No review; merges on green checks. |
 | `approval:review` | Reviewed by the reviewer harness, then merges. |
 | `approval:human` | You merge it. |
+| `dependabot:auto` | On a Dependabot PR: the dispatcher may merge it when green and fix it when red. |
+| `dependabot:skip` | On a Dependabot PR: the dispatcher leaves it alone. |
 | `escalate:<name>` / `escalate:none` | Escalate to this harness only / never escalate. |
 | `fallback:<name>` / `fallback:none` | Let this harness take over when the routed one is down / wait and tell me. |
 

@@ -80,7 +80,7 @@
     - New tests: `Author` and `Commits` classes in `tests/test_dependabot.py`.
   - _Requirements: R2.1, R2.2, R2.3, R2.4, R11.5_
 
-- [ ] 6. Detect major-version bumps
+- [x] 6. Detect major-version bumps
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R8 Major-version bumps"

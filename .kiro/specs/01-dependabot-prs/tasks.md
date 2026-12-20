@@ -57,7 +57,7 @@
     - New tests: `tests/test_own_pr.py`.
   - _Requirements: R1.3, R3.1, R3.2, R3.3, R3.4, R5.3_
 
-- [ ] 4. Add the dependabot:auto and dependabot:skip labels
+- [x] 4. Add the dependabot:auto and dependabot:skip labels
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tools/sync_labels.py`, `tests/test_dependabot.py`
   - Design: "R4 Per pull request opt-in and opt-out labels"

@@ -88,6 +88,65 @@ class ResolvePolicy(unittest.TestCase):
         policy = d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {"escalate:claude"})
         self.assertEqual(d.tiers(policy), [("local", 2), ("claude", 2)])
 
+    def test_model_layers_apply_in_order(self):
+        routing = cfg(model="d", roles={"backend-dev": {"model": "dr"}})
+        routing["harnesses"]["local"]["model"] = "h"
+        self.assertEqual(d.model_for(routing, d.resolve_policy(routing, "x/y", "frontend-dev", set()), "local"), "d")
+        self.assertEqual(d.model_for(routing, d.resolve_policy(routing, "x/y", "backend-dev", set()), "local"), "dr")
+        routing["projects"][REPO].update({"model": "p", "roles": {"backend-dev": {"model": "pr"}}})
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "pr")
+        policy = d.resolve_policy(routing, REPO, "frontend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "p")
+        self.assertIsNone(d.model_for({}, d.resolve_policy({}, REPO, "x", set()), "local"))
+        self.assertEqual(d.model_for(routing, {}, "local"), "h")
+
+    def test_model_label_wins_and_a_fix_run_recomputes_it(self):
+        routing = cfg(model="d", escalation=[{"harness": "claude", "fix_runs": 1}])
+        routing["harnesses"]["local"]["models"] = ["d", "big"]
+        routing["harnesses"]["kiro"]["models"] = ["d", "big"]
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        labels = {"model:big"}
+        # first dev run on local
+        policy = d.resolve_policy(routing, REPO, "backend-dev", labels)
+        self.assertEqual(d.model_for(routing, policy, "local"), "big")
+        # a fix run starts later: the policy is resolved again from the labels, and the
+        # harness the fix route picks decides whether the label's model still holds
+        policy = d.resolve_policy(routing, REPO, "backend-dev", labels)
+        name, _, _ = d.fix_route(policy, {"local": 3})
+        self.assertEqual(name, "claude")
+        self.assertEqual(d.model_for(routing, policy, name, d.step_model(policy, name)), "d")
+        # the label removed between runs: back to the layers
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "local"), "d")
+
+    def test_a_model_the_harness_does_not_accept_is_ignored(self):
+        routing = cfg(model="d")
+        routing["harnesses"]["local"]["models"] = ["d", "small"]
+        routing["harnesses"]["kiro"]["models"] = ["other"]
+        routing["harnesses"]["kiro"]["model"] = "other"
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        routing["projects"][REPO]["model"] = "nope"
+        policy = d.resolve_policy(routing, REPO, "backend-dev", {"model:small"})
+        self.assertEqual(d.model_for(routing, policy, "local"), "small")
+        self.assertEqual(d.model_for(routing, policy, "kiro"), "other")
+        policy = d.resolve_policy(routing, REPO, "backend-dev", {"model:unlisted"})
+        self.assertNotIn("unlisted", policy["model_layers"])
+        self.assertEqual(d.model_for(routing, policy, "local"), "d")
+
+    def test_escalation_entry_carries_its_own_model(self):
+        routing = cfg(model="d", escalation=[{"harness": "claude", "model": "opus"}])
+        routing["harnesses"]["claude"]["models"] = ["opus", "d"]
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual(d.model_for(routing, policy, "claude", d.step_model(policy, "claude")), "opus")
+        routing["harnesses"]["claude"]["models"] = ["d"]
+        self.assertEqual(d.model_for(routing, policy, "claude", d.step_model(policy, "claude")), "d")
+
+    def test_no_model_keys_leaves_the_policy_unchanged(self):
+        policy = d.resolve_policy(cfg(), REPO, "backend-dev", {"approval:human"})
+        self.assertEqual(set(policy), set(d.BUILTIN_POLICY))
+        self.assertIsNone(d.model_for(cfg(), policy, "local"))
+
     def test_example_routing_file(self):
         d.check_routing(ROUTING)
         dev = d.resolve_policy(ROUTING, REPO, "backend-dev", set())
@@ -96,6 +155,12 @@ class ResolvePolicy(unittest.TestCase):
         spec = d.resolve_policy(ROUTING, REPO, "spec-author", set())
         self.assertEqual((spec["harness"], spec["review"], spec["merge"]), ("kiro", False, "auto"))
         self.assertEqual(d.tiers(spec), [("kiro", 3)])
+
+    def test_example_routing_file_uses_model_keys(self):
+        d.check_routing(ROUTING)
+        self.assertIn("models", ROUTING["harnesses"]["kiro"])
+        self.assertIn("model", ROUTING["defaults"])
+        self.assertTrue(any("model" in s for s in ROUTING["defaults"]["escalation"]))
 
 
 class FixRoute(unittest.TestCase):
@@ -755,6 +820,71 @@ class EntryPoint(unittest.TestCase):
         del r["harnesses"]["kiro"]
         self.assertEqual(self.run_it(r), [])
         self.assertIn("does not list", str(self.error))
+
+
+class ModelCheckAndExplain(unittest.TestCase):
+    def routing(self, **defaults):
+        routing = cfg(**defaults)
+        routing["harnesses"]["claude"]["models"] = ["opus", "sonnet"]
+        routing["harnesses"]["kiro"]["models"] = ["auto"]
+        routing["harnesses"]["local"]["models"] = ["small"]
+        return routing
+
+    def test_check_names_the_key_no_harness_accepts(self):
+        with self.assertRaisesRegex(ValueError, r"defaults\.model.*'gpt'.*no harness"):
+            d.check_routing(self.routing(model="gpt"))
+        bad = self.routing()
+        bad["projects"][REPO]["roles"] = {"dev": {"model": "gpt"}}
+        with self.assertRaisesRegex(ValueError, rf"projects\.{REPO}\.roles\.dev\.model"):
+            d.check_routing(bad)
+        with self.assertRaisesRegex(ValueError, r"defaults\.escalation\[0\]\.model"):
+            d.check_routing(self.routing(escalation=[{"harness": "claude", "model": "gpt"}]))
+
+    def test_check_rejects_wrong_types_and_accepts_good_models(self):
+        for bad in (self.routing(model=3), self.routing(model=""),
+                    self.routing(escalation=[{"harness": "claude", "model": 5}])):
+            with self.assertRaises(ValueError):
+                d.check_routing(bad)
+        d.check_routing(self.routing(model="opus", escalation=[{"harness": "claude", "model": "sonnet"}]))
+
+    def run_explain(self, routing, *args):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(routing))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = d._explain([str(path), REPO, "dev", *args])
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_explain_prints_the_model_beside_each_harness(self):
+        routing = self.routing(harness="claude", reviewer="kiro",
+                               escalation=[{"harness": "kiro", "fix_runs": 1}])
+        text = self.run_explain(routing, "model:opus")
+        self.assertIn("claude on opus (first run", text)
+        self.assertIn("review:  by kiro", text)  # kiro does not list opus: no model line
+        self.assertNotIn("kiro on opus", text)
+        routing = self.routing(harness="local", reviewer="claude",
+                               escalation=[{"harness": "claude", "fix_runs": 1, "model": "sonnet"}])
+        text = self.run_explain(routing, "model:opus")
+        self.assertIn("claude on sonnet (1 fix runs)", text)
+        self.assertIn("review:  by claude on opus", text)
+
+
+class SyncLabels(unittest.TestCase):
+    def test_one_model_label_per_accepted_model(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        try:
+            import sync_labels
+        finally:
+            sys.path.pop(0)
+        routing = {"harnesses": {"a": {"models": ["opus", "sonnet"]}, "b": {"models": ["opus"]}, "c": {}}}
+        names = [n for n, _c, _d in sync_labels.labels(routing)]
+        self.assertEqual(sorted(n for n in names if n.startswith("model:")), ["model:opus", "model:sonnet"])
+        self.assertIn("harness:c", names)
+        self.assertEqual(len(names), len(set(names)))
 
 
 if __name__ == "__main__":

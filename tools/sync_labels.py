@@ -6,7 +6,8 @@
 
 The loop's own labels (status:*, needs-qa, owner), one agent:<role> label per
 role in the project's .github/agents.json on its default branch, one label per
-harness for each of harness:, reviewer:, escalate: and fallback:, plus the
+harness for each of harness:, reviewer:, escalate: and fallback:, one
+model:<name> label per model a harness lists in `models`, plus the
 three approval modes and the two `none` labels. Existing labels are updated,
 never removed.
 """
@@ -51,6 +52,9 @@ def labels(routing: dict, roles: list[str] | tuple[str, ...] = ()) -> list[tuple
             (f"escalate:{name}", "d93f0b", f"After the fix runs fail, escalate to the {name} harness"),
             (f"fallback:{name}", "fbca04", f"If the routed harness is down, let {name} take it"),
         ]
+    models = sorted({m for h in routing["harnesses"].values() if isinstance(h, dict)
+                     for m in h.get("models") or [] if isinstance(m, str)})
+    out += [(f"model:{m}", "c2e0c6", f"Run this ticket's agents on the {m} model") for m in models]
     out += [
         ("escalate:none", "d93f0b", "Never escalate: ask a human after the fix runs"),
         ("fallback:none", "fbca04", "If the routed harness is down, wait and tell the owner"),

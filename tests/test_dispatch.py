@@ -1582,5 +1582,74 @@ class GlobalAgentsWarning(unittest.TestCase):
             self.assertIn("skipped", d.global_agents_warning(Path("/nonexistent"), "tok"))
 
 
+class ModelAgents(unittest.TestCase):
+    """The model a run uses decides the agent it starts as: `<name>@<model>`."""
+
+    CFG = {"harnesses": {"a": {"model": "m0", "models": ["m0", "m1"]}},
+           "defaults": {"model": "m1", "harness": "a"},
+           "projects": {"devclef/oxidize": {"roles": {"qa": {"model": "m1"}}}}}
+    SPEC = json.dumps({"name": "qa", "prompt": "p"})
+
+    def tick(self, cfg=None):
+        from unittest import mock
+        gh = RecGH()
+        tick, _ = make_tick(gh)
+        tick.cfg = cfg or self.CFG
+        tick.me = "a"
+        return tick, gh
+
+    def claim(self, cfg=None, labels=()):
+        from unittest import mock
+        tick, gh = self.tick(cfg)
+        with mock.patch.object(d, "checkout_base"), mock.patch.object(d, "dev_spec", lambda *a: "s"):
+            tick.claim([issue(2, ["status:ready", "agent:backend-dev", *labels])], [])
+        return tick, gh
+
+    def test_names(self):
+        self.assertEqual(d.agent_name("qa"), "qa")
+        self.assertEqual(d.agent_name("qa", "m1"), "qa@m1")
+        self.assertEqual(json.loads(d.render_agent(self.SPEC, "qa", "m1", tagged=True)),
+                         {"name": "qa@m1", "prompt": "p", "model": "m1"})
+        self.assertEqual(json.loads(d.render_agent(self.SPEC, "qa", "m0"))["name"], "qa")
+
+    def test_models_that_get_an_agent(self):
+        self.assertEqual(d.agent_models(self.CFG, "a"), ["m1"])  # the default has the plain one
+        self.assertEqual(d.agent_models({"harnesses": {"a": {}}}, "a"), [])
+
+    def test_claim_starts_the_tagged_agent_and_records_the_model(self):
+        tick, gh = self.claim()
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev@m1")
+        bodies = [str(e) for e in gh.events]
+        self.assertEqual(sum('"model": "m1"' in b for b in bodies), 1)  # one notice
+
+    def test_default_model_uses_the_plain_agent(self):
+        cfg = {"harnesses": {"a": {"model": "m0"}}, "defaults": {"harness": "a"}}
+        tick, _ = self.claim(cfg)
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev")
+
+    def test_label_model_wins_when_accepted(self):
+        tick, _ = self.claim(labels=["model:m0"])
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "backend-dev")
+
+    def test_resumed_check_expects_the_tagged_agent(self):
+        tick, _ = self.tick()
+        self.assertEqual(tick.agent_for("qa", "m1"), "qa@m1")
+        self.assertEqual(tick.agent_for("qa", "m0"), "qa")
+        self.assertEqual(tick.agent_for("qa", None), "qa")
+
+    def test_stale_and_warning_cover_tagged_agents(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "qa.json").write_text(d.render_agent(self.SPEC, "qa", "m0"))
+            with mock.patch.object(d, "project_agents", return_value={"qa": self.SPEC}), \
+                    mock.patch.object(d, "git"), mock.patch.object(d, "GLOBAL_AGENTS", home):
+                self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), ["qa@m1"])
+                self.assertIn("qa@m1", d.global_agents_warning(home, "tok", "m0", ["m1"]))
+                (home / "qa@m1.json").write_text(d.render_agent(self.SPEC, "qa", "m1", tagged=True))
+                self.assertEqual(d.stale_agents(home, "m0", home, ["m1"]), [])
+                self.assertIsNone(d.global_agents_warning(home, "tok", "m0", ["m1"]))
+
+
 if __name__ == "__main__":
     unittest.main()

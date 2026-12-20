@@ -236,12 +236,14 @@ def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
     """Task Runner runs in flight, across dev, fix and QA. Returns the larger of two counts.
 
     Labels: a dev or fix run holds its issue in status:in-progress, and a QA run holds
-    its PR in status:qa-running. Labels can be missing (a run started but its label
-    write failed) or changed by hand. Runs: what Task Runner reports as still going,
-    including a run being cancelled or paused, which still holds the gateway."""
+    its PR in status:qa-running. A fix run on a PR holds status:in-progress there too.
+    Labels can be missing (a run started but its label write failed) or changed by hand.
+    Runs: what Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
     mine = mine or (lambda _item: True)  # items another Crew is running don't hold this one
     by_label = (sum(L_PROGRESS in label_names(i) and mine(i) for i in issues)
-                + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs))
+                + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs)
+                + sum(L_PROGRESS in label_names(p) and mine(p) for p in prs))
     return max(by_label, live_runs(runs))
 
 
@@ -2295,7 +2297,8 @@ class Tick:
             return
         if self.start_fixes(prs, issues):
             return
-        self.claim(issues, prs)
+        if self.claim(issues, prs):
+            return
 
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
@@ -3388,10 +3391,11 @@ class Tick:
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
-    def claim(self, issues: list[dict], prs: list[dict]) -> None:
+    def claim(self, issues: list[dict], prs: list[dict]) -> bool:
+        """Claim the next eligible ticket, True only when its run started."""
         self.note_waiting(issues, prs)
         if self.at_limit(issues, prs):
-            return
+            return False
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
         # A release request belongs to Tick.release, never to a Task Runner
@@ -3406,7 +3410,7 @@ class Tick:
 
         issue = pick_next_issue(issues, closed, set(), mine)
         if issue is None:
-            return
+            return False
         n, role = issue["number"], issue_role(issue)
         assert role
         try:
@@ -3414,7 +3418,7 @@ class Tick:
             # issue is untouched.
             checkout_base(DEV_CLONE, self.token, f"base/issue-{n}", "main")
             if self.taken(n, L_PROGRESS, L_REVIEW, L_BLOCKED):
-                return
+                return False
             model = self.model_of(self.policy(issue))
             task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
@@ -3430,8 +3434,9 @@ class Tick:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "
                               "Needs a human.", label_names(issue))
-            return  # the cause may be shared; don't block the rest of the queue
+            return False  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
+        return True
 
     def _speaks(self) -> bool:
         """One Crew speaks for a harness that is down, since its own Crew may be the one

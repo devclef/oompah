@@ -1469,6 +1469,24 @@ class GitHub:
                 raise
             return None
 
+    def release_run(self, tag: str, sha: str) -> dict | None:
+        """The newest run of the Release workflow that the push of `tag` at `sha` started,
+        or None. One page of 100 runs is read: a tag's runs are few."""
+        data = self.call("GET", self.r(f"/actions/runs?head_sha={sha}&event=push&per_page=100"))
+        runs = [run for run in (data or {}).get("workflow_runs", [])
+                if run.get("name") == RELEASE_WORKFLOW and run.get("head_branch") == tag
+                and run.get("event", "push") == "push"]
+        return max(runs, key=lambda run: run.get("created_at") or "", default=None)
+
+    def release_by_tag(self, tag: str) -> dict | None:
+        """The GitHub release for `tag`, or None when it does not exist."""
+        try:
+            return self.call("GET", self.r(f"/releases/tags/{urllib.request.quote(tag, safe='')}"))
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return None
+
     def login(self) -> str:
         if self._login is None:
             self._login = self.call("GET", "/user")["login"]
@@ -2513,7 +2531,10 @@ class Tick:
         the planned version: one POST /git/refs, never PATCH or DELETE. The marker
         check and the ref read before the POST keep it to one tag and one notice."""
         n, tag, sha7 = issue["number"], marker["tag"], merge_sha[:7]
-        if all_markers(self.gh.comments(n), "release-tag"):
+        tagged = all_markers(self.gh.comments(n), "release-tag")
+        if tagged:
+            if tagged[-1].get("sha") == merge_sha:
+                self._watch_release(issue, tagged[-1], rel, merge_sha)
             return
         found = self._tag_commit(tag)
         if found == merge_sha:
@@ -2559,6 +2580,64 @@ class Tick:
         self.gh.comment(n, f"Tagged {tag} on {sha7}.\n\n"
                            + make_marker({"kind": "release-tag", "tag": tag, "sha": merge_sha}))
         self.say(f"#{n}: tagged {tag} on {sha7}")
+
+    def _watch_release(self, issue: dict, marker: dict, rel: dict, merge_sha: str) -> None:
+        """Watch the Release run the tag push started (design R5). Reached only with
+        this Crew's trusted `release-tag` marker on merge_sha. No run or a run not
+        completed waits. A first failure re-runs the failed jobs once, recorded by a
+        `release-rerun` marker read before the POST. A failure of a later attempt
+        blocks once with each failed job's steps and log tail. The tag is never
+        touched. On success the release must exist; a missing one waits. With
+        rollout off the request is then closed (R5.5); rollout (R6) is not built yet."""
+        n, tag = issue["number"], marker["tag"]
+        run = self.gh.release_run(tag, merge_sha)
+        if run is None or run.get("status") != "completed":
+            return
+        if run.get("conclusion") != "success":
+            reruns = all_markers(self.gh.comments(n), "release-rerun")
+            attempt = run.get("run_attempt") or 1
+            if not reruns:
+                self.gh.call("POST", self.gh.r(f"/actions/runs/{run['id']}/rerun-failed-jobs"))
+                self.gh.comment(n, f"Release workflow failed on {tag}; re-running its failed jobs once.\n\n"
+                                   + make_marker({"kind": "release-rerun", "run_id": run["id"],
+                                                  "attempt": attempt}))
+                self.say(f"#{n}: release run for {tag} failed; re-running its failed jobs once")
+                return
+            if attempt <= (reruns[-1].get("attempt") or 0):
+                return  # the re-run has not started yet
+            jobs = self.gh.call("GET", self.gh.r(f"/actions/runs/{run['id']}/jobs?per_page=100")).get("jobs", [])
+            sections = []
+            for job in jobs:
+                if job.get("conclusion") != "failure":
+                    continue
+                log = log_tail(self.gh.text(self.gh.r(f"/actions/jobs/{job['id']}/logs")))
+                sections.append(f"Job `{job['name']}`, failing step: {failed_steps(job)}\n{log}")
+            logs = "\n\n".join(sections) or "(no failed job was found for this run)"
+            self.block(n, f"Release workflow failed again on {tag} after one re-run. "
+                          f"The tag stays. Needs a human.\n\n{logs}", label_names(issue))
+            return
+        release = self.gh.release_by_tag(tag)
+        if release is None:
+            return  # the release is made by the run's last step; check again next tick
+        if rel.get("rollout") is True:
+            return  # R6: the rollout PR starts here; until then the request stays open
+        self._close_released(issue, tag, release)
+
+    def _close_released(self, issue: dict, tag: str, release: dict) -> None:
+        """With rollout off, finish the request once its release exists (R5.5): one
+        `release-done` comment, read before posting so it is never posted twice,
+        then drop status:in-progress and close the issue as completed. A request
+        that already has the marker is only closed, never commented on again."""
+        n = issue["number"]
+        if not all_markers(self.gh.comments(n), "release-done"):
+            self.gh.comment(n, f"Released {tag}: {release.get('html_url')}\n\n"
+                               + make_marker({"kind": "release-done", "tag": tag}))
+            self.say(f"#{n}: released {tag}")
+        if L_PROGRESS in label_names(issue):
+            self.gh.remove_label(n, L_PROGRESS)
+        if issue.get("state") != "closed":
+            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
+                         {"state": "closed", "state_reason": "completed"})
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

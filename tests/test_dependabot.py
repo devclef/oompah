@@ -755,5 +755,260 @@ class Gate(unittest.TestCase):
         self.assertEqual(notes, [])
 
 
+# Tick.merge_dependabot
+
+BOT_SHA = "d" * 40
+
+
+class MergeGH(RecGH):
+    """RecGH for Dependabot merges: every read is recorded, the merge PUT can fail,
+    and the GET after a failed merge returns `after`."""
+
+    def __init__(self, ci="success", put_error=None, after=None):
+        super().__init__()
+        self.ci, self.put_error, self.after = ci, put_error, after or {"state": "open"}
+
+    def ci_state(self, sha, names=None):
+        self.events.append(("ci", sha))
+        return self.ci
+
+    def pr_commits(self, n):
+        self.events.append(("commits", n))
+        msg = "Bump lib\n\nupdate-type: version-update:semver-patch\n"
+        return [{"sha": BOT_SHA, "author": {"login": "dependabot[bot]"},
+                 "commit": {"message": msg, "verification": {"verified": True}}}]
+
+    def pr_files(self, n):
+        self.events.append(("files", n))
+        return ["requirements.txt"]
+
+    def comments(self, n):
+        self.events.append(("comments", n))
+        return self.comments_by.get(n, [])
+
+    def call(self, method, path, body=None):
+        if method == "PUT":
+            self.events.append((method, path, body))
+            if self.put_error:
+                raise RuntimeError(self.put_error)
+            return {"merged": True}
+        if method == "GET" and re.fullmatch(r"/pulls/\d+", path):
+            self.events.append((method, path))
+            return self.after
+        return super().call(method, path, body)
+
+    def puts(self):
+        return [e for e in self.events if e[0] == "PUT"]
+
+
+def bot_pr(n, *labels):
+    """An open Dependabot PR as the open-pulls list gives it."""
+    return {"number": n, "title": f"Bump lib {n}", "body": "Bumps lib.",
+            "labels": [{"name": lbl} for lbl in labels],
+            "user": {"login": "dependabot[bot]", "type": "Bot"},
+            "head": {"sha": BOT_SHA, "ref": f"dependabot/pip/lib-{n}", "repo": {"full_name": REPO}}}
+
+
+def dep_cfg(merge="on", **extra):
+    return {"defaults": {"dependabot": {"merge": merge, "fix": "off"}}, **extra}
+
+
+class _MergeCase(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(d, "REPO", REPO)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def make(self, cfg, prs, **gh_kw):
+        gh = MergeGH(**gh_kw)
+        notes = []
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append, cfg=cfg)
+        tick.pulls = {p["number"]: p for p in prs}
+        return gh, tick, notes
+
+
+class OffByDefault(_MergeCase):
+    """Merge part: with no `dependabot` object or `merge: "off"` nothing is called."""
+
+    def test_no_dependabot_object_makes_no_call(self):
+        prs = [bot_pr(7)]
+        gh, tick, notes = self.make({}, prs)
+        tick.pulls = {}  # a call to pull() would show up as a GET
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+
+    def test_merge_off_makes_no_call(self):
+        prs = [bot_pr(7, d.L_DEP_AUTO)]
+        gh, tick, notes = self.make(dep_cfg("off"), prs)
+        tick.pulls = {}
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+
+
+class Merge(_MergeCase):
+    MERGE_BODY = {"merge_method": "squash", "sha": BOT_SHA}
+
+    def test_green_pr_is_squash_merged_at_head_sha(self):
+        prs = [bot_pr(7)]
+        gh, tick, notes = self.make(dep_cfg("on"), prs)
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/7/merge", self.MERGE_BODY)])
+        self.assertIn(("ci", BOT_SHA), gh.events)
+        self.assertEqual(len(notes), 1)
+
+    def test_opt_in_needs_the_auto_label(self):
+        prs = [bot_pr(7), bot_pr(8, d.L_DEP_AUTO)]
+        gh, tick, _ = self.make(dep_cfg("opt-in"), prs)
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/8/merge", self.MERGE_BODY)])
+
+    def test_skip_label_is_not_merged(self):
+        prs = [bot_pr(7, d.L_DEP_SKIP)]
+        gh, tick, _ = self.make(dep_cfg("on"), prs)
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.events, [])
+
+    def test_pending_and_failure_are_not_merged(self):
+        for state in ("pending", "failure"):
+            with self.subTest(state=state):
+                prs = [bot_pr(7)]
+                gh, tick, notes = self.make(dep_cfg("on"), prs, ci=state)
+                tick.merge_dependabot(prs)
+                self.assertIn(("ci", BOT_SHA), gh.events)
+                self.assertEqual(gh.puts(), [])
+                self.assertEqual(gh.has("comment"), [])
+                self.assertEqual(notes, [])
+
+    def test_blocked_and_in_progress_are_skipped(self):
+        for label in (d.L_BLOCKED, d.L_PROGRESS):
+            with self.subTest(label=label):
+                prs = [bot_pr(7, label)]
+                gh, tick, notes = self.make(dep_cfg("on"), prs)
+                tick.merge_dependabot(prs)
+                self.assertEqual(gh.events, [])
+                self.assertEqual(notes, [])
+
+    def test_pr_another_crew_takes_is_not_merged(self):
+        cfg = dep_cfg("on", harnesses={"other": {}})
+        prs = [bot_pr(7, "harness:other"), bot_pr(8)]
+        gh, tick, _ = self.make(cfg, prs)
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/8/merge", self.MERGE_BODY)])
+        self.assertFalse([e for e in gh.events if len(e) > 1 and e[1] in (7, "/pulls/7", "/pulls/7/merge")])
+
+    def test_pr_by_a_user_is_not_merged(self):
+        pr = bot_pr(7)
+        pr["user"] = {"login": "dependabot[bot]", "type": "User"}
+        gh, tick, _ = self.make(dep_cfg("on"), [pr])
+        tick.merge_dependabot([pr])
+        self.assertEqual(gh.puts(), [])
+
+    def test_after_a_merge_no_issue_is_touched_and_no_run_starts(self):
+        pr = bot_pr(7)
+        pr["body"] = "Bumps lib.\n\nCloses #3"
+        gh, tick, _ = self.make(dep_cfg("on"), [pr])
+        tick.merge_dependabot([pr])
+        self.assertEqual(len(gh.puts()), 1)
+        self.assertEqual(gh.has("comment"), [])
+        self.assertEqual(gh.has("status"), [])
+        self.assertEqual(gh.has("label+"), [])
+        self.assertFalse([e for e in gh.events if e[0] in ("POST", "PATCH", "DELETE")])
+        self.assertFalse([e for e in gh.events if len(e) > 1 and "/issues/" in str(e[1])])
+        tick.crew.start.assert_not_called()
+
+    def test_merge_conflict_then_merged_or_closed_is_quiet(self):
+        for code in (405, 409):
+            for after in ({"state": "closed", "merged": True}, {"state": "closed", "merged": False}):
+                with self.subTest(code=code, after=after):
+                    prs = [bot_pr(7)]
+                    err = f'GitHub PUT /pulls/7/merge -> {code}: {{"message": "Pull Request is not mergeable"}}'
+                    gh, tick, notes = self.make(dep_cfg("on"), prs, put_error=err, after=after)
+                    tick.merge_dependabot(prs)
+                    self.assertEqual(len(gh.puts()), 1)
+                    self.assertEqual(gh.has("GET"), [("GET", "/pulls/7")])
+                    self.assertEqual(gh.has("comment"), [])
+                    self.assertEqual(gh.has("status"), [])
+                    self.assertEqual(notes, [])
+
+    def test_merge_conflict_on_open_pr_asks_once_without_retry(self):
+        for code in (405, 409):
+            with self.subTest(code=code):
+                prs = [bot_pr(7)]
+                err = f'GitHub PUT /pulls/7/merge -> {code}: {{"message": "Head branch is out of date"}}'
+                gh, tick, notes = self.make(dep_cfg("on"), prs, put_error=err)
+                tick.merge_dependabot(prs)
+                self.assertEqual(len(gh.puts()), 1)
+                self.assertEqual(gh.has("GET"), [("GET", "/pulls/7")])
+                comments = gh.has("comment", 7)
+                self.assertEqual(len(comments), 1)
+                self.assertIn("Head branch is out of date", comments[0][2])
+                mark = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "dependabot-ask")
+                self.assertEqual(mark, {"kind": "dependabot-ask", "sha": BOT_SHA, "why": "merge"})
+                self.assertEqual(gh.has("status", 7), [("status", 7, d.L_BLOCKED, (d.L_PROGRESS,))])
+                self.assertEqual(len(notes), 1)
+                # Next tick: the PR is blocked and the ask is on record, so nothing more.
+                gh.comments_by[7] = [{"body": comments[0][2], "_trusted": True}]
+                before = len(gh.events)
+                tick.merge_dependabot([bot_pr(7, d.L_BLOCKED)])
+                self.assertEqual(len(gh.events), before)
+                self.assertEqual(len(notes), 1)
+
+    def test_other_merge_error_asks_once(self):
+        prs = [bot_pr(7)]
+        err = 'GitHub PUT /pulls/7/merge -> 422: {"message": "Required status check is expected"}'
+        gh, tick, notes = self.make(dep_cfg("on"), prs, put_error=err)
+        tick.merge_dependabot(prs)
+        self.assertEqual(len(gh.puts()), 1)
+        self.assertEqual(len(gh.has("comment", 7)), 1)
+        self.assertEqual(len(notes), 1)
+
+    # Tick.run
+
+    def run_tick(self, tick, order):
+        tick.crew = mock.Mock()
+        tick.crew.runs.return_value = {}
+        steps = ("finish_dev_runs", "finish_qa_runs", "merge_ready", "close_human_merged",
+                 "release", "start_qa", "start_fixes", "claim")
+        patches = [mock.patch.object(d, "ensure_clone", lambda *a: None),
+                   mock.patch.object(d, "global_agents_warning", lambda *a: None),
+                   mock.patch.object(tick.gh, "open_pulls", lambda: list(tick.pulls.values()), create=True),
+                   mock.patch.object(tick.gh, "issues", create=True, new=lambda state="open": [
+                       {**p, "pull_request": {}} for p in tick.pulls.values()])]
+        patches += [mock.patch.object(tick, s, lambda *a, s=s: order.append(s)) for s in steps]
+        real = tick.merge_dependabot
+        patches.append(mock.patch.object(
+            tick, "merge_dependabot", lambda prs: order.append("merge_dependabot") or real(prs)))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        tick.run()
+
+    def test_run_calls_merge_dependabot_after_merge_ready(self):
+        gh, tick, _ = self.make(dep_cfg("on"), [bot_pr(7)])
+        order = []
+        self.run_tick(tick, order)
+        self.assertEqual(order[:4], ["finish_dev_runs", "finish_qa_runs", "merge_ready", "merge_dependabot"])
+        self.assertEqual(order[4], "close_human_merged")
+
+    def test_merges_while_standing_down(self):
+        gh, tick, _ = self.make(dep_cfg("on"), [bot_pr(7)])
+        tick.standing_down = True
+        order = []
+        self.run_tick(tick, order)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/7/merge", self.MERGE_BODY)])
+        self.assertNotIn("start_qa", order)
+        self.assertNotIn("claim", order)
+
+    def test_merges_at_max_runs(self):
+        gh, tick, _ = self.make(dep_cfg("on"), [bot_pr(7)])
+        tick.crew_total = {"total": d.MAX_DEV_RUNS}
+        self.assertTrue(tick.at_limit([], []))
+        order = []
+        self.run_tick(tick, order)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/7/merge", self.MERGE_BODY)])
+
+
 if __name__ == "__main__":
     unittest.main()

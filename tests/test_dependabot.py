@@ -1072,7 +1072,7 @@ class _MergeCase(unittest.TestCase):
 
 
 class OffByDefault(_MergeCase):
-    """Merge part: with no `dependabot` object or `merge: "off"` nothing is called."""
+    """With no `dependabot` object, or `merge`/`fix` "off", nothing is called."""
 
     def test_no_dependabot_object_makes_no_call(self):
         prs = [bot_pr(7)]
@@ -1089,6 +1089,26 @@ class OffByDefault(_MergeCase):
         tick.merge_dependabot(prs)
         self.assertEqual(gh.events, [])
         self.assertEqual(notes, [])
+
+    # Fix part: with no `dependabot` object or `fix: "off"` a red PR gets nothing.
+
+    def test_fix_no_dependabot_object_makes_no_call(self):
+        prs = [bot_pr(7)]
+        gh, tick, notes = self.make({}, prs)
+        tick.pulls = {}
+        self.assertFalse(tick.start_dependabot_fix(prs, []))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+        tick.crew.start.assert_not_called()
+
+    def test_fix_off_makes_no_call(self):
+        prs = [bot_pr(7, d.L_DEP_AUTO)]
+        gh, tick, notes = self.make(fix_cfg("off"), prs)
+        tick.pulls = {}
+        self.assertFalse(tick.start_dependabot_fix(prs, []))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+        tick.crew.start.assert_not_called()
 
 
 class Merge(_MergeCase):
@@ -1252,6 +1272,264 @@ class Merge(_MergeCase):
         order = []
         self.run_tick(tick, order)
         self.assertEqual(gh.puts(), [("PUT", "/pulls/7/merge", self.MERGE_BODY)])
+
+
+# Tick.start_dependabot_fix
+
+BASE_SHA = "b" * 40
+FIX_AGENTS = {"roles": {"dev": ["requirements.txt", "src/**"], "docs": ["docs/**"]}}
+
+
+class FixGH(MergeGH):
+    """MergeGH for fix runs: red CI by default, comments the bot posts are read back
+    as trusted, and the fresh issue GET returns `fresh` labels."""
+
+    def __init__(self, states=None, files=("requirements.txt",), fresh=(), **kw):
+        super().__init__(ci="failure", **kw)
+        self.states = states or {"CI OK": "failure", "policy": "success"}
+        self.files, self.fresh = list(files), list(fresh)
+
+    def check_states(self, sha):
+        self.events.append(("states", sha))
+        return dict(self.states)
+
+    def failed_checks(self, sha):
+        self.events.append(("failed", sha))
+        return [{"name": n, "annotations": "boom"} for n, s in self.states.items() if s == "failure"]
+
+    def pr_files(self, n):
+        self.events.append(("files", n))
+        return list(self.files)
+
+    def comment(self, n, body):
+        super().comment(n, body)
+        self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+    def call(self, method, path, body=None):
+        if method == "GET" and re.fullmatch(r"/issues/\d+", path):
+            self.events.append((method, path))
+            return {"number": int(path.rsplit("/", 1)[1]), "labels": [{"name": x} for x in self.fresh]}
+        return super().call(method, path, body)
+
+    def writes(self):
+        return [e for e in self.events if e[0] in ("comment", "status", "label+", "label-", "PUT", "POST")]
+
+
+def fix_cfg(fix="on", fix_runs=2, escalation=(), model=None):
+    defaults = {"dependabot": {"merge": "off", "fix": fix}, "fix_runs": fix_runs,
+                "escalation": list(escalation)}
+    if model:
+        defaults["model"] = model
+    return {"defaults": defaults, "harnesses": {"local": {"model": "own-model"}, "big": {}}}
+
+
+def fix_marker(task_id, tier="local", sha=BOT_SHA):
+    return {"body": d.make_marker({"kind": "dependabot-fix", "task_id": task_id, "tier": tier,
+                                   "crew": tier, "role": "dev", "sha": sha}), "_trusted": True}
+
+
+def empty_result(task_id, sha=BOT_SHA):
+    return {"body": d.make_marker({"kind": "dependabot-fix-result", "task_id": task_id,
+                                   "commits": False, "sha": sha}), "_trusted": True}
+
+
+class _FixCase(_MergeCase):
+    def setUp(self):
+        super().setUp()
+        self.checkout = mock.Mock()
+        for name, new in (("read_agents_json", lambda *a: FIX_AGENTS), ("owned_paths", lambda *a: ["requirements.txt"]),
+                          ("checkout_base", self.checkout), ("git", lambda *a, **k: BASE_SHA + "\n")):
+            p = mock.patch.object(d, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def make(self, cfg, prs, me="local", **gh_kw):
+        gh = FixGH(**gh_kw)
+        notes = []
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append, cfg=cfg, me=me)
+        tick.crew.start.return_value = "task-1"
+        tick.pulls = {p["number"]: p for p in prs}
+        return gh, tick, notes
+
+    @staticmethod
+    def asks(gh, n=7):
+        return [d.latest_marker([{"body": e[2], "_trusted": True}], "dependabot-ask")
+                for e in gh.has("comment", n) if "dependabot-ask" in e[2]]
+
+    def assert_asked_only(self, gh, tick, why):
+        self.assertEqual([(m["why"], m["sha"]) for m in self.asks(gh)], [(why, BOT_SHA)])
+        self.assertEqual(gh.has("status", 7), [("status", 7, d.L_BLOCKED, (d.L_PROGRESS,))])
+        self.assertEqual(gh.has("label+"), [])
+        tick.crew.start.assert_not_called()
+
+
+class Fix(_FixCase):
+
+    def start(self, tick, prs):
+        return tick.start_dependabot_fix(prs, [])
+
+    def test_red_pr_starts_one_run_with_marker_and_labels(self):
+        prs = [bot_pr(7)]
+        gh, tick, notes = self.make(fix_cfg(model="other-model"), prs)
+        self.assertTrue(self.start(tick, prs))
+        tick.crew.start.assert_called_once()
+        kw = tick.crew.start.call_args.kwargs
+        self.assertEqual(kw["name"], "dependabot-7")
+        self.assertEqual(kw["agent"], d.agent_name("dev", "other-model"))
+        self.checkout.assert_called_once_with(d.DEV_CLONE, "tok", "fix/pr-7", "dependabot/pip/lib-7",
+                                              merge_main=True)
+        self.assertEqual(gh.has("label+", 7), [("label+", 7, (d.L_PROGRESS, "agent:dev"))])
+        mark = d.latest_marker(gh.comments_by[7], "dependabot-fix")
+        self.assertEqual(mark, {"kind": "dependabot-fix", "task_id": "task-1", "role": "dev", "crew": "local",
+                                "tier": "local", "model": "other-model", "sha": BOT_SHA, "base": BASE_SHA})
+        self.assertEqual(self.asks(gh), [])
+        self.assertEqual(notes, [])
+
+    def test_ci_feedback_is_posted_once_per_sha_across_two_ticks(self):
+        cfg = fix_cfg(fix_runs=3)
+        gh, tick, _ = self.make(cfg, [bot_pr(7)])
+        self.assertTrue(self.start(tick, [bot_pr(7)]))
+        gh.comments_by[7].append(empty_result("task-1"))  # the run ended with no commits
+        tick2 = d.Tick(gh, mock.Mock(), "tok", cfg=cfg, me="local")
+        tick2.crew.start.return_value = "task-2"
+        tick2.pulls = {7: bot_pr(7)}
+        self.assertTrue(self.start(tick2, [bot_pr(7)]))
+        feedback = [c for c in gh.comments_by[7] if d.latest_marker([c], "feedback")]
+        self.assertEqual(len(feedback), 1)
+        self.assertEqual(d.latest_marker(feedback, "feedback"), {"kind": "feedback", "source": "ci", "sha": BOT_SHA})
+        self.assertIn("**CI failed**", feedback[0]["body"])
+        self.assertEqual(len(gh.has("failed")), 1)
+        tick2.crew.start.assert_called_once()
+
+    def test_pending_or_green_ci_starts_nothing(self):
+        for state in ("pending", "success"):
+            with self.subTest(state=state):
+                prs = [bot_pr(7)]
+                gh, tick, notes = self.make(fix_cfg(), prs, states={"CI OK": state, "policy": "success"})
+                self.assertFalse(self.start(tick, prs))
+                self.assertEqual(gh.writes(), [])
+                tick.crew.start.assert_not_called()
+
+    def test_only_policy_failing_asks_policy(self):
+        prs = [bot_pr(7)]
+        gh, tick, notes = self.make(fix_cfg(), prs, states={"CI OK": "success", "policy": "failure"})
+        self.assertFalse(self.start(tick, prs))
+        self.assert_asked_only(gh, tick, "policy")
+        self.assertEqual(len(notes), 1)
+
+    def test_no_role_asks(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(), prs, files=["requirements.txt", "docs/x.md"])
+        self.assertFalse(self.start(tick, prs))
+        self.assert_asked_only(gh, tick, "no-role")
+
+    def test_owner_only_files_ask(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(), prs, files=["requirements.txt", ".github/workflows/ci.yml"])
+        self.assertFalse(self.start(tick, prs))
+        self.assert_asked_only(gh, tick, "owner-only")
+
+    def test_used_up_tiers_ask(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(fix_runs=1), prs)
+        gh.comments_by[7] = [fix_marker("old-1")]
+        self.assertFalse(self.start(tick, prs))
+        self.assert_asked_only(gh, tick, "used-up")
+        self.assertIn("`local`", gh.has("comment", 7)[0][2])
+
+    def test_new_tier_posts_one_escalated_marker(self):
+        cfg = fix_cfg(fix_runs=1, escalation=[{"harness": "big", "fix_runs": 2}])
+        gh, tick, notes = self.make(cfg, [bot_pr(7)], me="big")
+        gh.comments_by[7] = [fix_marker("old-1")]
+        self.assertTrue(self.start(tick, [bot_pr(7)]))
+        self.assertEqual(d.all_markers(gh.comments_by[7], "escalated"), [{"kind": "escalated", "to": "big"}])
+        self.assertEqual(d.latest_marker(gh.comments_by[7], "dependabot-fix")["tier"], "big")
+        gh.comments_by[7].append(empty_result("task-1"))
+        tick2 = d.Tick(gh, mock.Mock(), "tok", cfg=cfg, me="big")
+        tick2.crew.start.return_value = "task-2"
+        tick2.pulls = {7: bot_pr(7)}
+        self.assertTrue(self.start(tick2, [bot_pr(7)]))
+        self.assertEqual(len(d.all_markers(gh.comments_by[7], "escalated")), 1)
+        self.assertEqual(len([n for n in notes if "escalated" in n]), 1)
+
+    def test_other_crews_tier_starts_nothing(self):
+        cfg = fix_cfg(fix_runs=1, escalation=[{"harness": "big", "fix_runs": 2}])
+        gh, tick, _ = self.make(cfg, [bot_pr(7)], me="local")
+        gh.comments_by[7] = [fix_marker("old-1")]
+        self.assertFalse(self.start(tick, [bot_pr(7)]))
+        self.assertEqual(gh.writes(), [])
+        tick.crew.start.assert_not_called()
+
+    def test_taken_by_another_crew_stops_the_start(self):
+        for label in (d.L_PROGRESS, d.L_BLOCKED):
+            with self.subTest(label=label):
+                prs = [bot_pr(7)]
+                gh, tick, _ = self.make(fix_cfg(), prs, fresh=[label])
+                self.assertTrue(self.start(tick, prs))
+                tick.crew.start.assert_not_called()
+                self.assertEqual(gh.has("label+"), [])
+                self.assertIsNone(d.latest_marker(gh.comments_by[7], "dependabot-fix"))
+
+    def test_merge_conflict_asks_conflict(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(), prs)
+        self.checkout.side_effect = RuntimeError("could not merge origin/main: CONFLICT in requirements.txt")
+        self.assertFalse(self.start(tick, prs))
+        self.assert_asked_only(gh, tick, "conflict")
+
+    def test_second_pr_waits_while_one_run_is_in_flight(self):
+        prs = [bot_pr(7, d.L_PROGRESS), bot_pr(8)]
+        with mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 5), mock.patch.object(d, "MAX_DEV_RUNS", 5):
+            gh, tick, _ = self.make(fix_cfg(), prs)
+            self.assertFalse(self.start(tick, prs))
+        self.assertEqual(gh.events, [])
+        tick.crew.start.assert_not_called()
+
+    def test_nothing_starts_at_max_dev_runs(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(), prs)
+        tick.crew_total = {"total": d.MAX_DEV_RUNS}
+        self.assertFalse(self.start(tick, prs))
+        self.assertEqual(gh.events, [])
+        tick.crew.start.assert_not_called()
+
+    def test_two_empty_runs_on_a_sha_start_no_third(self):
+        prs = [bot_pr(7)]
+        gh, tick, _ = self.make(fix_cfg(fix_runs=5), prs)
+        gh.comments_by[7] = [fix_marker("t1"), empty_result("t1"), fix_marker("t2"), empty_result("t2")]
+        self.assertFalse(self.start(tick, prs))
+        self.assertEqual(gh.writes(), [])
+        tick.crew.start.assert_not_called()
+
+    # Tick.run
+
+    def run_tick(self, tick, returns):
+        """Run a tick with every step stubbed; `returns` says which start step started a run."""
+        order = []
+        tick.crew.runs.return_value = {}
+        patches = [mock.patch.object(d, "ensure_clone", lambda *a: None),
+                   mock.patch.object(d, "global_agents_warning", lambda *a: None),
+                   mock.patch.object(tick.gh, "open_pulls", lambda: [], create=True),
+                   mock.patch.object(tick.gh, "issues", create=True, new=lambda state="open": [])]
+        for s in ("finish_dev_runs", "finish_qa_runs", "merge_ready", "merge_dependabot",
+                  "close_human_merged", "release", "start_qa", "start_fixes", "claim", "start_dependabot_fix"):
+            patches.append(mock.patch.object(
+                tick, s, lambda *a, s=s: order.append(s) or returns.get(s, False)))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        tick.run()
+        return order
+
+    def test_run_starts_a_bump_fix_only_when_nothing_else_started(self):
+        _, tick, _ = self.make(fix_cfg(), [])
+        self.assertEqual(self.run_tick(tick, {})[-4:], ["start_qa", "start_fixes", "claim", "start_dependabot_fix"])
+        for step in ("start_qa", "start_fixes", "claim"):
+            with self.subTest(step=step):
+                _, tick, _ = self.make(fix_cfg(), [])
+                order = self.run_tick(tick, {step: True})
+                self.assertEqual(order[-1], step)
+                self.assertNotIn("start_dependabot_fix", order)
 
 
 if __name__ == "__main__":

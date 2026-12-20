@@ -1429,6 +1429,36 @@ class ConflictFixCompletion(unittest.TestCase):
         self.assertIn("treated as failed", note)
         self.assertTrue(notes)
 
+    def test_empty_conflict_fix_fails_without_push_or_qa_retry(self):
+        gh, notes, git_calls = self.finish(run="sha5", log="c1 p1 mainsha")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        self.assertEqual(gh.has("comment", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("made no commits", note)
+        self.assertIn("treated as failed", note)
+        self.assertNotIn("qa-retry", note)
+        self.assertNotIn("dev-result", note)
+        self.assertTrue(notes)
+
+    def test_fix_made_no_commits_blocks_conflict_feedback(self):
+        gh = RecGH()
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "feedback", "source": "conflict",
+                                                     "sha": "sha5"}), "_trusted": True}]
+        tick, notes = make_tick(gh)
+        tick.fix_made_no_commits(issue(105, ["status:in-progress", "agent:backend-dev"]),
+                                 pr_item(5, "status:changes-requested"),
+                                 {"task_id": "T1", "role": "backend-dev", "fix": True})
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        self.assertEqual(gh.has("comment", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("made no commits", note)
+        self.assertIn("treated as failed", note)
+        self.assertNotIn("qa-retry", note)
+        self.assertTrue(notes)
+
     def test_successful_conflict_fix_pushes_and_returns_to_needs_qa(self):
         gh, _, git_calls = self.finish(log="c1 p1 mainsha")
         push = next(a for a in git_calls if a[0] == "push")

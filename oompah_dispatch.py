@@ -1975,17 +1975,22 @@ class Tick:
             local = f"kirocrew/task/{base_task_id(marker['task_id'])}"
             notes = self._branch_notes(local)
             notes_new = pr is not None and notes != self._body_notes(pr)
-            if (marker.get("fix") and pr is not None and not notes_new
-                    and self._no_new_commits(marker["task_id"], pr)):
-                self.fix_made_no_commits(issue, pr, marker)
-                continue
             if pr is None and self._nothing_ahead_of_main(local):
                 self.dev_run_made_no_commits(issue, marker, branch)
                 continue
             if marker.get("fix") and pr is not None:
-                conflict_problem = self._conflict_fix_problem(pr, local)
-                if conflict_problem:
-                    self.conflict_fix_failed(issue, pr, marker, conflict_problem)
+                feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+                conflict = bool(feedback and feedback.get("source") == "conflict")
+                if conflict:
+                    if self._no_new_commits(marker["task_id"], pr):
+                        self.conflict_fix_failed(issue, pr, marker, "made no commits")
+                        continue
+                    conflict_problem = self._conflict_fix_problem(pr, local, conflict=True)
+                    if conflict_problem:
+                        self.conflict_fix_failed(issue, pr, marker, conflict_problem)
+                        continue
+                elif not notes_new and self._no_new_commits(marker["task_id"], pr):
+                    self.fix_made_no_commits(issue, pr, marker)
                     continue
             git(DEV_CLONE, "push", "--force-with-lease", "origin",
                 f"{local}:refs/heads/{branch}", token=self.token)
@@ -2016,14 +2021,17 @@ class Tick:
         except (RuntimeError, ValueError, AttributeError):
             return False
 
-    def _conflict_fix_problem(self, pr: dict, local: str) -> str | None:
+    def _conflict_fix_problem(self, pr: dict, local: str,
+                              conflict: bool | None = None) -> str | None:
         """Why a conflict fix run did not finish its merge, or None when it did.
 
         Only a fix run started for the dispatcher's conflict feedback is checked:
         any other fix run has no conflict to resolve. The branch must carry no
         conflict markers and a merge commit that brings origin/main in."""
-        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
-        if not feedback or feedback.get("source") != "conflict":
+        if conflict is None:
+            feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+            conflict = bool(feedback and feedback.get("source") == "conflict")
+        if not conflict:
             return None
         try:
             files = self._conflict_marker_files(local)
@@ -2172,16 +2180,21 @@ class Tick:
     def fix_made_no_commits(self, issue: dict, pr: dict, marker: dict) -> None:
         """A fix run that committed nothing. It is not an attempt (the dev-result marker
         says so). Nothing changed, so repeating the same feedback would only loop:
+        - after conflict feedback the merge was never committed, so the conflict fix
+          failed and the issue is blocked;
         - after QA feedback the agent found nothing to change. QA reviews the same commit
           once more (QA findings have been wrong about the environment, as on #241), and
           only a second empty fix on that commit is flagged;
         - after CI feedback, start_qa re-runs CI once on the commit, then flags it."""
+        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+        if feedback and feedback.get("source") == "conflict":
+            self.conflict_fix_failed(issue, pr, marker, "made no commits")
+            return
         n = issue["number"]
         self.gh.comment(n, f"Fix run `{marker['task_id']}` for PR #{pr['number']} made no commits. "
                            "It does not count as a fix attempt.\n\n"
                            + make_marker({"kind": "dev-result", "task_id": marker["task_id"], "commits": False}))
         self.gh.set_status(n, L_REVIEW, L_PROGRESS)
-        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
         if feedback and feedback.get("source") == "ci":
             self.gh.set_status(pr["number"], L_NEEDS_QA, L_CHANGES)
             self.say(f"#{n}: fix run made no commits; PR #{pr['number']} back to CI")

@@ -296,6 +296,22 @@ def own_ticket_pr(full: dict, login: str, repo: str, issue: dict | None) -> int 
     return n
 
 
+def is_dependabot_pr(full: dict, repo: str, authors: list[str]) -> bool:
+    """True only for a listed GitHub App bot opening a PR in `repo` itself.
+
+    PR text, labels and branch names play no part. Missing keys give False.
+    """
+    try:
+        user = full["user"]
+        head_repo = full["head"]["repo"]
+    except (KeyError, TypeError):
+        return False
+    if not isinstance(user, dict) or not isinstance(head_repo, dict):
+        return False
+    return (user.get("login") in authors and user.get("type") == "Bot"
+            and head_repo.get("full_name") == repo)
+
+
 def make_marker(data: dict) -> str:
     return f"<!-- {MARKER} {json.dumps(data, sort_keys=True)} -->"
 

@@ -223,6 +223,50 @@ class Explain(unittest.TestCase):
                 self.assertTrue(text.startswith(policy + "\n"), text)
 
 
+class Author(unittest.TestCase):
+    def pr(self, login="dependabot[bot]", kind="Bot", repo=REPO):
+        return {"user": {"login": login, "type": kind},
+                "head": {"repo": {"full_name": repo} if repo is not None else None}}
+
+    def test_allowed_bot(self):
+        self.assertTrue(d.is_dependabot_pr(self.pr(), REPO, ["dependabot[bot]"]))
+
+    def test_user_copying_dependabot_text_and_branch_is_not_a_bot(self):
+        full = self.pr(kind="User")
+        full.update({
+            "title": "Bump example from 1.0.0 to 1.0.1",
+            "body": "Bumps [example](https://example.invalid/example) from 1.0.0 to 1.0.1.",
+            "labels": [{"name": "dependencies"}],
+            "head": {"repo": {"full_name": REPO}, "ref": "dependabot/pip/example-1.0.1"},
+        })
+        self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+    def test_fork_is_not_this_repo(self):
+        full = self.pr(repo="someone-else/example-repo")
+        self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+    def test_null_head_repo(self):
+        self.assertFalse(d.is_dependabot_pr(self.pr(repo=None), REPO, ["dependabot[bot]"]))
+
+    def test_unlisted_login(self):
+        self.assertFalse(d.is_dependabot_pr(self.pr(login="other[bot]"), REPO, ["dependabot[bot]"]))
+
+    def test_missing_keys_give_false(self):
+        bot = {"login": "dependabot[bot]", "type": "Bot"}
+        cases = [
+            {},
+            {"user": bot},
+            {"user": bot, "head": {}},
+            {"user": {"type": "Bot"}, "head": {"repo": {"full_name": REPO}}},
+            {"user": {"login": "dependabot[bot]"}, "head": {"repo": {"full_name": REPO}}},
+            {"user": {"login": "dependabot[bot]", "type": "Bot"},
+             "head": {"repo": {}}},
+        ]
+        for full in cases:
+            with self.subTest(full=full):
+                self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+
 class Labels(unittest.TestCase):
     def test_label_constants(self):
         self.assertEqual(d.L_DEP_AUTO, "dependabot:auto")

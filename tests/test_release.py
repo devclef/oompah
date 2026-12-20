@@ -952,15 +952,6 @@ class WatchRelease(unittest.TestCase):
         self.assertEqual(len(gh.has("comment", 20)), 1)
         self.assertEqual(gh.bodies, [close, close])
 
-    def test_success_with_rollout_on_leaves_the_request_open(self):
-        gh, tick, _ = self.make()
-        gh.run, gh.release = self.fake_run(conclusion="success"), {"html_url": "x"}
-        tick._release_one(rel_issue(20, "release", "status:in-progress"),
-                          {**self.rel, "rollout": True}, [])
-        self.assertEqual(gh.bodies, [])
-        self.assertEqual(gh.has("comment", 20), [])
-        self.assertEqual(gh.has("label-", 20), [])
-
     def test_a_tag_marker_for_another_commit_is_not_watched(self):
         gh, tick, _ = self.make()
         gh.comments_by[20][1] = {"body": d.make_marker(
@@ -969,6 +960,146 @@ class WatchRelease(unittest.TestCase):
         self.tick_once(tick)
         self.assertFalse([e for e in gh.events if e[0] == "release_run"])
         self.assertEqual(gh.bodies, [])
+
+
+class ControlGH:
+    """The deployment repository: main's sha, routing.json on main, and the writes
+    a rollout makes, recorded. No network."""
+
+    def __init__(self, routing_text):
+        self.repo = "devclef/deploy"
+        self.routing = routing_text.encode()
+        self.events = []  # (method, path, body) of every call
+
+    def r(self, p):
+        return f"/repos/{self.repo}{p}"
+
+    def ref(self, name):
+        self.events.append(("ref", name))
+        return {"object": {"sha": "e" * 40}} if name == "heads/main" else None
+
+    def call(self, method, path, body=None):
+        self.events.append((method, path, body))
+        if method == "GET" and path == self.r("/contents/routing.json?ref=main"):
+            return {"sha": "routing-blob", "content": base64.encodebytes(self.routing).decode()}
+        if method == "POST" and path == self.r("/git/refs"):
+            return {"ref": body["ref"]}
+        if method == "PUT" and path == self.r("/contents/routing.json"):
+            return {"commit": {"sha": "f" * 40}}
+        if method == "POST" and path == self.r("/pulls"):
+            return {"number": 9}
+        raise AssertionError(f"unexpected control call {method} {path}")
+
+    def writes(self):
+        return [e for e in self.events if e[0] not in ("GET", "ref")]
+
+
+class Rollout(unittest.TestCase):
+    """_rollout checks the SHA-256 and the new routing.json, then opens one PR (R6)."""
+
+    MERGE = "5" * 40
+    TAG = "v1.4.3"
+    URL = "https://example.invalid/releases/v1.4.3"
+    CODE = b"# fake dispatcher v1.4.3\n"
+
+    def setUp(self):
+        from unittest import mock
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        self.rel = {**d.release_config(routing(), REPO), "rollout": True}
+        self.control = ControlGH(Path(__file__).resolve().parents[1]
+                                 .joinpath("routing.example.json").read_text())
+        for target, value in (("GitHub", lambda token, repo=None: self.control),
+                              ("control_repo", lambda: "devclef/deploy")):
+            patcher = mock.patch.object(d, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def make(self, asset=CODE, assets=None):
+        gh = WatchRelease.make(self)[0]
+        gh.files[("oompah_dispatch.py", self.TAG)] = self.CODE
+        gh.asset_bytes = {31: asset}
+
+        def fetch(asset_id):
+            gh.events.append(("asset", asset_id))
+            return gh.asset_bytes[asset_id]
+
+        gh.asset = fetch
+        gh.run = WatchRelease.fake_run(conclusion="success")
+        gh.release = {"tag_name": self.TAG, "html_url": self.URL,
+                      "assets": [{"id": 31, "name": "oompah_dispatch.py"}] if assets is None else assets}
+        tick, notes = td.make_tick(gh)
+        return gh, tick, notes
+
+    def tick_once(self, tick):
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), self.rel, [])
+
+    def assert_refused(self, gh, notes, reason):
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertIn(reason, posted[0][2])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(self.control.writes(), [])
+        self.assertEqual(gh.bodies, [])
+
+    def test_rollout_pr_sets_version_and_sha256(self):
+        import hashlib
+        sha = hashlib.sha256(self.CODE).hexdigest()
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        writes = self.control.writes()
+        self.assertEqual([w[:2] for w in writes],
+                         [("POST", "/repos/devclef/deploy/git/refs"),
+                          ("PUT", "/repos/devclef/deploy/contents/routing.json"),
+                          ("POST", "/repos/devclef/deploy/pulls")])
+        self.assertEqual(writes[0][2], {"ref": f"refs/heads/oompah/rollout-{self.TAG}", "sha": "e" * 40})
+        put = writes[1][2]
+        self.assertEqual((put["branch"], put["sha"]), (f"oompah/rollout-{self.TAG}", "routing-blob"))
+        new = json.loads(base64.b64decode(put["content"]))
+        self.assertEqual(new["oompah"], {"version": self.TAG, "sha256": sha})
+        old = json.loads(self.control.routing)
+        self.assertEqual({k: v for k, v in new.items() if k != "oompah"},
+                         {k: v for k, v in old.items() if k != "oompah"})
+        pr = writes[2][2]
+        self.assertEqual((pr["head"], pr["base"], pr["title"]),
+                         (f"oompah/rollout-{self.TAG}", "main", f"Run oompah {self.TAG} on every Crew"))
+        self.assertIn(f"Release: {self.URL}", pr["body"])
+        self.assertIn(f"Request: {REPO}#20", pr["body"])
+        self.assertIn(sha, pr["body"])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith("Rollout PR: devclef/deploy#9"))
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-rollout"),
+                         [{"kind": "release-rollout", "tag": self.TAG, "sha256": sha, "pr": 9}])
+        self.assertEqual(gh.has("label-", 20), [("label-", 20, "status:in-progress")])
+        self.assertEqual(gh.bodies, [("PATCH", "/issues/20", {"state": "closed", "state_reason": "completed"})])
+        self.assertIn(("asset", 31), gh.events)
+        self.assertEqual(gh.has("status"), [])
+        self.assertEqual(notes, [])
+        every = [e[1] for e in self.control.events if len(e) > 1] + [e[1] for e in gh.events if len(e) > 1]
+        self.assertFalse([p for p in every if "/merge" in str(p)])
+
+    def test_rollout_refused_when_asset_differs(self):
+        cases = {"bytes differ": dict(asset=b"something else\n"),
+                 "no asset": dict(assets=[{"id": 32, "name": "oompah_loader.py"}])}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.control.events.clear()
+                gh, tick, notes = self.make(**kw)
+                self.tick_once(tick)
+                self.assert_refused(gh, notes, "No rollout PR.")
+                self.assertFalse([e for e in self.control.events if e[0] == "GET"])
+
+    def test_rollout_refused_when_new_routing_fails_check(self):
+        bad = json.loads(self.control.routing)
+        bad["oompah"]["crews"] = {"ghost": {"version": "v0.2.0", "sha256": "0" * 64}}
+        self.control.routing = json.dumps(bad).encode()
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        self.assert_refused(gh, notes, "The new routing.json does not pass check: "
+                                       "oompah.crews names unknown harness ghost. No rollout PR.")
 
 
 class MergeGuard(unittest.TestCase):

@@ -29,6 +29,7 @@ lost tick never loses work, and a different Crew can pick an item up.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -2675,7 +2676,8 @@ class Tick:
         `release-rerun` marker read before the POST. A failure of a later attempt
         blocks once with each failed job's steps and log tail. The tag is never
         touched. On success the release must exist; a missing one waits. With
-        rollout off the request is then closed (R5.5); rollout (R6) is not built yet."""
+        rollout off the request is then closed (R5.5); with rollout on, _rollout
+        opens the rollout PR on the deployment repository (R6)."""
         n, tag = issue["number"], marker["tag"]
         run = self.gh.release_run(tag, merge_sha)
         if run is None or run.get("status") != "completed":
@@ -2707,8 +2709,57 @@ class Tick:
         if release is None:
             return  # the release is made by the run's last step; check again next tick
         if rel.get("rollout") is True:
-            return  # R6: the rollout PR starts here; until then the request stays open
+            self._rollout(issue, rel, release)
+            return
         self._close_released(issue, tag, release)
+
+    def _rollout(self, issue: dict, rel: dict, release: dict) -> None:  # noqa: ARG002
+        """Open the rollout PR on the deployment repository (design R6, steps 2-6).
+        The SHA-256 of the tagged ROLLOUT_FILE must match the release asset of that
+        name; a missing or differing asset blocks once. The new routing.json must
+        pass check_routing; else block once with no write. Then one branch
+        `oompah/rollout-<tag>` from main, one routing.json commit on it and one PR
+        to main, never merged here. The request gets one `release-rollout` marker,
+        loses status:in-progress and is closed as completed."""
+        n, names, tag = issue["number"], label_names(issue), release["tag_name"]
+        control = GitHub(self.token, control_repo())
+        branch = f"oompah/rollout-{tag}"
+        data = self.gh.raw(self.gh.r(f"/contents/{ROLLOUT_FILE}?ref={tag}"))
+        sha = hashlib.sha256(data).hexdigest()
+        asset = next((a for a in release.get("assets") or [] if a.get("name") == ROLLOUT_FILE), None)
+        if asset is None:
+            self.block(n, f"Release {tag} has no {ROLLOUT_FILE} asset to check the SHA-256 "
+                          "against. No rollout PR.", names)
+            return
+        if hashlib.sha256(self.gh.asset(asset["id"])).hexdigest() != sha:
+            self.block(n, f"The {ROLLOUT_FILE} asset of release {tag} differs from the file "
+                          f"at the tag. No rollout PR.", names)
+            return
+        got = control.call("GET", control.r("/contents/routing.json?ref=main"))
+        try:
+            new = rollout_routing(base64.b64decode(got["content"]).decode(), tag, sha)
+            check_routing(json.loads(new))
+        except ValueError as exc:
+            self.block(n, f"The new routing.json does not pass check: {exc}. No rollout PR.", names)
+            return
+        main_sha = control.ref("heads/main")["object"]["sha"]
+        title = f"Run oompah {tag} on every Crew"
+        control.call("POST", control.r("/git/refs"), {"ref": f"refs/heads/{branch}", "sha": main_sha})
+        control.call("PUT", control.r("/contents/routing.json"),
+                     {"message": title, "content": base64.b64encode(new.encode()).decode(),
+                      "sha": got["sha"], "branch": branch})
+        body = (f"Release: {release.get('html_url')}\nRequest: {REPO}#{n}\n\n"
+                f"Sets oompah.version to {tag} and oompah.sha256 to {sha}. "
+                "Merge it yourself; the dispatcher never merges this PR.")
+        pr = control.call("POST", control.r("/pulls"),
+                          {"title": title, "head": branch, "base": "main", "body": body})
+        self.gh.comment(n, f"Rollout PR: {control.repo}#{pr['number']}\n\n"
+                           + make_marker({"kind": "release-rollout", "tag": tag,
+                                          "sha256": sha, "pr": pr["number"]}))
+        self.say(f"#{n}: rollout PR {control.repo}#{pr['number']} opened for {tag}")
+        if L_PROGRESS in names:
+            self.gh.remove_label(n, L_PROGRESS)
+        self.gh.call("PATCH", self.gh.r(f"/issues/{n}"), {"state": "closed", "state_reason": "completed"})
 
     def _close_released(self, issue: dict, tag: str, release: dict) -> None:
         """With rollout off, finish the request once its release exists (R5.5): one

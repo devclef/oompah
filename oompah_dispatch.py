@@ -441,6 +441,78 @@ def strip_validation(body: str | None) -> str:
     return _VALIDATION_RE.sub("", body or "")
 
 
+# Paths no role may change unless .github/agents.json hands them to it. Kept equal
+# to tools/pr_policy.py OWNER_ONLY, which runs the `policy` check on every PR.
+OWNER_ONLY_PATHS = [".kiro/**", ".github/**", "scripts/check.sh", ".qa/**", "CLAUDE.md", "AGENTS.md"]
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    """The glob rules of tools/pr_policy.py `glob_to_regex`, which checks every PR's
+    paths, so fix-role selection and the policy check agree: `**/` is any number of
+    leading directories (including none), `**` any characters, `*` any characters but
+    `/`, `?` one character but `/`; the pattern is anchored at both ends."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += r"(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += r".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += r"[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out += r"[^/]"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(rf"^{out}$")
+
+
+def path_matches(path: str, patterns: list[str]) -> bool:
+    """True when `path` matches any glob in `patterns` (see `glob_regex`)."""
+    return any(glob_regex(p).match(path) for p in patterns)
+
+
+def read_agents_json(path: Path | None = None) -> dict:
+    """The project's .github/agents.json, or {} when it can't be read or parsed.
+
+    Defaults to the dispatcher's dev clone, which global_agents_warning keeps on
+    main. A missing or broken file means no roles, never an error the tick must
+    handle.
+    """
+    try:
+        data = json.loads(
+            (path if path is not None else DEV_CLONE / ".github" / "agents.json").read_text())
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def fix_role_for(files: list[str], agents: dict) -> tuple[str | None, str]:
+    """The one role that may fix a Dependabot PR from its changed files, and the
+    reason when there is none.
+
+    `agents` is .github/agents.json. A file on the owner-only list means no fix
+    run at all, even when a role owns it (R7.3). Otherwise every file must be
+    inside one role's own paths; `shared` is deliberately ignored, because a
+    bump touching a shared path has no single role to fix it.
+    """
+    roles = agents.get("roles") if isinstance(agents, dict) else None
+    if not isinstance(agents, dict) or not agents or not isinstance(roles, dict) or not roles:
+        return None, "no-role"
+    if any(path_matches(f, OWNER_ONLY_PATHS + list(agents.get("owner_only") or [])) for f in files):
+        return None, "owner-only"
+    matching = [r for r, paths in roles.items()
+                if isinstance(paths, list)
+                and all(path_matches(f, [p for p in paths if isinstance(p, str)]) for f in files)]
+    if len(matching) == 1:
+        return matching[0], ""
+    return None, "no-role"
+
+
 def owned_paths(role: str, agents_json: Path | None = None) -> list[str]:
     """The paths `role` may change, from .github/agents.json (role paths, then shared).
     The dispatcher's dev clone is synced to origin/main every tick, so its copy is
@@ -1753,6 +1825,9 @@ class GitHub:
     def pr_commits(self, n: int) -> list[dict]:
         return self.list(self.r(f"/pulls/{n}/commits"))
 
+    def pr_files(self, n: int) -> list[str]:
+        return [f["filename"] for f in self.list(self.r(f"/pulls/{n}/files"))]
+
     def comments(self, number: int) -> list[dict]:
         me = self.login()
         items = self.list(self.r(f"/issues/{number}/comments"))
@@ -2634,6 +2709,50 @@ class Tick:
                            + make_marker({"kind": "ready", "sha": sha}))
         self.notify(f"{NAME} PR #{n} is ready to merge: {pr['title']}")
         self.say(f"PR #{n}: ready for a human merge")
+
+    def ask_dependabot(self, pr: dict, sha: str, why: str, text: str) -> None:
+        """Ask the owner about a Dependabot PR, once per head commit: comment with a
+        `dependabot-ask` marker keyed on `sha`, block the PR and notify. Only trusted
+        markers count, so an untrusted comment can neither stop the ask nor fake one."""
+        n = pr["number"]
+        if marker_comments(self.gh.comments(n), "dependabot-ask", sha):
+            self.say(f"PR #{n}: already asked about {sha[:7]}")
+            return
+        self.gh.comment(n, text + "\n\nNeeds a human. Remove `status:blocked` to let the dispatcher try again.\n\n"
+                        + make_marker({"kind": "dependabot-ask", "sha": sha, "why": why}))
+        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
+        self.notify(f"{NAME} Dependabot PR #{n} needs a human: {why}")
+        self.say(f"PR #{n}: asked a human ({why})")
+
+    def _dependabot_gate(self, pr: dict, full: dict, settings: dict, merge: bool) -> bool:
+        """True when this Dependabot PR must not be acted on this tick: it has a commit
+        no listed author signed, it is a major bump while `dependabot.major` is false,
+        or (when merging) it changes `.github/`. Reads only API facts and trusted
+        markers; every notice is posted once per head SHA or once per PR."""
+        n = pr["number"]
+        sha = full["head"]["sha"]
+        comments = self.gh.comments(n)
+        commits = self.gh.pr_commits(n)
+        bad = untrusted_commits(commits, settings["authors"], trusted_fix_shas(comments))
+        if bad:
+            named = ", ".join(str(s)[:7] for s in bad[:5])
+            self.ask_dependabot(pr, sha, "commits",
+                                f"This Dependabot PR has commits from an unknown or unverified author: {named}.")
+            return True
+        if is_major_bump(commits, settings["authors"]) and not settings["major"]:
+            if not any(c.get("_trusted") and latest_marker([c], "dependabot-major") for c in comments):
+                self.gh.comment(n, "This is a major version update (or its size is not stated). "
+                                   "`dependabot.major` is false, so the dispatcher leaves it to you.\n\n"
+                                   + make_marker({"kind": "dependabot-major"}))
+                self.notify(f"{NAME} Dependabot PR #{n} is a major update; left to you")
+                self.say(f"PR #{n}: major Dependabot update, left to a human")
+            return True
+        if merge and any(p.startswith(".github/") for p in self.gh.pr_files(n)):
+            self.ask_dependabot(pr, sha, "workflows",
+                                "This Dependabot PR changes `.github/`. The dispatcher's token cannot "
+                                "merge workflow changes; merge it yourself.")
+            return True
+        return False
 
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed

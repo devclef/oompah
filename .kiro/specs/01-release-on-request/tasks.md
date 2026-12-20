@@ -173,7 +173,7 @@
     - Tests added in `tests/test_release.py`: `test_rollout_pr_sets_version_and_sha256`, `test_rollout_refused_when_asset_differs`, `test_rollout_refused_when_new_routing_fails_check`, `test_rollout_opened_at_most_once`.
   - _Requirements: R6.1, R6.2, R6.3, R6.4, R6.5, R6.6_
 
-- [ ] 14. Document release on request in README.md
+- [x] 14. Document release on request in README.md
   - Agent: `dev` · Depends on: 3, 4, 13
   - Scope: `README.md`
   - Design: "R7 Documentation and the example"

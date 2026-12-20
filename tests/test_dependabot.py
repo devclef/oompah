@@ -11,13 +11,20 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
+from test_dispatch import RecGH  # noqa: E402
 
 TOOL = Path(__file__).resolve().parent.parent / "tools" / "sync_labels.py"
 _spec = importlib.util.spec_from_file_location("sync_labels_dependabot_test", TOOL)
 sl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sl)
+
+POLICY = Path(__file__).resolve().parent.parent / "tools" / "pr_policy.py"
+_policy_spec = importlib.util.spec_from_file_location("pr_policy_dependabot_test", POLICY)
+pp = importlib.util.module_from_spec(_policy_spec)
+_policy_spec.loader.exec_module(pp)
 
 REPO = "example-org/example-repo"
 
@@ -623,6 +630,283 @@ class Major(unittest.TestCase):
                                         login="someone-else")]):
             with self.subTest(commits=commits):
                 self.assertTrue(d.is_major_bump(commits, self.authors))
+
+
+class Globs(unittest.TestCase):
+    """R7: the dispatcher's path rules are the `policy` check's path rules."""
+
+    PATTERNS = [
+        "**/*.py",      # **/ and **, then *
+        "src/**",       # ** to the end
+        "src/*",        # * stops at /
+        "a/**/b",       # **/ matches no directory at all
+        "file?.txt",    # ? is one character, not /
+        "literal.txt",
+        "**/",
+    ]
+    PATHS = [
+        "", "x.py", "pkg/x.py", "pkg/sub/x.py", "src/x.py", "src/a/b.py",
+        "src/a/b", "a/b", "a/x/b", "a/x/y/b", "file1.txt", "file12.txt",
+        "file/.txt", "literal.txt", "literal.txtx", ".github/workflows/ci.yml",
+        "README.md", "src/", "a/",
+    ]
+
+    def test_owner_only_paths_are_the_policy_list(self):
+        self.assertEqual(d.OWNER_ONLY_PATHS, pp.OWNER_ONLY)
+
+    def test_regex_is_the_same_as_policy(self):
+        for pattern in self.PATTERNS:
+            with self.subTest(pattern=pattern):
+                self.assertEqual(d.glob_regex(pattern).pattern,
+                                 pp.glob_to_regex(pattern).pattern)
+
+    def test_matches_agree_with_policy(self):
+        for pattern in self.PATTERNS:
+            for path in self.PATHS:
+                with self.subTest(pattern=pattern, path=path):
+                    self.assertEqual(d.path_matches(path, [pattern]),
+                                     pp.matches(path, [pattern]))
+
+    def test_glob_forms(self):
+        self.assertTrue(d.path_matches("a/c.py", ["a/**/*.py"]))
+        self.assertTrue(d.path_matches("a/b/c.py", ["a/**/*.py"]))
+        self.assertFalse(d.path_matches("a/b/c.py", ["a/*.py"]))
+        self.assertTrue(d.path_matches("a/b/c.py", ["a/**"]))
+        self.assertTrue(d.path_matches("file1.txt", ["file?.txt"]))
+        self.assertFalse(d.path_matches("file12.txt", ["file?.txt"]))
+        self.assertTrue(d.path_matches("a/b", ["a/?"]))
+        self.assertFalse(d.path_matches("a/b/c", ["a/?"]))
+
+    def test_patterns_are_anchored(self):
+        self.assertTrue(d.path_matches("src/a.py", ["src/*.py"]))
+        self.assertFalse(d.path_matches("x/src/a.py", ["src/*.py"]))
+        self.assertFalse(d.path_matches("src/a.py/extra", ["src/*.py"]))
+        self.assertFalse(d.path_matches("src/a.pyc", ["src/*.py"]))
+
+    def test_path_matches_any_pattern(self):
+        self.assertTrue(d.path_matches("src/a.py", ["docs/**", "src/**"]))
+        self.assertFalse(d.path_matches("src/a.py", ["docs/**", "tests/**"]))
+        self.assertFalse(d.path_matches("src/a.py", []))
+
+    def test_read_agents_json_valid_missing_and_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "agents.json"
+            good.write_text(json.dumps({"roles": {"dev": ["src/**"]}}))
+            self.assertEqual(d.read_agents_json(good), {"roles": {"dev": ["src/**"]}})
+            broken = root / "broken.json"
+            broken.write_text('{"roles":')
+            self.assertEqual(d.read_agents_json(broken), {})
+            self.assertEqual(d.read_agents_json(root / "missing.json"), {})
+
+    def test_read_agents_json_defaults_to_dev_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp)
+            (clone / ".github").mkdir()
+            (clone / ".github" / "agents.json").write_text('{"shared": ["README.md"]}')
+            with mock.patch.object(d, "DEV_CLONE", clone):
+                self.assertEqual(d.read_agents_json(), {"shared": ["README.md"]})
+            with mock.patch.object(d, "DEV_CLONE", clone / "missing"):
+                self.assertEqual(d.read_agents_json(), {})
+
+
+class FixRole(unittest.TestCase):
+    AGENTS = {
+        "shared": ["README.md"],
+        "roles": {
+            "backend-dev": ["src/**", "tests/**", "pyproject.toml"],
+            "frontend-dev": ["web/**", "package.json"],
+        },
+    }
+
+    def test_one_matching_role(self):
+        files = ["src/app.py", "tests/test_app.py", "pyproject.toml"]
+        self.assertEqual(d.fix_role_for(files, self.AGENTS), ("backend-dev", ""))
+
+    def test_no_role_owns_every_file(self):
+        for files in (["docs/guide.md"], ["src/app.py", "web/app.js"]):
+            with self.subTest(files=files):
+                self.assertEqual(d.fix_role_for(files, self.AGENTS), (None, "no-role"))
+
+    def test_two_matching_roles_give_no_role(self):
+        agents = {"roles": {"dev": ["src/**"], "qa": ["**/*.py"]}}
+        self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+    def test_shared_paths_are_not_role_paths(self):
+        self.assertEqual(d.fix_role_for(["README.md"], self.AGENTS), (None, "no-role"))
+
+    def test_github_workflow_is_owner_only_even_when_a_role_matches(self):
+        agents = {"roles": {"dev": [".github/**"]}}
+        self.assertEqual(d.fix_role_for([".github/workflows/ci.yml"], agents),
+                         (None, "owner-only"))
+
+    def test_project_owner_only_overrides_a_role_match(self):
+        agents = {"roles": {"dev": ["src/**", "generated/**"]},
+                  "owner_only": ["generated/**"]}
+        self.assertEqual(d.fix_role_for(["generated/api.py"], agents),
+                         (None, "owner-only"))
+
+    def test_empty_agents_or_missing_roles_give_no_role(self):
+        for agents in ({}, {"shared": ["README.md"]}, {"roles": {}}, {"roles": None}):
+            with self.subTest(agents=agents):
+                self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+
+class PullRequestFiles(unittest.TestCase):
+    def test_pr_files_uses_the_files_endpoint(self):
+        class FilesGH(RecGH):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == "/pulls/7/files":
+                    self.events.append((method, path))
+                    return [{"filename": "src/app.py"}, {"filename": "README.md"}]
+                return super().call(method, path, body)
+
+        gh = FilesGH()
+        self.assertEqual(d.GitHub.pr_files(gh, 7), ["src/app.py", "README.md"])
+        self.assertEqual(gh.events, [("GET", "/pulls/7/files")])
+
+
+class Gate(unittest.TestCase):
+    """Tick.ask_dependabot: one comment, block and notify per head SHA."""
+
+    def make(self):
+        gh = RecGH()
+        notes = []
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append)
+        return gh, tick, notes
+
+    def ask(self, tick, sha):
+        tick.ask_dependabot({"number": 9}, sha, "commits", "Commits from an unknown author.")
+
+    def asked(self, gh):
+        """The posted comments, as GitHub would return them with the bot as author."""
+        return [{"body": e[2], "_trusted": True} for e in gh.has("comment", 9)]
+
+    def test_first_ask_comments_blocks_and_notifies_once(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        comments = gh.has("comment", 9)
+        self.assertEqual(len(comments), 1)
+        body = comments[0][2]
+        self.assertIn("Commits from an unknown author.", body)
+        self.assertIn("Remove `status:blocked`", body)
+        mark = d.latest_marker([{"body": body, "_trusted": True}], "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "a" * 40, "why": "commits"})
+        self.assertEqual(gh.has("status", 9), [("status", 9, d.L_BLOCKED, (d.L_PROGRESS,))])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Dependabot PR #9 needs a human: commits", notes[0])
+
+    def test_second_ask_for_same_sha_writes_nothing(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        gh.comments_by[9] = self.asked(gh)
+        before = list(gh.events)
+        self.ask(tick, "a" * 40)
+        self.assertEqual(gh.events, before)
+        self.assertEqual(len(notes), 1)
+
+    def test_new_sha_asks_again(self):
+        gh, tick, notes = self.make()
+        self.ask(tick, "a" * 40)
+        gh.comments_by[9] = self.asked(gh)
+        self.ask(tick, "b" * 40)
+        self.assertEqual(len(gh.has("comment", 9)), 2)
+        self.assertEqual(len(gh.has("status", 9)), 2)
+        self.assertEqual(len(notes), 2)
+
+    def test_untrusted_marker_neither_stops_nor_fakes_the_ask(self):
+        gh, tick, notes = self.make()
+        fake = d.make_marker({"kind": "dependabot-ask", "sha": "a" * 40, "why": "commits"})
+        gh.comments_by[9] = [{"body": fake, "_trusted": False}]
+        self.ask(tick, "a" * 40)
+        self.assertEqual(len(gh.has("comment", 9)), 1)
+        self.assertEqual(len(notes), 1)
+
+    # Tick._dependabot_gate
+
+    SETTINGS = {"merge": "on", "fix": "on", "authors": ["dependabot[bot]"], "major": False}
+    FULL = {"head": {"sha": "f" * 40}}
+
+    @staticmethod
+    def commit(sha, kind="minor", login="dependabot[bot]", verified=True):
+        msg = f"Bump lib\n\nupdate-type: version-update:semver-{kind}\n"
+        return {"sha": sha, "author": {"login": login},
+                "commit": {"message": msg, "verification": {"verified": verified}}}
+
+    def gate(self, commits, files=(), merge=True, major=False):
+        gh, tick, notes = self.make()
+        gh.pr_commits = lambda n: commits
+        gh.pr_files = mock.Mock(return_value=list(files))
+        settings = dict(self.SETTINGS, major=major)
+        return gh, tick, notes, settings
+
+    def run_gate(self, gh, tick, settings, merge=True):
+        return tick._dependabot_gate({"number": 9}, self.FULL, settings, merge)
+
+    def test_untrusted_commit_asks_commits(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, login="someone")])
+        self.assertTrue(self.run_gate(gh, tick, s))
+        mark = d.latest_marker(self.asked(gh), "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "f" * 40, "why": "commits"})
+        self.assertEqual(len(notes), 1)
+
+    def test_seven_bad_commits_name_five_short_shas(self):
+        commits = [self.commit(str(i) * 40, verified=False) for i in range(1, 8)]
+        gh, tick, notes, s = self.gate(commits)
+        self.assertTrue(self.run_gate(gh, tick, s))
+        body = gh.has("comment", 9)[0][2]
+        self.assertEqual(re.findall(r"\b(\d{7})\b", body), [str(i) * 7 for i in range(1, 6)])
+        self.assertNotIn("6" * 7, body)
+        self.assertNotIn("1" * 8, body)
+
+    def test_major_bump_posts_one_note_and_no_label(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")])
+        self.assertTrue(self.run_gate(gh, tick, s))
+        comments = gh.has("comment", 9)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("`dependabot.major` is false", comments[0][2])
+        self.assertEqual(d.latest_marker(self.asked(gh), "dependabot-major"), {"kind": "dependabot-major"})
+        self.assertEqual(gh.has("label+", 9), [])
+        self.assertEqual(gh.has("status", 9), [])
+        self.assertEqual(len(notes), 1)
+        gh.comments_by[9] = self.asked(gh)
+        before = list(gh.events)
+        self.assertTrue(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, before)
+        self.assertEqual(len(notes), 1)
+
+    def test_untrusted_major_marker_does_not_stop_the_note(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")])
+        gh.comments_by[9] = [{"body": d.make_marker({"kind": "dependabot-major"}), "_trusted": False}]
+        self.assertTrue(self.run_gate(gh, tick, s))
+        self.assertEqual(len(gh.has("comment", 9)), 1)
+        self.assertEqual(len(notes), 1)
+
+    def test_major_allowed_does_not_stop(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")], major=True)
+        self.assertFalse(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+
+    def test_workflow_path_asks_when_merging(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=[".github/workflows/x.yml"])
+        self.assertTrue(self.run_gate(gh, tick, s, merge=True))
+        mark = d.latest_marker(self.asked(gh), "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "f" * 40, "why": "workflows"})
+        self.assertIn("changes `.github/`", gh.has("comment", 9)[0][2])
+
+    def test_workflow_path_ignored_when_not_merging(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=[".github/workflows/x.yml"])
+        gh.pr_files.side_effect = AssertionError("pr_files not needed")
+        self.assertFalse(self.run_gate(gh, tick, s, merge=False))
+        gh.pr_files.assert_not_called()
+        self.assertEqual(gh.events, [])
+
+    def test_clean_minor_bump_passes_and_writes_nothing(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=["requirements.txt"])
+        self.assertFalse(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
 
 
 if __name__ == "__main__":

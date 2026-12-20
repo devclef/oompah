@@ -46,7 +46,7 @@
     - Tests added in `tests/test_routing.py`: `test_explain_prints_release_off`, `test_explain_prints_release_on` (captured stdout).
   - _Requirements: R1.7_
 
-- [ ] 3. Show a release block in routing.example.json
+- [x] 3. Show a release block in routing.example.json
   - Agent: `dev` · Depends on: 1, 2
   - Scope: `routing.example.json`, `tests/test_routing.py`
   - Design: "R1 A `release` block per project, off by default" > "`routing.example.json`"

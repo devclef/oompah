@@ -67,7 +67,7 @@
     - Tests added in new `tests/test_sync_labels.py`: labels present for allowed, absent for `false`, absent for no block, absent with no `repo`.
   - _Requirements: R1.8_
 
-- [ ] 5. Add the pure version functions
+- [x] 5. Add the pure version functions
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 A release request" > "Working out the version"; "R3 The version bump as a pull request" > "The change"; "Tests" (pure functions)

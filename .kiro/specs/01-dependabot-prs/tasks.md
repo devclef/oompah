@@ -181,7 +181,7 @@
     - New tests: `Finish` class in `tests/test_dependabot.py`.
   - _Requirements: R6.6, R6.7, R6.9, R9.1, R9.2, R9.4, R9.5, R11.3, R11.4_
 
-- [ ] 14. Document Dependabot handling in README.md
+- [x] 14. Document Dependabot handling in README.md
   - Agent: `dev` · Depends on: 9, 13
   - Scope: `README.md`
   - Design: "R12 check_routing and explain" (README part)

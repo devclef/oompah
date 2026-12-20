@@ -296,6 +296,64 @@ def own_ticket_pr(full: dict, login: str, repo: str, issue: dict | None) -> int 
     return n
 
 
+def is_dependabot_pr(full: dict, repo: str, authors: list[str]) -> bool:
+    """True only for a listed GitHub App bot opening a PR in `repo` itself.
+
+    PR text, labels and branch names play no part. Missing keys give False.
+    """
+    try:
+        user = full["user"]
+        head_repo = full["head"]["repo"]
+    except (KeyError, TypeError):
+        return False
+    if not isinstance(user, dict) or not isinstance(head_repo, dict):
+        return False
+    return (user.get("login") in authors and user.get("type") == "Bot"
+            and head_repo.get("full_name") == repo)
+
+
+def untrusted_commits(commits: list[dict], authors: list[str], trusted: set[str]) -> list[str]:
+    """SHAs of commits that are neither a verified commit by a listed author nor
+    in `trusted` (the dispatcher's own fix-result SHAs). Missing author or
+    verification data leaves a commit untrusted."""
+    out = []
+    for c in commits:
+        if c.get("sha") in trusted:
+            continue
+        author = c.get("author")
+        verification = (c.get("commit") or {}).get("verification") or {}
+        if (isinstance(author, dict) and author.get("login") in authors
+                and verification.get("verified") is True):
+            continue
+        out.append(c.get("sha"))
+    return out
+
+
+def trusted_fix_shas(comments: list[dict]) -> set[str]:
+    """SHAs pushed by this dispatcher's own fix runs, from trusted
+    `dependabot-fix-result` markers with `commits: true`. A comment whose
+    `_trusted` is false is skipped, as is a marker with malformed `pushed`
+    data, so no one else can vouch for a commit by writing a marker."""
+    out: set[str] = set()
+    for c in comments:
+        if c.get("_trusted") is False:
+            continue
+        for m in _MARKER_RE.finditer(c.get("body") or ""):
+            try:
+                data = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if not isinstance(data, dict) or data.get("kind") != "dependabot-fix-result":
+                continue
+            if data.get("commits") is not True:
+                continue
+            pushed = data.get("pushed")
+            if not isinstance(pushed, list):
+                continue
+            out.update(sha for sha in pushed if isinstance(sha, str) and sha)
+    return out
+
+
 def make_marker(data: dict) -> str:
     return f"<!-- {MARKER} {json.dumps(data, sort_keys=True)} -->"
 
@@ -1507,6 +1565,9 @@ class GitHub:
 
     def open_pulls(self) -> list[dict]:
         return self.list(self.r("/pulls?state=open"))
+
+    def pr_commits(self, n: int) -> list[dict]:
+        return self.list(self.r(f"/pulls/{n}/commits"))
 
     def comments(self, number: int) -> list[dict]:
         me = self.login()

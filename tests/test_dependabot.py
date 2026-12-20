@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -221,6 +222,172 @@ class Explain(unittest.TestCase):
                 code, text = self.run_explain(routing)
                 self.assertEqual(code, 0)
                 self.assertTrue(text.startswith(policy + "\n"), text)
+
+
+class Author(unittest.TestCase):
+    def pr(self, login="dependabot[bot]", kind="Bot", repo=REPO):
+        return {"user": {"login": login, "type": kind},
+                "head": {"repo": {"full_name": repo} if repo is not None else None}}
+
+    def test_allowed_bot(self):
+        self.assertTrue(d.is_dependabot_pr(self.pr(), REPO, ["dependabot[bot]"]))
+
+    def test_user_copying_dependabot_text_and_branch_is_not_a_bot(self):
+        full = self.pr(kind="User")
+        full.update({
+            "title": "Bump example from 1.0.0 to 1.0.1",
+            "body": "Bumps [example](https://example.invalid/example) from 1.0.0 to 1.0.1.",
+            "labels": [{"name": "dependencies"}],
+            "head": {"repo": {"full_name": REPO}, "ref": "dependabot/pip/example-1.0.1"},
+        })
+        self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+    def test_fork_is_not_this_repo(self):
+        full = self.pr(repo="someone-else/example-repo")
+        self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+    def test_null_head_repo(self):
+        self.assertFalse(d.is_dependabot_pr(self.pr(repo=None), REPO, ["dependabot[bot]"]))
+
+    def test_unlisted_login(self):
+        self.assertFalse(d.is_dependabot_pr(self.pr(login="other[bot]"), REPO, ["dependabot[bot]"]))
+
+    def test_missing_keys_give_false(self):
+        bot = {"login": "dependabot[bot]", "type": "Bot"}
+        cases = [
+            {},
+            {"user": bot},
+            {"user": bot, "head": {}},
+            {"user": {"type": "Bot"}, "head": {"repo": {"full_name": REPO}}},
+            {"user": {"login": "dependabot[bot]"}, "head": {"repo": {"full_name": REPO}}},
+            {"user": {"login": "dependabot[bot]", "type": "Bot"},
+             "head": {"repo": {}}},
+        ]
+        for full in cases:
+            with self.subTest(full=full):
+                self.assertFalse(d.is_dependabot_pr(full, REPO, ["dependabot[bot]"]))
+
+
+class Commits(unittest.TestCase):
+    AUTHORS = ["dependabot[bot]"]
+    MARKER = "oompah"
+
+    def setUp(self):
+        # trusted_fix_shas reads the active project's marker regex. Set it directly
+        # instead of activate(), so a later test file's project stays active.
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        self.addCleanup(setattr, d, "_MARKER_RE", d._MARKER_RE)
+        d.MARKER = self.MARKER
+        d._MARKER_RE = re.compile(
+            r"<!--\s*" + re.escape(self.MARKER) + r"\s+(\{.*?\})\s*-->", re.S)
+
+    def commit(self, sha, login="dependabot[bot]", verified=True):
+        return {"sha": sha,
+                "author": {"login": login} if login is not None else None,
+                "commit": {"verification": {"verified": verified}}}
+
+    def marker(self, **data):
+        data.setdefault("kind", "dependabot-fix-result")
+        return {"body": d.make_marker(data), "_trusted": True}
+
+    def test_pr_commits_reads_the_pulls_commits_endpoint(self):
+        class Pulls:
+            def __init__(self):
+                self.paths = []
+
+            def r(self, path):
+                return f"/repos/{REPO}{path}"
+
+            def list(self, path):
+                self.paths.append(path)
+                return [{"sha": "a"}]
+
+        gh = Pulls()
+        self.assertEqual(d.GitHub.pr_commits(gh, 7), [{"sha": "a"}])
+        self.assertEqual(gh.paths, [f"/repos/{REPO}/pulls/7/commits"])
+
+    def test_verified_listed_author_is_accepted(self):
+        commits = [self.commit("a"), self.commit("b")]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, set()), [])
+
+    def test_trusted_fix_sha_is_accepted(self):
+        commits = [self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, {"fix"}), [])
+
+    def test_unverified_commit_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([self.commit("a", verified=False)],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_strangers_commit_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([self.commit("a", login="someone-else")],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_missing_author_data_is_untrusted(self):
+        commits = [{"sha": "a", "commit": {"verification": {"verified": True}}},
+                   self.commit("b", login=None)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, set()), ["a", "b"])
+
+    def test_missing_commit_data_is_untrusted(self):
+        self.assertEqual(d.untrusted_commits([{"sha": "a", "author": {"login": "dependabot[bot]"}}],
+                                             self.AUTHORS, set()), ["a"])
+
+    def test_mixed_commits_keep_only_untrusted_shas(self):
+        commits = [self.commit("ok"), self.commit("bad", verified=False),
+                   self.commit("stranger", login="someone-else"),
+                   self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, {"fix"}),
+                         ["bad", "stranger"])
+
+    def test_trusted_fix_result_pushes_are_trusted(self):
+        comments = [self.marker(commits=True, pushed=["a", "b"])]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_trusted_fix_results_are_unioned(self):
+        comments = [self.marker(commits=True, pushed=["a"]),
+                    self.marker(commits=True, pushed=["b", "a"])]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_untrusted_comment_is_skipped(self):
+        comment = self.marker(commits=True, pushed=["evil"])
+        comment["_trusted"] = False
+        self.assertEqual(d.trusted_fix_shas([comment]), set())
+
+    def test_comment_without_trust_flag_counts(self):
+        comment = {"body": d.make_marker(
+            {"kind": "dependabot-fix-result", "commits": True, "pushed": ["a"]})}
+        self.assertEqual(d.trusted_fix_shas([comment]), {"a"})
+
+    def test_commits_false_marker_is_ignored(self):
+        self.assertEqual(d.trusted_fix_shas([self.marker(commits=False, pushed=["a"])]), set())
+        self.assertEqual(d.trusted_fix_shas([self.marker(pushed=["a"])]), set())
+
+    def test_other_marker_kinds_are_ignored(self):
+        comment = self.marker(kind="dependabot-fix", commits=True, pushed=["a"])
+        self.assertEqual(d.trusted_fix_shas([comment]), set())
+
+    def test_malformed_marker_data_is_ignored(self):
+        comments = [
+            {"body": f"<!-- {d.MARKER} {{not json}} -->", "_trusted": True},
+            self.marker(commits=True, pushed="a"),
+            self.marker(commits=True, pushed=None),
+            self.marker(commits=True),
+            self.marker(commits=True, pushed=["a", 7, None, "", "b"]),
+        ]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_fix_result_sha_is_trusted_by_untrusted_commits(self):
+        comments = [self.marker(commits=True, pushed=["fix"])]
+        commits = [self.commit("ok"),
+                   self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS,
+                                             d.trusted_fix_shas(comments)), [])
+
+    def test_untrusted_fix_result_does_not_vouch_for_a_commit(self):
+        comment = self.marker(commits=True, pushed=["fix"])
+        comment["_trusted"] = False
+        commits = [self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS,
+                                             d.trusted_fix_shas([comment])), ["fix"])
 
 
 class Labels(unittest.TestCase):

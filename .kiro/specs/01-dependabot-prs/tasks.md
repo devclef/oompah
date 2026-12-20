@@ -141,7 +141,7 @@
     - New tests: `Spec` and `Counting` classes in `tests/test_dependabot.py`.
   - _Requirements: R2.5, R6.3, R7.4, R9.4, R9.5, R11.5_
 
-- [ ] 11. Count pull request runs and run bump fixes after tickets
+- [x] 11. Count pull request runs and run bump fixes after tickets
   - Agent: `dev` · Depends on: 3
   - Scope: `oompah_dispatch.py`, `tests/test_dispatch.py`
   - Design: "R10 Run limits and fairness"

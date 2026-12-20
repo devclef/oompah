@@ -217,5 +217,29 @@ class Explain(unittest.TestCase):
                 self.assertTrue(text.startswith(policy + "\n"), text)
 
 
+class Labels(unittest.TestCase):
+    def test_label_constants(self):
+        self.assertEqual(d.L_DEP_AUTO, "dependabot:auto")
+        self.assertEqual(d.L_DEP_SKIP, "dependabot:skip")
+
+    def test_on_applies_unless_skipped(self):
+        self.assertTrue(d.mode_applies("on", set()))
+        self.assertTrue(d.mode_applies("on", {d.L_DEP_AUTO}))
+        self.assertFalse(d.mode_applies("on", {d.L_DEP_SKIP}))
+        self.assertFalse(d.mode_applies("on", {d.L_DEP_AUTO, d.L_DEP_SKIP}))
+
+    def test_opt_in_needs_auto_and_no_skip(self):
+        self.assertFalse(d.mode_applies("opt-in", set()))
+        self.assertTrue(d.mode_applies("opt-in", {d.L_DEP_AUTO}))
+        self.assertFalse(d.mode_applies("opt-in", {d.L_DEP_SKIP}))
+        self.assertFalse(d.mode_applies("opt-in", {d.L_DEP_AUTO, d.L_DEP_SKIP}))
+
+    def test_off_and_unknown_modes_never_apply(self):
+        for mode in ("off", "maybe", "", "ON"):
+            for labels in (set(), {d.L_DEP_AUTO}, {d.L_DEP_SKIP}, {d.L_DEP_AUTO, d.L_DEP_SKIP}):
+                with self.subTest(mode=mode, labels=labels):
+                    self.assertFalse(d.mode_applies(mode, labels))
+
+
 if __name__ == "__main__":
     unittest.main()

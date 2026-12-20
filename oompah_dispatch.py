@@ -123,6 +123,18 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
 L_RELEASE = "release"
+L_DEP_AUTO, L_DEP_SKIP = "dependabot:auto", "dependabot:skip"
+
+
+def mode_applies(mode: str, labels: set[str]) -> bool:
+    """True when a dependabot mode covers a PR with these labels; unknown modes count as off."""
+    if mode == "on":
+        return L_DEP_SKIP not in labels
+    if mode == "opt-in":
+        return L_DEP_AUTO in labels and L_DEP_SKIP not in labels
+    return False
+
+
 RELEASE_BUMPS = ("patch", "minor", "major")      # release:<bump> labels
 RELEASE_WORKFLOW = "Release"
 RELEASE_KEYS = ("allowed", "version_file", "version_pattern", "tag_format", "auto_after_merge", "rollout")

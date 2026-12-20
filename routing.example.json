@@ -64,7 +64,15 @@
   },
   "projects": {
     "your-org/your-repo": {
-      "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`"
+      "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`",
+      "release": {
+        "allowed": false,
+        "version_file": "pkg/version.py",
+        "version_pattern": "^__version__ = \"(\\d+\\.\\d+\\.\\d+)\"$",
+        "tag_format": "v{version}",
+        "auto_after_merge": false,
+        "rollout": false
+      }
     }
   }
 }

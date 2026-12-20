@@ -994,6 +994,17 @@ class ReleaseRouting(unittest.TestCase):
         d.check_routing(self.routing({"allowed": True, "rollout": True}, repo="me/fork", pin_repo="me/fork"))
         d.check_routing(self.routing({"rollout": False}))
 
+    def test_example_release_block_is_valid_and_off(self):
+        example = json.loads(json.dumps(ROUTING))
+        blocks = {repo: p["release"] for repo, p in example["projects"].items() if "release" in p}
+        self.assertTrue(blocks, "routing.example.json shows no release block")
+        d.check_routing(example)
+        for repo, block in blocks.items():
+            with self.subTest(repo=repo):
+                self.assertLessEqual(set(block), set(d.RELEASE_KEYS))
+                self.assertIs(block["allowed"], False)
+                self.assertIsNone(d.release_config(example, repo))
+
 
 if __name__ == "__main__":
     unittest.main()

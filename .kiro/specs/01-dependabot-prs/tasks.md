@@ -22,7 +22,7 @@
   assertions in `tests/test_dispatch.py` and `tests/test_routing.py` stay as
   they are; only their GitHub doubles may gain fields.
 
-- [ ] 1. Add dependabot routing keys and their check_routing validation
+- [x] 1. Add dependabot routing keys and their check_routing validation
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `routing.example.json`, `tests/test_dependabot.py`
   - Design: "R1 Off unless routing.json turns it on", "R12 check_routing and explain"
@@ -45,7 +45,7 @@
     - New tests: `Explain` class in `tests/test_dependabot.py`.
   - _Requirements: R12.3_
 
-- [ ] 3. Adopt a pull request only when the dispatcher opened it
+- [x] 3. Adopt a pull request only when the dispatcher opened it
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_own_pr.py`, `tests/test_dispatch.py`, `tests/test_routing.py`
   - Design: "R2 Allowed authors, from the API only" (`open_pulls`, `Tick.pull` only), "R3 No adoption by \"Closes #n\""

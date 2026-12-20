@@ -72,6 +72,11 @@
         "tag_format": "v{version}",
         "auto_after_merge": false,
         "rollout": false
+      },
+      "dependabot": {
+        "merge": "opt-in",
+        "fix": "opt-in",
+        "major": false
       }
     }
   }

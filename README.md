@@ -131,16 +131,31 @@ Issues RW, Actions RW, Checks R, Metadata R).
 
 ## Add a project
 
-The project needs: `.github/agents.json` (paths per role), `.kiro/agents/<role>.json`
-for each role plus `qa` (and `spec-author` if it uses specs), `scripts/check.sh`,
-the `CI OK` and `policy` checks, and the status labels. Then:
-
-1. Add it under `projects` in `routing.json`. Useful keys: `name`,
+1. In a clone of the project: `python3 tools/project.py init <project dir>`.
+   It writes what is missing and keeps what is there:
+   - `.github/agents.json`: the paths each role may change. Edit it first.
+     `shell` lists the commands roles may run, `owner_only` extra paths no
+     role may touch.
+   - `.kiro/agents/prompts/`: `common.md`, `qa.md` and one file per role.
+   - `scripts/check.sh`: the checks a step must pass. Write the project's own.
+   - `.github/workflows/pr-policy.yml`: the `policy` check. It runs
+     `tools/pr_policy.py` from this repo against the project's `agents.json`
+     as it is on the PR's base.
+2. `python3 tools/project.py agents <project dir>` writes
+   `.kiro/agents/<role>.json`. Run it again after any change to `agents.json`
+   or a prompt; `--check` fails when they are stale.
+3. The project's CI needs one check that is green only when everything passed,
+   named `CI OK` (or name yours in `required_checks`), in a workflow named
+   `CI` (or `ci_workflow`).
+4. Add it under `projects` in `routing.json`. Useful keys: `name`,
    `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `enabled`.
-2. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
-3. Give the token access to it, then run `install-agents` on each Crew.
+5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
+6. Give the token access to it, then run `install-agents` on each Crew.
 
 Agents are installed as `<project>-<role>` so projects don't collide on a Crew.
+Every Crew runs one check command for all projects
+(`taskrunner.test_command`), so each project keeps it at `scripts/check.sh`,
+and the Crew's image needs the tools that script calls.
 
 ## Add a harness
 

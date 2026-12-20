@@ -14,7 +14,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Routing file is valid
-        run: python3 oompah_dispatch.py check routing.example.json
-      - name: Tests
-        run: python3 -m unittest discover -s tests -q
+      - name: Checks
+        run: bash scripts/check.sh

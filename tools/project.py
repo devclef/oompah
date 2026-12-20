@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Set a project up for the loop and keep its agent files current.
+
+    python3 tools/project.py init <project dir> [--name NAME] [--guide FILE]
+        Write what is missing: .github/agents.json, the pr-policy workflow,
+        the common and qa prompts, a prompt stub per role, scripts/check.sh.
+        Existing files are left alone. Then edit agents.json and the prompts.
+
+    python3 tools/project.py agents <project dir>           # write .kiro/agents/<role>.json
+    python3 tools/project.py agents <project dir> --check   # fail when they are stale
+
+.kiro/agents/<role>.json is generated from .github/agents.json (paths per
+role) and .kiro/agents/prompts/ (<role>.md + common.md, inlined, because some
+harnesses do not read `file://` resources). The dispatcher's `install-agents`
+copies them to each Crew under the name <project>-<role>.
+
+agents.json keys read here, besides `roles` and `shared`:
+  descriptions  {role: one line}; a default is used when missing
+  shell         commands every role may run, e.g. ["cargo *", "npm *"]
+  owner_only    extra paths no role may change
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
+OWNER_ONLY = [".kiro/**", ".github/**", "scripts/check.sh", "CLAUDE.md", "AGENTS.md"]
+GIT_SHELL = [
+    "git status*", "git diff*", "git log*", "git show*", "git add *", "git commit *",
+    "git merge*", "git rev-parse*", "git ls-files*", "ls*", "mkdir *", "pwd",
+]
+DENY_SHELL = [
+    "git push*", "git remote*", "git config*", "git reset*", "git checkout main*",
+    "gh *", "sudo *", "kubectl *", "env", "printenv*", "*github.com*", "*api.github*",
+    "cd *", "*&& cd *", "*; cd *", "pushd *", "npm -g*", "npm * -g*",
+    "npm *--global*", "cargo install*", "pip install*", "*~/*", "*$HOME*", "*/home/*",
+]
+
+
+def prompt_text(root: Path, role: str) -> str:
+    prompts = root / ".kiro" / "agents" / "prompts"
+    return (prompts / f"{role}.md").read_text().rstrip() + "\n\n" + (prompts / "common.md").read_text()
+
+
+def build(root: Path, role: str, ownership: dict) -> dict:
+    shell = list(ownership.get("shell") or []) + GIT_SHELL
+    if role == "qa":
+        write = [".qa/**"]
+        shell = [s for s in shell if not s.startswith(("git add", "git commit"))]
+        shell += ["git add .qa*", "git commit *", "git fetch origin*", "git merge-base*"]
+        description = "Independent reviewer: checks a PR against its ticket, writes .qa/verdict.json."
+    else:
+        write = sorted(set(ownership["roles"][role] + list(ownership.get("shared") or [])))
+        description = f"Works `agent:{role}` tickets inside its own paths."
+    description = (ownership.get("descriptions") or {}).get(role) or description
+    deny = OWNER_ONLY + list(ownership.get("owner_only") or [])
+    # A deny rule beats an allow rule, so a role that agents.json gives a path
+    # under an owner-only folder is denied that folder's other usual contents
+    # by name instead of the whole folder.
+    if role != "qa" and any(p.startswith(".kiro/") for p in ownership["roles"][role]):
+        deny = [p for p in deny if p != ".kiro/**"] + [".kiro/agents/**"]
+    return {
+        "name": role,
+        "description": description,
+        "prompt": prompt_text(root, role),
+        "tools": ["fs_read", "fs_write", "execute_bash", "grep", "glob"],
+        "allowedTools": ["fs_read", "grep", "glob"],
+        "hooks": {},
+        "permissions": {"rules": [
+            {"capability": "fs_read", "effect": "allow"},
+            {"capability": "fs_write", "match": write, "effect": "allow"},
+            {"capability": "fs_write", "match": deny, "effect": "deny"},
+            {"capability": "shell", "match": shell, "effect": "allow"},
+            {"capability": "shell", "match": DENY_SHELL, "effect": "deny"},
+        ]},
+    }
+
+
+def render(root: Path, role: str, ownership: dict) -> str:
+    return json.dumps(build(root, role, ownership), indent=2) + "\n"
+
+
+def agents(root: Path, check: bool) -> int:
+    ownership = json.loads((root / ".github" / "agents.json").read_text())
+    stale = []
+    for role in [*ownership["roles"], "qa"]:
+        path = root / ".kiro" / "agents" / f"{role}.json"
+        text = render(root, role, ownership)
+        if check:
+            if not path.exists() or path.read_text() != text:
+                stale.append(str(path.relative_to(root)))
+        else:
+            path.write_text(text)
+    if stale:
+        print("Agent files out of date; run tools/project.py agents:", *stale, sep="\n  ")
+        return 1
+    return 0
+
+
+def init(root: Path, name: str, guide: str) -> int:
+    def fill(text: str) -> str:
+        return text.replace("{{project}}", name).replace("{{guide}}", guide)
+
+    def put(rel: str, text: str, mode: int = 0o644) -> None:
+        path = root / rel
+        if path.exists():
+            print(f"kept     {rel}")
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(mode)
+        print(f"wrote    {rel}")
+
+    put(".github/agents.json", fill((TEMPLATES / "agents.json").read_text()))
+    put(".github/workflows/pr-policy.yml", (TEMPLATES / "pr-policy.yml").read_text())
+    put("scripts/check.sh", fill((TEMPLATES / "check.sh").read_text()), 0o755)
+    for prompt in ("common.md", "qa.md"):
+        put(f".kiro/agents/prompts/{prompt}", fill((TEMPLATES / "prompts" / prompt).read_text()))
+    ownership = json.loads((root / ".github" / "agents.json").read_text())
+    for role, paths in ownership["roles"].items():
+        put(f".kiro/agents/prompts/{role}.md", fill((TEMPLATES / "prompts" / "role.md").read_text())
+            .replace("{{role}}", role).replace("{{paths}}", ", ".join(f"`{p}`" for p in paths)))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[0] not in ("init", "agents"):
+        print(__doc__)
+        return 2
+    root = Path(argv[1]).resolve()
+    if argv[0] == "agents":
+        return agents(root, "--check" in argv)
+    opt = dict(zip(argv[2::2], argv[3::2]))
+    return init(root, opt.get("--name") or root.name, opt.get("--guide") or "CLAUDE.md")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

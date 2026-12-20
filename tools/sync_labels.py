@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Create the labels a project needs for routing, from routing.json.
+"""Create the labels a project needs, from routing.json and the project's roles.
 
     python3 tools/sync_labels.py owner/repo path/to/routing.json   # needs the gh CLI, signed in
     python3 tools/sync_labels.py owner/repo path/to/routing.json --dry-run
 
-One label per harness for each of harness:, reviewer:, escalate: and fallback:,
-plus the three approval modes and the two `none` labels. Existing labels are
-updated, never removed.
+The loop's own labels (status:*, needs-qa, owner), one agent:<role> label per
+role in the project's .github/agents.json on its default branch, one label per
+harness for each of harness:, reviewer:, escalate: and fallback:, plus the
+three approval modes and the two `none` labels. Existing labels are updated,
+never removed.
 """
 from __future__ import annotations
 
@@ -17,8 +19,31 @@ from pathlib import Path
 
 
 
-def labels(routing: dict) -> list[tuple[str, str, str]]:
-    out = []
+LOOP = [
+    ("status:ready", "0e8a16", "Ready to be claimed once dependencies are closed"),
+    ("status:in-progress", "fbca04", "Claimed; a Task Runner run is working on it"),
+    ("status:in-review", "1d76db", "PR open, waiting for CI and QA"),
+    ("status:blocked", "b60205", "Needs a human: run failed or retries exhausted"),
+    ("needs-qa", "d93f0b", "PR waiting for QA review"),
+    ("status:qa-running", "c5def5", "QA agent is reviewing this PR"),
+    ("status:changes-requested", "e99695", "QA or CI failed; a fix run is working on it"),
+    ("status:qa-passed", "0e8a16", "QA approved; merges when the required checks are green"),
+    ("owner", "000000", "Owner change; exempt from agent path policy"),
+]
+
+
+def project_roles(repo: str) -> list[str]:
+    """Role names from the project's .github/agents.json; none when it has no file yet."""
+    got = subprocess.run(["gh", "api", f"repos/{repo}/contents/.github/agents.json",
+                          "-H", "Accept: application/vnd.github.raw"], capture_output=True, text=True)
+    if got.returncode != 0:
+        return []
+    return list(json.loads(got.stdout).get("roles") or {})
+
+
+def labels(routing: dict, roles: list[str] | tuple[str, ...] = ()) -> list[tuple[str, str, str]]:
+    out = list(LOOP) if roles else []
+    out += [(f"agent:{r}", "5319e7", f"Worked by the {r} agent") for r in roles]
     for name in routing["harnesses"]:
         out += [
             (f"harness:{name}", "1d76db", f"Route this ticket's work to the {name} harness"),
@@ -42,7 +67,10 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     repo, dry = args[0], "--dry-run" in argv
-    for name, color, description in labels(json.loads(Path(args[1]).read_text())):
+    roles = project_roles(repo)
+    if not roles:
+        print(f"{repo} has no .github/agents.json on its default branch: routing labels only")
+    for name, color, description in labels(json.loads(Path(args[1]).read_text()), roles):
         cmd = ["gh", "label", "create", name, "--repo", repo, "--color", color,
                "--description", description, "--force"]
         print(" ".join(cmd[:4]), "->", repo)

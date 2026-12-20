@@ -1,0 +1,27 @@
+{
+  "_comment": "Path ownership per role agent, read by the pr-policy check, the dispatcher and tools/project.py in devclef/oompah. Paths no role owns are owner-only: an agent PR that touches them fails the policy check.",
+  "shared": [
+    "README.md"
+  ],
+  "roles": {
+    "dev": [
+      "oompah_dispatch.py",
+      "tests/**",
+      "tools/**",
+      "templates/**",
+      "routing.example.json"
+    ]
+  },
+  "descriptions": {
+    "dev": "oompah engineer: the dispatcher (Python, standard library only), its tools and tests.",
+    "qa": "oompah independent reviewer: checks a PR against its ticket and README.md, writes .qa/verdict.json."
+  },
+  "shell": [
+    "python3 *"
+  ],
+  "owner_only": [
+    "tools/pr_policy.py"
+  ],
+  "exclude_from_size": [],
+  "max_changed_lines": 1500
+}

@@ -2302,6 +2302,8 @@ class Tick:
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
+        if full["head"]["ref"].startswith(("release/", "oompah/rollout-")):
+            return  # a human merges the bump and rollout PRs, never the dispatcher
         if self.own_ticket_issue(pr) is None:
             return  # never merge a PR the dispatcher did not open for a ticket
         marker = latest_marker(self.gh.comments(pr["number"]), "qa")
@@ -2438,7 +2440,9 @@ class Tick:
         the bump commit and the bump PR, each made only when not there yet, then
         one comment with the `release` marker."""
         n = issue["number"]
-        if all_markers(self.gh.comments(n), "release"):
+        planned = all_markers(self.gh.comments(n), "release")
+        if planned:
+            self._watch_bump_pr(issue, planned[-1])
             return None
         names = label_names(issue)
         main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
@@ -2456,6 +2460,37 @@ class Tick:
             return None
         self._open_bump_pr(issue, rel, main_sha, current, version, tag)
         return None
+
+    def _watch_bump_pr(self, issue: dict, marker: dict) -> None:
+        """Watch the bump PR the `release` marker names (design R3.4, R3.5). On green
+        required checks, one "ready" comment on the bump PR per head commit; on a
+        failure, one comment on the request per head commit naming only the failed
+        checks, no block. Pending waits. The per-sha markers stop a second notice.
+        Closed unmerged blocks the request (R3.6); release() then skips it."""
+        n, pr = issue["number"], marker["pr"]
+        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr}"))
+        if full.get("state") != "open":
+            if not full.get("merged"):
+                self.block(n, f"Bump PR #{pr} was closed without merging.", label_names(issue))
+            # Merged: the tag step (R4) hooks in here.
+            return
+        sha = full["head"]["sha"]
+        state = self.gh.ci_state(sha)
+        if state == "success":
+            if marker_comments(self.gh.comments(pr), "release-ready", sha):
+                return
+            self.gh.comment(pr, f"The required checks are green on {sha[:7]}. "
+                                "Ready for a human to merge.\n\n"
+                                + make_marker({"kind": "release-ready", "sha": sha}))
+            self.notify(f"{NAME} release PR #{pr} is green on {sha[:7]} and ready to merge")
+            self.say(f"#{n}: bump PR #{pr} green on {sha[:7]}")
+        elif state == "failure":
+            if marker_comments(self.gh.comments(n), "release-ci", sha):
+                return
+            failed = ", ".join(c["name"] for c in self.gh.failed_checks(sha)) or "unknown"
+            self.gh.comment(n, f"Bump PR #{pr}: required checks failed on {sha[:7]}: {failed}.\n\n"
+                               + make_marker({"kind": "release-ci", "sha": sha}))
+            self.say(f"#{n}: bump PR #{pr} checks failed on {sha[:7]}")
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

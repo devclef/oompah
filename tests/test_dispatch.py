@@ -492,6 +492,90 @@ class MergeReady(unittest.TestCase):
         self.assertIn("Can't merge: Merge conflict. Needs a rebase or a human.", gh.has("comment", 1)[0][2])
         self.assertEqual(len(notes), 2)
 
+    def rejection_gh(self, again, comments=(), code=409):
+        """A PR whose merge is refused; the GET before and after the refusal can differ."""
+        gh = RecGH(merge_error=f'GitHub PUT /x -> {code}: {{"message": "Merge conflict."}}')
+        real = gh.call
+        replies = [{**again, "state": "open", "merged": False}, again]
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                reply = replies.pop(0) if len(replies) > 1 else replies[0]
+                return {**fake_pr(1), **reply}
+            return real(method, path, body)
+
+        gh.call = call
+        gh.comments_by[1] = list(comments)
+        return gh
+
+    def test_conflicting_merge_rejection_requests_changes_and_posts_feedback(self):
+        for code in (405, 409):
+            with self.subTest(code=code):
+                gh = self.rejection_gh(
+                    {"state": "open", "merged": False, "mergeable": False}, code=code)
+                tick, notes = make_tick(gh)
+                tick.merge_ready([pr_item(1, "status:qa-passed")])
+                self.assertEqual(gh.has("status", 1),
+                                 [("status", 1, "status:changes-requested", ("status:qa-passed",))])
+                comments = gh.has("comment", 1)
+                self.assertEqual(len(comments), 1)
+                self.assertIn("conflicts with main", comments[0][2])
+                feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+                self.assertEqual(feedback, {"kind": "feedback", "source": "conflict", "sha": "sha1"})
+                self.assertEqual(notes, [])
+
+    def test_non_conflicting_409_still_blocks(self):
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": True})
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertIn(("status", 1, "status:blocked", ("status:qa-passed",)), gh.events)
+        self.assertIn("Can't merge: Merge conflict. Needs a rebase or a human.",
+                      gh.has("comment", 1)[0][2])
+        self.assertIsNone(d.latest_marker(
+            [{"body": gh.has("comment", 1)[0][2], "_trusted": True}], "feedback"))
+
+    def test_closed_or_merged_pr_after_rejection_is_left_alone(self):
+        for state, merged in (("closed", False), ("closed", True), ("open", True)):
+            with self.subTest(state=state, merged=merged):
+                gh = self.rejection_gh({"state": state, "merged": merged, "mergeable": False})
+                tick, notes = make_tick(gh)
+                tick.merge_ready([pr_item(1, "status:qa-passed")])
+                self.assertEqual(gh.has("status"), [])
+                self.assertEqual(gh.has("comment"), [])
+                self.assertEqual(notes, [])
+
+    def test_conflict_feedback_is_not_posted_twice_for_the_same_head(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "conflict", "sha": "sha1"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(gh.has("comment"), [])
+        self.assertIn(("status", 1, "status:changes-requested", ("status:qa-passed",)), gh.events)
+
+    def test_other_feedback_for_the_same_head_does_not_hide_a_conflict(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "qa", "sha": "sha1"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+        self.assertEqual(feedback["source"], "conflict")
+
+    def test_conflict_feedback_for_an_old_head_does_not_hide_a_new_one(self):
+        marker = {"body": d.make_marker({"kind": "feedback", "source": "conflict", "sha": "old"}),
+                  "_trusted": True}
+        gh = self.rejection_gh({"state": "open", "merged": False, "mergeable": False}, [marker])
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")["sha"],
+                         "sha1")
+
     def test_other_error_blocks_with_reason(self):
         gh = RecGH()
         tick, _ = make_tick(gh)

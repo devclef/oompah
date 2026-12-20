@@ -2212,6 +2212,19 @@ class Tick:
                 again = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}")) or {}
                 if again.get("merged") or again.get("state") == "closed":
                     return  # merged or closed in the meantime; nothing is wrong
+                if again.get("state") == "open" and again.get("mergeable") is False:
+                    n = pr["number"]
+                    sha = again["head"]["sha"]
+                    self.gh.set_status(n, L_CHANGES, L_QA_PASSED)
+                    conflict = any(m.get("source") == "conflict" and m.get("sha") == sha
+                                   for m in all_markers(self.gh.comments(n), "feedback"))
+                    if not conflict:
+                        self.gh.comment(n, "This PR conflicts with main, so GitHub refused the merge. "
+                                           "The branch needs to merge main and resolve the conflicts "
+                                           "before it can merge.\n\n"
+                                        + make_marker({"kind": "feedback", "source": "conflict", "sha": sha}))
+                    self.say(f"PR #{n}: conflicts with main; fix run requested")
+                    return
                 self.block_pr(pr, f"Can't merge: {http_reason(exc)}. Needs a rebase or a human.")
                 return
             raise

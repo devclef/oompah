@@ -1801,6 +1801,32 @@ class RunsPerProject(unittest.TestCase):
         self.run_tick()
         self.assertEqual(self.crew.started, [])
 
+    def test_failed_start_still_holds_its_crew_slot(self):
+        alpha = self.home("devclef/alpha")
+
+        class FailingCrew(FakeCrew):
+            # The run begins (Task Runner lists it), then the start call raises.
+            def start(self, spec, *, agent, workspace, name):
+                task_id = super().start(spec, agent=agent, workspace=workspace, name=name)
+                if Path(workspace).is_relative_to(alpha):
+                    raise RuntimeError(f"gateway dropped the reply for {task_id}")
+                return task_id
+
+        # Crew room for one: alpha's failed start takes it, so beta starts nothing.
+        self.crew = FailingCrew()
+        self.configure(1, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.crew.started, [("issue-1", alpha / "dev")])
+        self.assertEqual(self.ghs["devclef/beta"].has("status"), [])
+        # Crew room for two: alpha's failed start takes one, beta starts exactly one.
+        self.crew = FailingCrew()
+        self.ghs = {repo: RecGH() for repo in self.REPOS}
+        self.configure(2, 1, {"devclef/alpha": [1], "devclef/beta": [2]})
+        self.run_tick()
+        self.assertEqual(self.started_in("devclef/alpha"), ["issue-1"])
+        self.assertEqual(self.started_in("devclef/beta"), ["issue-2"])
+        self.assertEqual(len(self.crew.started), 2)
+
     def test_project_runs_matches_by_workspace_dir(self):
         alpha, beta = self.home("devclef/alpha"), self.home("devclef/beta")
         runs = {

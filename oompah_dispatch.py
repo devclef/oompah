@@ -2956,6 +2956,10 @@ def _explain(argv: list[str]) -> int:
     to = policy["fallback"].get("to") or []
     print("if down: " + (f"after {policy['fallback'].get('after_minutes')} min -> {', '.join(to)}"
                         if to else "wait and tell the owner"))
+    bot = dependabot_settings(cfg, argv[1])
+    print("dependabot: " + (
+        f"merge {bot['merge']}, fix {bot['fix']}, authors {', '.join(bot['authors'])}, "
+        f"major {'yes' if bot['major'] is True else 'no'}" if bot is not None else "off"))
     print("limits:  " + "; ".join(
         f"{name}: max_runs {harness.get('max_runs', 1)}, "
         f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"

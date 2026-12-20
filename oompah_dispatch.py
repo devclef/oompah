@@ -329,6 +329,31 @@ def untrusted_commits(commits: list[dict], authors: list[str], trusted: set[str]
     return out
 
 
+def trusted_fix_shas(comments: list[dict]) -> set[str]:
+    """SHAs pushed by this dispatcher's own fix runs, from trusted
+    `dependabot-fix-result` markers with `commits: true`. A comment whose
+    `_trusted` is false is skipped, as is a marker with malformed `pushed`
+    data, so no one else can vouch for a commit by writing a marker."""
+    out: set[str] = set()
+    for c in comments:
+        if c.get("_trusted") is False:
+            continue
+        for m in _MARKER_RE.finditer(c.get("body") or ""):
+            try:
+                data = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if not isinstance(data, dict) or data.get("kind") != "dependabot-fix-result":
+                continue
+            if data.get("commits") is not True:
+                continue
+            pushed = data.get("pushed")
+            if not isinstance(pushed, list):
+                continue
+            out.update(sha for sha in pushed if isinstance(sha, str) and sha)
+    return out
+
+
 def make_marker(data: dict) -> str:
     return f"<!-- {MARKER} {json.dumps(data, sort_keys=True)} -->"
 

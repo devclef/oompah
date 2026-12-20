@@ -270,10 +270,18 @@ class Author(unittest.TestCase):
 class Commits(unittest.TestCase):
     AUTHORS = ["dependabot[bot]"]
 
+    def setUp(self):
+        d.activate(REPO)
+        self.addCleanup(d.activate, REPO)
+
     def commit(self, sha, login="dependabot[bot]", verified=True):
         return {"sha": sha,
                 "author": {"login": login} if login is not None else None,
                 "commit": {"verification": {"verified": verified}}}
+
+    def marker(self, **data):
+        data.setdefault("kind", "dependabot-fix-result")
+        return {"body": d.make_marker(data), "_trusted": True}
 
     def test_pr_commits_reads_the_pulls_commits_endpoint(self):
         class Pulls:
@@ -322,6 +330,57 @@ class Commits(unittest.TestCase):
                    self.commit("fix", login="someone-else", verified=False)]
         self.assertEqual(d.untrusted_commits(commits, self.AUTHORS, {"fix"}),
                          ["bad", "stranger"])
+
+    def test_trusted_fix_result_pushes_are_trusted(self):
+        comments = [self.marker(commits=True, pushed=["a", "b"])]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_trusted_fix_results_are_unioned(self):
+        comments = [self.marker(commits=True, pushed=["a"]),
+                    self.marker(commits=True, pushed=["b", "a"])]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_untrusted_comment_is_skipped(self):
+        comment = self.marker(commits=True, pushed=["evil"])
+        comment["_trusted"] = False
+        self.assertEqual(d.trusted_fix_shas([comment]), set())
+
+    def test_comment_without_trust_flag_counts(self):
+        comment = {"body": d.make_marker(
+            {"kind": "dependabot-fix-result", "commits": True, "pushed": ["a"]})}
+        self.assertEqual(d.trusted_fix_shas([comment]), {"a"})
+
+    def test_commits_false_marker_is_ignored(self):
+        self.assertEqual(d.trusted_fix_shas([self.marker(commits=False, pushed=["a"])]), set())
+        self.assertEqual(d.trusted_fix_shas([self.marker(pushed=["a"])]), set())
+
+    def test_other_marker_kinds_are_ignored(self):
+        comment = self.marker(kind="dependabot-fix", commits=True, pushed=["a"])
+        self.assertEqual(d.trusted_fix_shas([comment]), set())
+
+    def test_malformed_marker_data_is_ignored(self):
+        comments = [
+            {"body": f"<!-- {d.MARKER} {{not json}} -->", "_trusted": True},
+            self.marker(commits=True, pushed="a"),
+            self.marker(commits=True, pushed=None),
+            self.marker(commits=True),
+            self.marker(commits=True, pushed=["a", 7, None, "", "b"]),
+        ]
+        self.assertEqual(d.trusted_fix_shas(comments), {"a", "b"})
+
+    def test_fix_result_sha_is_trusted_by_untrusted_commits(self):
+        comments = [self.marker(commits=True, pushed=["fix"])]
+        commits = [self.commit("ok"),
+                   self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS,
+                                             d.trusted_fix_shas(comments)), [])
+
+    def test_untrusted_fix_result_does_not_vouch_for_a_commit(self):
+        comment = self.marker(commits=True, pushed=["fix"])
+        comment["_trusted"] = False
+        commits = [self.commit("fix", login="someone-else", verified=False)]
+        self.assertEqual(d.untrusted_commits(commits, self.AUTHORS,
+                                             d.trusted_fix_shas([comment])), ["fix"])
 
 
 class Labels(unittest.TestCase):

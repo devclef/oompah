@@ -916,5 +916,84 @@ class Pin(unittest.TestCase):
         self.assertIn("kiro", d.parse_health([{"body": body, "_trusted": True, "updated_at": "2026-12-20T10:00:00Z"}]))
 
 
+class ReleaseRouting(unittest.TestCase):
+    """A project's `release` block: read by release_config, checked by check_routing."""
+
+    def routing(self, release=None, repo=REPO, pin_repo=None):
+        """A fresh minimal routing dict; `release` (if given) goes under projects.<repo>.release."""
+        project = dict(PROJECT)
+        if release is not None:
+            project["release"] = release
+        out = {"harnesses": {"local": {}, "kiro": {}, "claude": {}}, "defaults": {}, "projects": {repo: project}}
+        if pin_repo:
+            out["oompah"] = {"version": "v0.2.0", "sha256": "a" * 64, "repo": pin_repo}
+        return out
+
+    def refused(self, cfg, prefix):
+        with self.assertRaises(ValueError) as ctx:
+            d.check_routing(cfg)
+        self.assertTrue(str(ctx.exception).startswith(prefix), str(ctx.exception))
+
+    def test_no_release_block_is_off(self):
+        cfg = self.routing()
+        self.assertIsNone(d.release_config(cfg, REPO))
+        self.assertIsNone(d.release_config(cfg, "devclef/unknown"))
+        self.assertIsNone(d.release_config(None, REPO))
+        d.check_routing(cfg)
+
+    def test_allowed_false_is_off(self):
+        self.assertIsNone(d.release_config(self.routing({"allowed": False}), REPO))
+        self.assertIsNone(d.release_config(self.routing({"version_file": "x.py"}), REPO))
+
+    def test_defaults_fill_missing_keys(self):
+        cfg = self.routing({"allowed": True, "version_file": "pkg/version.py"})
+        d.check_routing(cfg)
+        self.assertEqual(d.release_config(cfg, REPO),
+                         {**d.RELEASE_DEFAULTS, "allowed": True, "version_file": "pkg/version.py"})
+
+    def test_check_refuses_release_not_an_object(self):
+        for bad in ("yes", True, ["allowed"]):
+            with self.subTest(bad=bad):
+                self.refused(self.routing(bad), f"projects.{REPO}.release must be an object")
+
+    def test_check_refuses_unknown_key(self):
+        self.refused(self.routing({"allowed": True, "bump": "minor"}), f"projects.{REPO}.release.bump")
+
+    def test_check_refuses_non_bool_flags(self):
+        for key in ("allowed", "auto_after_merge", "rollout"):
+            with self.subTest(key=key):
+                self.refused(self.routing({key: "true"}), f"projects.{REPO}.release.{key}")
+
+    def test_check_refuses_bad_version_file(self):
+        for bad in ("", "/abs", "a/../b", 3):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"version_file": bad}), f"projects.{REPO}.release.version_file")
+
+    def test_check_refuses_bad_pattern(self):
+        for bad in ("(unclosed", r"^\d+$", r"^(\d+)\.(\d+)$", None):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"version_pattern": bad}), f"projects.{REPO}.release.version_pattern")
+
+    def test_check_refuses_tag_format_without_one_version(self):
+        for bad in ("release", "{version}-{version}", "v {version}", 1):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"tag_format": bad}), f"projects.{REPO}.release.tag_format")
+        d.check_routing(self.routing({"tag_format": "release/{version}"}))
+
+    def test_check_refuses_rollout_with_other_tag_format(self):
+        self.refused(self.routing({"rollout": True, "tag_format": "release-{version}"}, repo=d.DEFAULT_RELEASE_REPO),
+                     f"projects.{d.DEFAULT_RELEASE_REPO}.release.rollout")
+
+    def test_check_refuses_rollout_outside_the_oompah_repo(self):
+        self.refused(self.routing({"rollout": True}), f"projects.{REPO}.release.rollout")
+        self.refused(self.routing({"rollout": True}, repo=d.DEFAULT_RELEASE_REPO, pin_repo="me/fork"),
+                     f"projects.{d.DEFAULT_RELEASE_REPO}.release.rollout")
+
+    def test_check_accepts_rollout_on_the_oompah_repo(self):
+        d.check_routing(self.routing({"allowed": True, "rollout": True}, repo=d.DEFAULT_RELEASE_REPO))
+        d.check_routing(self.routing({"allowed": True, "rollout": True}, repo="me/fork", pin_repo="me/fork"))
+        d.check_routing(self.routing({"rollout": False}))
+
+
 if __name__ == "__main__":
     unittest.main()

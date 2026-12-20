@@ -1648,14 +1648,11 @@ class Tick:
         return agent_name(role, model if model and model != own else None)
 
     def pr_policy(self, pr: dict) -> dict:
-        n = closes_issue(pr.get("body"))
-        if n is not None and n not in self.issue_map:
-            # Not among the open issues (closed by hand, say): its labels still decide.
-            try:
-                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
-            except RuntimeError:
-                self.issue_map[n] = {}
-        return self.policy(self.issue_map.get(n if n is not None else -1) or None, pr)
+        """The policy for a PR. The issue's labels count only when the dispatcher opened
+        the PR for it (own_ticket_issue fetches a closed issue's labels too); any other
+        PR is routed by its own labels."""
+        n = self.own_ticket_issue(pr)
+        return self.policy((self.issue_map.get(n) or None) if n is not None else None, pr)
 
     def takes(self, harness: str, policy: dict) -> bool:
         """True when this Crew is the one that handles work routed to `harness` now."""
@@ -1710,9 +1707,9 @@ class Tick:
         self.say(f"#{number}: blocked")
 
     def block_pr(self, pr: dict, reason: str) -> None:
-        """Block a PR and the issue it closes."""
+        """Block a PR and, when the dispatcher opened it for an issue, that issue."""
         self.block(pr["number"], reason, label_names(pr))
-        issue_n = closes_issue(pr.get("body"))
+        issue_n = self.own_ticket_issue(pr)
         if issue_n is not None:
             self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
 
@@ -1784,7 +1781,7 @@ class Tick:
                 self.notify(f"{NAME} #{n} blocked: run {detail}")
                 continue
             branch = branch_for(n, role)
-            pr = next((p for p in prs if closes_issue(p.get("body")) == n), None)
+            pr = next((p for p in prs if self.own_ticket_issue(p) == n), None)
             local = f"kirocrew/task/{base_task_id(marker['task_id'])}"
             notes = self._branch_notes(local)
             notes_new = pr is not None and notes != self._body_notes(pr)
@@ -1881,7 +1878,7 @@ class Tick:
         """Put the item back where its run started from, without counting the run:
         a dev run to status:ready, a fix run to changes-requested."""
         n = issue["number"]
-        pr = next((p for p in prs if closes_issue(p.get("body")) == n), None)
+        pr = next((p for p in prs if self.own_ticket_issue(p) == n), None)
         if marker.get("fix") and pr is not None:
             self.gh.comment(n, body + "\n" + make_marker(
                 {"kind": "dev-result", "task_id": marker["task_id"], "commits": False}))
@@ -2018,6 +2015,8 @@ class Tick:
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
+        if self.own_ticket_issue(pr) is None:
+            return  # never merge a PR the dispatcher did not open for a ticket
         marker = latest_marker(self.gh.comments(pr["number"]), "qa")
         if marker and marker.get("sha") != full["head"]["sha"]:
             # New commits after QA: review again.
@@ -2064,7 +2063,7 @@ class Tick:
     def close_human_merged(self, issues: list[dict], prs: list[dict]) -> None:
         """Human-merge mode: an issue still in review whose PR a human merged is closed
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""
-        open_closers = {closes_issue(p.get("body")) for p in prs}
+        open_closers = {self.own_ticket_issue(p) for p in prs} - {None}
         waiting = {i["number"] for i in issues
                    if L_REVIEW in label_names(i) and i["number"] not in open_closers}
         if not waiting:
@@ -2075,7 +2074,7 @@ class Tick:
             self.transient("closed PRs", exc)
             return
         for pr in closed or []:
-            if pr.get("merged_at") and closes_issue(pr.get("body")) in waiting:
+            if pr.get("merged_at") and self.own_ticket_issue(pr) in waiting:
                 try:
                     self._close_merged_issue(pr)
                 except RuntimeError as exc:
@@ -2084,8 +2083,9 @@ class Tick:
     def _close_merged_issue(self, pr: dict) -> None:
         """Close the issue a merged PR names with "Closes #n". GitHub's own auto-close
         sometimes never fires, which leaves the issue open in status:in-review and holds
-        back every ticket that depends on it. Closed as completed, so spec_sync ticks it."""
-        n = closes_issue(pr.get("body"))
+        back every ticket that depends on it. Closed as completed, so spec_sync ticks it.
+        Only a PR the dispatcher opened for the issue closes it."""
+        n = self.own_ticket_issue(pr)
         if n is None:
             return
         issue = self.gh.call("GET", self.gh.r(f"/issues/{n}"))
@@ -2159,7 +2159,7 @@ class Tick:
                           "Needs a human. The failing log is in the CI feedback above.")
 
     def _start_qa_one(self, pr: dict, policy: dict | None = None) -> bool:
-        issue_n = closes_issue(pr.get("body"))
+        issue_n = self.own_ticket_issue(pr)
         if issue_n is None:
             return False
         full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
@@ -2222,7 +2222,9 @@ class Tick:
         for pr in prs:
             if L_CHANGES not in label_names(pr):
                 continue
-            issue_n = closes_issue(pr.get("body"))
+            issue_n = self.own_ticket_issue(pr)
+            if issue_n is None:
+                continue  # not a PR the dispatcher opened for a ticket
             issue = next((i for i in issues if i["number"] == issue_n), None)
             role = issue_role(issue) if issue else None
             if not issue or not role:

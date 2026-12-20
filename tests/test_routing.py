@@ -46,6 +46,7 @@ class Base(unittest.TestCase):
     def tick(self, gh, me, routing=None, health=None):
         tick, notes = make_tick(gh)
         tick.me, tick.cfg, tick.health = me, routing or cfg(), health or {}
+        tick.issue_map = {i["number"]: i for i in gh.issue_list}  # as run() sets it
         self.notes = notes
         return tick
 
@@ -552,10 +553,12 @@ class Review(Base):
         routing = cfg(roles={"spec-author": {"harness": "kiro", "review": False}})
         d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
-        local = self.tick(RecGH(), "local", routing)
+        local_gh, kiro_gh = RecGH(), RecGH()
+        local_gh.pr_role = kiro_gh.pr_role = "spec-author"  # issue #101 is a spec-author ticket
+        local = self.tick(local_gh, "local", routing)
         local.start_qa(prs, [])
         self.assertEqual([e for e in local.gh.events if e[0] != "GET"], [])
-        kiro = self.tick(RecGH(), "kiro", routing)
+        kiro = self.tick(kiro_gh, "kiro", routing)
         kiro.start_qa(prs, [])
         self.assertTrue(kiro.gh.has("status", 1))
 

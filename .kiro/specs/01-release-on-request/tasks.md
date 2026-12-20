@@ -101,7 +101,7 @@
     - Tests added in `tests/test_release.py` with a recording double: `test_release_off_makes_no_call`, `test_request_by_another_account_is_ignored_once`, `test_only_the_routed_crew_works_the_request`, `test_the_oldest_request_is_worked_and_others_wait_once`, `test_claim_skips_release_requests_when_on`.
   - _Requirements: R1.2, R2.1, R2.5, R2.6, R2.7_
 
-- [ ] 8. Open the bump PR for an accepted request
+- [x] 8. Open the bump PR for an accepted request
   - Agent: `dev` · Depends on: 7
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 A release request" > "Accepting the request"; "R3 The version bump as a pull request" > "GitHub calls, in order"

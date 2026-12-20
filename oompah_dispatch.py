@@ -2308,9 +2308,28 @@ class Tick:
                        label_names(issue))
 
     def _release_one(self, issue: dict, rel: dict, prs: list[dict]) -> None:
-        """Work the oldest release request: work out the version, open the bump PR,
-        watch it and tag the merge. A stub for now: it does nothing, so no run,
-        branch, PR or tag starts from a release request yet."""
+        """Work the oldest release request. Before the `release` marker exists, plan
+        it: read the version file on main's head commit, work out the new version
+        from the labels and title (the body is never read, nothing is run) and
+        refuse with one comment plus status:blocked when the file, the request or
+        an existing tag says no. Opening the bump PR comes later."""
+        n = issue["number"]
+        if all_markers(self.gh.comments(n), "release"):
+            return None
+        names = label_names(issue)
+        main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
+        path = urllib.parse.quote(rel["version_file"])
+        text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={main_sha}")).decode()
+        current, reason = read_version(text, rel["version_pattern"])
+        if reason is None:
+            version, reason = plan_release(current, names, issue.get("title") or "")
+        if reason is not None:
+            self.block(n, f"Release refused: {reason}", names)
+            return None
+        tag = release_tag(rel["tag_format"], version)
+        if self.gh.ref(f"tags/{tag}") is not None:
+            self.block(n, f"Release refused: Tag {tag} already exists.", names)
+            return None
         return None
 
     def _close_merged_issue(self, pr: dict) -> None:

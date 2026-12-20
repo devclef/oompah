@@ -9,6 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import oompah_dispatch as d  # noqa: E402
 
+# RecGH, FakeCrew and make_tick. Imported at load time, by the name `unittest
+# discover -s tests` gives it: a later import could pick up the stand-in module
+# test_loader puts in sys.modules["oompah_dispatch"].
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_dispatch as td  # noqa: E402
+
 PATTERN = r'^__version__ = "([^"]+)"'
 
 
@@ -169,6 +175,144 @@ class RolloutRouting(unittest.TestCase):
         not_object = json.dumps({"oompah": "v0.1.0", "projects": {}}, indent=2)
         with self.assertRaises(ValueError):
             d.rollout_routing(not_object, "v0.2.0", "b" * 64)
+
+
+REPO = "devclef/relapp"
+PROJECT = {"name": "relapp", "marker": "relapp-dispatch", "role_names": ["dev"]}
+
+
+def rel_issue(n, *labels, login="bot"):
+    return {"number": n, "title": f"Release {n}", "body": "",
+            "labels": [{"name": lbl} for lbl in labels], "user": {"login": login}}
+
+
+def routing(allowed=True, harness=None):
+    project = {"release": {"allowed": True}} if allowed else {}
+    if harness:
+        project["harness"] = harness
+    return {"harnesses": {"local": {}, "other": {}}, "projects": {REPO: project}}
+
+
+class TickRelease(unittest.TestCase):
+    """Tick.release queues the open release requests; claim leaves them alone."""
+
+    def setUp(self):
+        from unittest import mock
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+
+        class LogGH(td.RecGH):
+            """RecGH that also logs reads, and keeps posted comments so a
+            second tick sees the markers the first one wrote."""
+
+            def login(self):
+                self.events.append(("login",))
+                return "bot"
+
+            def comments(self, n):
+                self.events.append(("comments", n))
+                return list(self.comments_by.get(n, []))
+
+            def comment(self, n, body):
+                super().comment(n, body)
+                self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+        self.gh = LogGH()
+        self.tick, _ = td.make_tick(self.gh)
+        self.tick.me = "local"
+        self.worked = []
+        patcher = mock.patch.object(d.Tick, "_release_one",
+                                    lambda tick, issue, rel, prs: self.worked.append(issue["number"]))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def comments_of(self, kind):
+        return [e for e in self.gh.events if e[0] == "comment" and f'"kind": "{kind}"' in e[2]]
+
+    def writes(self):
+        return [e for e in self.gh.events if e[0] not in ("login", "comments")]
+
+    def test_release_off_makes_no_call(self):
+        from unittest import mock
+        self.tick.cfg = routing(allowed=False)
+        self.tick.release([rel_issue(1, "release"), rel_issue(2, "release", login="someone")], [])
+        self.assertEqual(self.gh.events, [])
+        self.assertEqual(self.worked, [])
+
+        # run() calls release right after close_human_merged.
+        order = []
+        tick, _ = td.make_tick(self.gh)
+        tick.crew = td.FakeCrew()
+        tick.standing_down = True  # stop after release: no run starts
+        steps = ("finish_dev_runs", "finish_qa_runs", "merge_ready", "close_human_merged", "release")
+        patches = [mock.patch.object(d, "ensure_clone", lambda *a: None),
+                   mock.patch.object(d, "global_agents_warning", lambda *a: None)]
+        patches += [mock.patch.object(tick, s, lambda *a, s=s: order.append(s)) for s in steps]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        tick.run()
+        self.assertEqual(order, list(steps))
+
+    def test_request_by_another_account_is_ignored_once(self):
+        self.tick.cfg = routing()
+        issues = [rel_issue(5, "release", login="someone")]
+        self.tick.release(issues, [])
+        self.tick.release(issues, [])
+        ignored = self.comments_of("release-ignored")
+        self.assertEqual(len(ignored), 1)
+        self.assertEqual(ignored[0][1], 5)
+        self.assertEqual(self.writes(), ignored)  # no label, no other call
+        self.assertEqual(self.worked, [])
+
+    def test_only_the_routed_crew_works_the_request(self):
+        self.tick.cfg = routing(harness="other")
+        issues = [rel_issue(3, "release"), rel_issue(4, "release", login="someone")]
+        self.tick.release(issues, [])
+        self.assertEqual(self.gh.events, [])
+        self.assertEqual(self.worked, [])
+
+        self.tick.me = "other"
+        self.tick.release(issues, [])
+        self.assertEqual(self.worked, [3])
+        self.assertEqual(len(self.comments_of("release-ignored")), 1)
+
+    def test_the_oldest_request_is_worked_and_others_wait_once(self):
+        self.tick.cfg = routing()
+        issues = [rel_issue(9, "release"), rel_issue(7, "release"), rel_issue(8, "release")]
+        self.tick.release(issues, [])
+        self.tick.release(issues, [])
+        self.assertEqual(self.worked, [7, 7])
+        waits = self.comments_of("release-wait")
+        self.assertEqual(sorted(e[1] for e in waits), [8, 9])
+        self.assertTrue(all("#7" in e[2] for e in waits))
+        self.assertEqual(self.writes(), waits)
+
+        # A blocked oldest request is not worked and still holds the queue.
+        self.worked.clear()
+        self.gh.events.clear()
+        self.gh.comments_by.clear()
+        blocked = [rel_issue(7, "release", "status:blocked"), rel_issue(8, "release")]
+        self.tick.release(blocked, [])
+        self.assertEqual(self.worked, [])
+        waits = self.comments_of("release-wait")
+        self.assertEqual([e[1] for e in waits], [8])
+        self.assertIn("#7", waits[0][2])
+
+    def test_claim_skips_release_requests_when_on(self):
+        from unittest import mock
+        request = rel_issue(11, "release", "agent:dev", "status:ready")
+        with mock.patch.object(d, "checkout_base", lambda *a: None), \
+                mock.patch.object(d, "dev_spec", lambda *a: "s"):
+            self.tick.cfg = routing()
+            self.tick.claim([request], [])
+            self.tick.crew.start.assert_not_called()
+            self.assertEqual(self.gh.has("status", 11), [])
+
+            self.tick.cfg = routing(allowed=False)
+            self.tick.claim([request], [])
+            self.tick.crew.start.assert_called_once()
+            self.assertIn(("status", 11, "status:in-progress", ("status:ready",)), self.gh.events)
 
 
 if __name__ == "__main__":

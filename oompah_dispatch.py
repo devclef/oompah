@@ -1911,6 +1911,7 @@ class Tick:
         self.finish_qa_runs(prs, runs)
         self.merge_ready(prs)
         self.close_human_merged(issues, prs)
+        self.release(issues, prs)
         if self.standing_down or self.stand_down:
             self.say(f"harness `{self.me}` is standing down; no runs started")
             return
@@ -2257,6 +2258,61 @@ class Tick:
                 except RuntimeError as exc:
                     self.say(f"PR #{pr['number']}: could not close its issue: {http_reason(exc)}")
 
+    # Release requests ─ issues labelled `release`, worked one at a time
+    def release(self, issues: list[dict], prs: list[dict]) -> None:
+        """Queue the open release requests this Crew handles. Off (no GitHub call)
+        unless the project's `release` block allows it. Only requests opened by the
+        dispatcher's account count; the oldest is worked, the rest wait."""
+        rel = release_config(self.cfg, REPO)
+        if rel is None:
+            return
+        queue = []
+        for issue in sorted((i for i in issues if L_RELEASE in label_names(i)),
+                            key=lambda i: i["number"]):
+            policy = self.policy(issue)
+            if not self.takes(policy["harness"], policy):
+                continue
+            n = issue["number"]
+            try:
+                if (issue.get("user") or {}).get("login") == self.gh.login():
+                    queue.append(issue)
+                    continue
+                if not all_markers(self.gh.comments(n), "release-ignored"):
+                    self.gh.comment(n, "Ignored: only issues opened by the dispatcher's account "
+                                       "start a release.\n\n" + make_marker({"kind": "release-ignored"}))
+                    self.say(f"#{n}: release request ignored (not opened by the dispatcher)")
+            except RuntimeError as exc:
+                self._release_failed(issue, exc)
+        if not queue:
+            return
+        first, later = queue[0], queue[1:]
+        if L_BLOCKED not in label_names(first):
+            try:
+                self._release_one(first, rel, prs)
+            except RuntimeError as exc:
+                self._release_failed(first, exc)
+        for issue in later:
+            n = issue["number"]
+            try:
+                if not all_markers(self.gh.comments(n), "release-wait"):
+                    self.gh.comment(n, f"Waiting for the release in #{first['number']} to finish.\n\n"
+                                    + make_marker({"kind": "release-wait", "first": first["number"]}))
+                    self.say(f"#{n}: release waits for #{first['number']}")
+            except RuntimeError as exc:
+                self._release_failed(issue, exc)
+
+    def _release_failed(self, issue: dict, exc: RuntimeError) -> None:
+        n = issue["number"]
+        if not self.transient(f"#{n}: release", exc):
+            self.block(n, f"The dispatcher could not work this release: {http_reason(exc)}. Needs a human.",
+                       label_names(issue))
+
+    def _release_one(self, issue: dict, rel: dict, prs: list[dict]) -> None:
+        """Work the oldest release request: work out the version, open the bump PR,
+        watch it and tag the merge. A stub for now: it does nothing, so no run,
+        branch, PR or tag starts from a release request yet."""
+        return None
+
     def _close_merged_issue(self, pr: dict) -> None:
         """Close the issue a merged PR names with "Closes #n". GitHub's own auto-close
         sometimes never fires, which leaves the issue open in status:in-review and holds
@@ -2465,7 +2521,13 @@ class Tick:
             return
         closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
 
+        # A release request belongs to Tick.release, never to a Task Runner
+        # run, even with an agent:<role> label (R2.7).
+        release_on = release_config(self.cfg, REPO) is not None
+
         def mine(issue: dict) -> bool:
+            if release_on and L_RELEASE in label_names(issue):
+                return False
             policy = self.policy(issue)
             return self.takes(policy["harness"], policy)
 

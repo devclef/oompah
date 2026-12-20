@@ -56,7 +56,7 @@
     - Test added in `tests/test_routing.py`: `test_example_routing_file_has_release_off` (through `main(["check", ...])` and `release_config` returning `None`).
   - _Requirements: R1.6, R7.2_
 
-- [ ] 4. Create the release labels in sync_labels.py
+- [x] 4. Create the release labels in sync_labels.py
   - Agent: `dev` · Depends on: none
   - Scope: `tools/sync_labels.py`, `tests/test_sync_labels.py`
   - Design: "R1 A `release` block per project, off by default" > "Labels"
@@ -67,7 +67,7 @@
     - Tests added in new `tests/test_sync_labels.py`: labels present for allowed, absent for `false`, absent for no block, absent with no `repo`.
   - _Requirements: R1.8_
 
-- [ ] 5. Add the pure version functions
+- [x] 5. Add the pure version functions
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 A release request" > "Working out the version"; "R3 The version bump as a pull request" > "The change"; "Tests" (pure functions)
@@ -78,7 +78,7 @@
     - Tests added in new `tests/test_release.py`: `read_version` (one match, none, two, not X.Y.Z), `bump_version` (patch, minor, major), `plan_release` (each case above, a version in the body ignored), `replace_version`, `release_tag`.
   - _Requirements: R2.2, R2.3, R2.4, R2.8, R3.1_
 
-- [ ] 6. Add the GitHub helpers raw, ref and ci_state names
+- [x] 6. Add the GitHub helpers raw, ref and ci_state names
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_dispatch.py`
   - Design: "R2 A release request" > "Accepting the request" (`raw`, `ref`); "R4 The tag" (`ci_state` names)

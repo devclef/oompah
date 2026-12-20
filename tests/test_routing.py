@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
+from test_dispatch import fake_pr  # noqa: E402
 
 REPO = "devclef/oxidize"
 ROUTING = json.loads((Path(__file__).resolve().parents[1] / "routing.example.json").read_text())
@@ -48,6 +49,7 @@ class Base(unittest.TestCase):
     def tick(self, gh, me, routing=None, health=None):
         tick, notes = make_tick(gh)
         tick.me, tick.cfg, tick.health = me, routing or cfg(), health or {}
+        tick.issue_map = {i["number"]: i for i in gh.issue_list}  # as run() sets it
         self.notes = notes
         return tick
 
@@ -338,7 +340,7 @@ class Races(Base):
     def test_a_pr_merged_meanwhile_is_left_alone(self):
         gh = RecGH()
         gh.call = lambda method, path, body=None: gh.events.append((method, path)) or {
-            "state": "closed", "head": {"sha": "sha1", "ref": "b1"}}
+            **fake_pr(1), "state": "closed"}
         self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
         self.assertFalse([e for e in gh.events if e[0] == "PUT"])
         self.assertFalse(gh.has("status"))
@@ -448,7 +450,7 @@ class Notes(Base):
             calls.append(method)
             if method == "PUT":
                 raise RuntimeError(gh.merge_error)
-            return {"head": {"sha": "sha1", "ref": "b1"}, "state": "open" if calls.count("GET") < 2 else "closed",
+            return {**fake_pr(1), "state": "open" if calls.count("GET") < 2 else "closed",
                     "merged": calls.count("GET") >= 2}
         gh.call = call
         self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
@@ -555,10 +557,12 @@ class Review(Base):
         d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
         self.addCleanup(d.activate, REPO, PROJECT)
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
-        local = self.tick(RecGH(), "local", routing)
+        local_gh, kiro_gh = RecGH(), RecGH()
+        local_gh.pr_role = kiro_gh.pr_role = "spec-author"  # issue #101 is a spec-author ticket
+        local = self.tick(local_gh, "local", routing)
         local.start_qa(prs, [])
         self.assertEqual([e for e in local.gh.events if e[0] != "GET"], [])
-        kiro = self.tick(RecGH(), "kiro", routing)
+        kiro = self.tick(kiro_gh, "kiro", routing)
         kiro.start_qa(prs, [])
         self.assertTrue(kiro.gh.has("status", 1))
 

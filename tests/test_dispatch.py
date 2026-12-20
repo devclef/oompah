@@ -227,10 +227,25 @@ class RunState(unittest.TestCase):
         self.assertEqual(d.run_state({"status": "cancelled"}), "failed")
 
 
+def fake_pr(n, role="backend-dev"):
+    """A full pull request as the dispatcher opens it for issue n + 100."""
+    return {"number": n, "body": f"Closes #{n + 100}", "user": {"login": "bot", "type": "User"},
+            "head": {"sha": f"sha{n}", "ref": d.branch_for(n + 100, role), "repo": {"full_name": d.REPO}}}
+
+
 class FakeGH:
+    pr_role = "backend-dev"
+
     def call(self, method, path, body=None):
+        if "/pulls?state=open" in path:
+            return []
         n = int(path.rsplit("/", 1)[1])
-        return {"head": {"sha": f"sha{n}", "ref": f"branch-{n}"}, "number": n}
+        if "/issues/" in path:
+            return issue(n, [f"agent:{self.pr_role}"])
+        return fake_pr(n, self.pr_role)
+
+    def login(self):
+        return "bot"
 
     def r(self, p):
         return p
@@ -337,6 +352,7 @@ class RecGH:
         self.events, self.issue_list, self.pulls = [], list(issues), pulls or {}
         self.merge_error, self.failed = merge_error, list(failed)
         self.comments_by, self.rerun_ok = {}, True
+        self.pr_role = "backend-dev"
 
     def r(self, p):
         return p
@@ -346,6 +362,11 @@ class RecGH:
 
     def issues(self, state="open"):
         return [] if state == "closed" else self.issue_list
+
+    open_pulls = d.GitHub.open_pulls
+
+    def list(self, path):
+        return self.call("GET", path) or []
 
     def comments(self, n):
         return self.comments_by.get(n, [])
@@ -360,13 +381,23 @@ class RecGH:
         self.events.append((method, path))
         if method == "PUT" and self.merge_error:
             raise RuntimeError(self.merge_error)
+        if method == "GET" and "/pulls?state=open" in path:
+            return [fake_pr(n, self.role_of(n + 100)) for n in sorted(self.pulls)]
         if method == "GET" and "/pulls/" in path:
             n = int(path.rsplit("/", 1)[1])
-            return {"head": {"sha": f"sha{n}", "ref": f"b{n}"}}
+            return fake_pr(n, self.role_of(n + 100))
         if method == "GET" and "/issues/" in path:
             n = int(path.rsplit("/", 1)[1])
-            return {**issue(n, list(getattr(self, "issue_labels", {}).get(n, []))),
-                    "state": getattr(self, "issue_state", {}).get(n, "open")}
+            labels = list(getattr(self, "issue_labels", {}).get(n, []))
+            if not any(lbl.startswith("agent:") for lbl in labels):
+                labels.append(f"agent:{self.role_of(n)}")
+            return {**issue(n, labels), "state": getattr(self, "issue_state", {}).get(n, "open")}
+
+    def role_of(self, n):
+        """The role of issue n: its agent: label in issue_labels or issue_list, else pr_role."""
+        labels = list(getattr(self, "issue_labels", {}).get(n, []))
+        labels += [lbl["name"] for i in self.issue_list if i["number"] == n for lbl in i["labels"]]
+        return next((lbl.split(":", 1)[1] for lbl in labels if lbl.startswith("agent:")), self.pr_role)
 
     def ci_state(self, sha):
         return "failure" if self.failed else "success"
@@ -399,8 +430,9 @@ def make_tick(gh):
 
 
 def pr_item(n, *labels):
-    return {"number": n, "title": f"PR {n}", "body": f"Closes #{n + 100}",
-            "labels": [{"name": l} for l in labels]}
+    """An open PR the dispatcher opened for issue n + 100, as the /pulls list gives it."""
+    role = next((l.split(":", 1)[1] for l in labels if l.startswith("agent:")), "backend-dev")
+    return {**fake_pr(n, role), "title": f"PR {n}", "labels": [{"name": l} for l in labels]}
 
 
 class Claim(unittest.TestCase):
@@ -536,6 +568,7 @@ class CloseHumanMerged(unittest.TestCase):
         from unittest import mock
         gh = mock.Mock()
         gh.r.side_effect = lambda p: p
+        gh.login.return_value = "bot"
         calls = []
 
         def call(method, path, body=None):
@@ -544,13 +577,15 @@ class CloseHumanMerged(unittest.TestCase):
                 return closed_prs
             if method == "GET" and path.startswith("/issues/"):
                 return {"number": int(path.rsplit("/", 1)[1]), "state": issue_state,
-                        "labels": [{"name": "status:in-review"}]}
+                        "labels": [{"name": "status:in-review"}, {"name": "agent:backend-dev"}]}
             return {}
         gh.call.side_effect = call
         return gh, calls
 
     def test_closes_issue_of_merged_pr(self):
-        gh, calls = self._gh([{"number": 5, "body": "Closes #7", "merged_at": "2026-01-01T00:00:00Z"}])
+        gh, calls = self._gh([{**fake_pr(5), "body": "Closes #7", "merged_at": "2026-01-01T00:00:00Z",
+                               "head": {"sha": "sha5", "ref": d.branch_for(7, "backend-dev"),
+                                        "repo": {"full_name": d.REPO}}}])
         tick, _ = make_tick(gh)
         tick.close_human_merged([issue(7, ["status:in-review", "agent:backend-dev"])], [])
         self.assertIn(("PATCH", "/issues/7", {"state": "closed", "state_reason": "completed"}), calls)
@@ -1460,6 +1495,77 @@ class TransientGitHub(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(d.http_reason(res), "HTTP 500 with no message")
 
+    def test_raw_sends_the_raw_accept_header(self):
+        from unittest import mock
+        seen = []
+
+        class Resp:
+            def read(self):
+                return b"fake: yes"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=30):
+            seen.append(req)
+            return Resp()
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            out = self.gh.raw("/repos/o/r/contents/fake.yml")
+        self.assertEqual(out, b"fake: yes")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].get_method(), "GET")
+        self.assertEqual(seen[0].full_url, "https://api.github.com/repos/o/r/contents/fake.yml")
+        self.assertEqual(seen[0].get_header("Accept"), "application/vnd.github.raw")
+
+    def test_ref_returns_none_on_404(self):
+        self.gh = d.GitHub("tok", "o/r")
+        res, calls = self._run_ref("heads/fake", [404])
+        self.assertIsNone(res)
+        self.assertEqual(calls, ["https://api.github.com/repos/o/r/git/ref/heads/fake"])
+        body = b'{"ref": "refs/heads/fake", "object": {"sha": "abc123"}}'
+        res, _ = self._run_ref("heads/fake", [body])
+        self.assertEqual(res, {"ref": "refs/heads/fake", "object": {"sha": "abc123"}})
+        res, calls = self._run_ref("heads/fake", [403])
+        self.assertIsInstance(res, RuntimeError)
+        self.assertIn("-> 403", str(res))
+        self.assertEqual(len(calls), 1)
+
+    def _run_ref(self, name, outcomes):
+        import io
+        import urllib.error
+        from unittest import mock
+        calls = []
+
+        class Resp:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=30):
+            calls.append(req.full_url)
+            out = outcomes.pop(0)
+            if isinstance(out, int):
+                raise urllib.error.HTTPError(req.full_url, out, "x", {}, io.BytesIO(b""))
+            return Resp(out)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            try:
+                return self.gh.ref(name), calls
+            except RuntimeError as exc:
+                return exc, calls
+
     def test_4xx_is_not_transient_and_not_retried(self):
         res, calls = self._run("GET", "/repos/o/r/pulls/1", [422])
         self.assertNotIsInstance(res, d.TransientError)
@@ -1547,6 +1653,20 @@ class CheckRunsPath(unittest.TestCase):
         paths = [c.args[1] for c in call.call_args_list]
         self.assertIn("/repos/devclef/oxidize/commits/abc/check-runs?check_name=CI%20OK", paths)
         self.assertTrue(all(" " not in p for p in paths))
+
+    def test_ci_state_with_names_checks_only_those(self):
+        from unittest import mock
+        gh = d.GitHub("tok")
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc", names=["release"])
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", "release"))])
+        for name in d.REQUIRED_CHECKS:
+            self.assertNotIn(gh.r(d.check_runs_path("abc", name)), paths)
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc")
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", n)) for n in d.REQUIRED_CHECKS])
 
 
 

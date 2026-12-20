@@ -8,8 +8,10 @@ The loop's own labels (status:*, needs-qa, owner), one agent:<role> label per
 role in the project's .github/agents.json on its default branch, one label per
 harness for each of harness:, reviewer:, escalate: and fallback:, one
 model:<name> label per model a harness lists in `models`, plus the
-three approval modes and the two `none` labels. Existing labels are updated,
-never removed.
+three approval modes and the two `none` labels. The four release labels
+(release, release:patch, release:minor, release:major) are added when the
+project's release block in routing.json has "allowed": true. Existing labels
+are updated, never removed.
 """
 from __future__ import annotations
 
@@ -32,6 +34,13 @@ LOOP = [
     ("owner", "000000", "Owner change; exempt from agent path policy"),
 ]
 
+RELEASE = [
+    ("release", "0052cc", "Cut a release of this project"),
+    ("release:patch", "c5def5", "Release: raise the patch version"),
+    ("release:minor", "c5def5", "Release: raise the minor version"),
+    ("release:major", "c5def5", "Release: raise the major version"),
+]
+
 
 def project_roles(repo: str) -> list[str]:
     """Role names from the project's .github/agents.json; none when it has no file yet."""
@@ -42,7 +51,8 @@ def project_roles(repo: str) -> list[str]:
     return list(json.loads(got.stdout).get("roles") or {})
 
 
-def labels(routing: dict, roles: list[str] | tuple[str, ...] = ()) -> list[tuple[str, str, str]]:
+def labels(routing: dict, roles: list[str] | tuple[str, ...] = (),
+           repo: str | None = None) -> list[tuple[str, str, str]]:
     out = list(LOOP) if roles else []
     out += [(f"agent:{r}", "5319e7", f"Worked by the {r} agent") for r in roles]
     for name in routing["harnesses"]:
@@ -62,6 +72,9 @@ def labels(routing: dict, roles: list[str] | tuple[str, ...] = ()) -> list[tuple
         ("approval:review", "0e8a16", "A reviewer harness must pass it, then it merges"),
         ("approval:human", "0e8a16", "A human merges it"),
     ]
+    block = ((routing.get("projects") or {}).get(repo) or {}).get("release") if repo else None
+    if isinstance(block, dict) and block.get("allowed") is True:
+        out += RELEASE
     return out
 
 
@@ -74,7 +87,7 @@ def main(argv: list[str]) -> int:
     roles = project_roles(repo)
     if not roles:
         print(f"{repo} has no .github/agents.json on its default branch: routing labels only")
-    for name, color, description in labels(json.loads(Path(args[1]).read_text()), roles):
+    for name, color, description in labels(json.loads(Path(args[1]).read_text()), roles, repo=repo):
         cmd = ["gh", "label", "create", name, "--repo", repo, "--color", color,
                "--description", description, "--force"]
         print(" ".join(cmd[:4]), "->", repo)

@@ -1,0 +1,158 @@
+"""Dependabot routing keys: how a project's settings are read."""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import oompah_dispatch as d  # noqa: E402
+
+REPO = "example-org/example-repo"
+
+
+class Settings(unittest.TestCase):
+    def test_constants_match_design(self):
+        self.assertEqual(d.DEPENDABOT_MODES, ("off", "opt-in", "on"))
+        self.assertEqual(d.DEPENDABOT_KEYS, ("merge", "fix", "authors", "major"))
+        self.assertEqual(d.DEPENDABOT_DEFAULT,
+                         {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False})
+
+    def test_none_cfg(self):
+        self.assertIsNone(d.dependabot_settings(None, REPO))
+
+    def test_no_dependabot_object(self):
+        cfg = {"defaults": {"harness": "local"}, "projects": {REPO: {"fix_runs": 2}}}
+        self.assertIsNone(d.dependabot_settings(cfg, REPO))
+        self.assertIsNone(d.dependabot_settings({}, REPO))
+
+    def test_defaults_only(self):
+        cfg = {"defaults": {"dependabot": {"merge": "on"}}}
+        self.assertEqual(d.dependabot_settings(cfg, REPO),
+                         {"merge": "on", "fix": "off", "authors": ["dependabot[bot]"], "major": False})
+
+    def test_project_only(self):
+        cfg = {"projects": {REPO: {"dependabot": {"fix": "opt-in", "major": True}}}}
+        self.assertEqual(d.dependabot_settings(cfg, REPO),
+                         {"merge": "off", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": True})
+
+    def test_other_project_is_not_read(self):
+        cfg = {"projects": {"example-org/other": {"dependabot": {"merge": "on"}}}}
+        self.assertIsNone(d.dependabot_settings(cfg, REPO))
+
+    def test_project_replaces_defaults(self):
+        cfg = {"defaults": {"dependabot": {"merge": "on", "fix": "on", "authors": ["bot-a[bot]"]}},
+               "projects": {REPO: {"dependabot": {"merge": "opt-in", "authors": ["bot-b[bot]"]}}}}
+        self.assertEqual(d.dependabot_settings(cfg, REPO),
+                         {"merge": "opt-in", "fix": "on", "authors": ["bot-b[bot]"], "major": False})
+
+    def test_authors_default_is_a_copy(self):
+        cfg = {"defaults": {"dependabot": {}}}
+        out = d.dependabot_settings(cfg, REPO)
+        self.assertEqual(out["authors"], ["dependabot[bot]"])
+        out["authors"].append("someone-else")
+        self.assertEqual(d.DEPENDABOT_DEFAULT["authors"], ["dependabot[bot]"])
+
+    def test_authors_from_cfg_is_a_copy(self):
+        authors = ["bot-a[bot]"]
+        cfg = {"projects": {REPO: {"dependabot": {"authors": authors}}}}
+        out = d.dependabot_settings(cfg, REPO)
+        out["authors"].append("bot-b[bot]")
+        self.assertEqual(authors, ["bot-a[bot]"])
+
+    def test_unknown_keys_dropped(self):
+        cfg = {"defaults": {"dependabot": {"merge": "on", "colour": "blue"}},
+               "projects": {REPO: {"dependabot": {"speed": 3}}}}
+        out = d.dependabot_settings(cfg, REPO)
+        self.assertEqual(set(out), set(d.DEPENDABOT_KEYS))
+        self.assertEqual(out["merge"], "on")
+
+    def test_roles_layers_ignored(self):
+        cfg = {"defaults": {"roles": {"dev": {"dependabot": {"merge": "on"}}}},
+               "projects": {REPO: {"roles": {"dev": {"dependabot": {"fix": "on"}}}}}}
+        self.assertIsNone(d.dependabot_settings(cfg, REPO))
+        cfg = {"defaults": {"roles": {"dev": {"dependabot": {"merge": "on"}}}}}
+        self.assertIsNone(d.dependabot_settings(cfg, REPO))
+        cfg = {"projects": {REPO: {"roles": {"dev": {"dependabot": {"fix": "on"}}}}}}
+        self.assertIsNone(d.dependabot_settings(cfg, REPO))
+
+    def test_resolve_policy_ignores_dependabot(self):
+        base = {"defaults": {"harness": "local", "fix_runs": 2},
+                "projects": {REPO: {"merge": "human"}}}
+        with_bot = {"defaults": {"harness": "local", "fix_runs": 2, "dependabot": {"merge": "on"}},
+                    "projects": {REPO: {"merge": "human", "dependabot": {"fix": "on"}}}}
+        self.assertEqual(d.resolve_policy(with_bot, REPO, "dev", set()),
+                         d.resolve_policy(base, REPO, "dev", set()))
+
+
+BAD = [  # (dependabot value, message after "<where>.dependabot")
+    ("on", " must be an object"),
+    (["merge"], " must be an object"),
+    ({"colour": "blue"}, ".colour is not a known key"),
+    ({"merge": "yes"}, ".merge must be off, opt-in or on"),
+    ({"merge": True}, ".merge must be off, opt-in or on"),
+    ({"fix": "always"}, ".fix must be off, opt-in or on"),
+    ({"fix": None}, ".fix must be off, opt-in or on"),
+    ({"authors": "dependabot[bot]"}, ".authors must be a list of logins"),
+    ({"authors": []}, ".authors must be a list of logins"),
+    ({"authors": [""]}, ".authors must be a list of logins"),
+    ({"authors": ["dependabot[bot]", 7]}, ".authors must be a list of logins"),
+    ({"major": 1}, ".major must be true or false"),
+    ({"major": "true"}, ".major must be true or false"),
+]
+
+
+class CheckRouting(unittest.TestCase):
+    def cfg(self, defaults=None, project=None):
+        return {"harnesses": {"local": {}},
+                "defaults": {"harness": "local", **(defaults or {})},
+                "projects": {REPO: dict(project or {})}}
+
+    def test_bad_values_at_defaults(self):
+        for value, msg in BAD:
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                d.check_routing(self.cfg(defaults={"dependabot": value}))
+            self.assertEqual(str(caught.exception), f"defaults.dependabot{msg}")
+
+    def test_bad_values_at_project(self):
+        for value, msg in BAD:
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                d.check_routing(self.cfg(project={"dependabot": value}))
+            self.assertEqual(str(caught.exception), f"projects.{REPO}.dependabot{msg}")
+
+    def test_refused_under_defaults_roles(self):
+        cfg = self.cfg(defaults={"roles": {"dev": {"dependabot": {"merge": "on"}}}})
+        with self.assertRaises(ValueError) as caught:
+            d.check_routing(cfg)
+        self.assertEqual(str(caught.exception), "defaults.roles.dev.dependabot is not allowed under roles; "
+                                                "put it under defaults or the project")
+
+    def test_refused_under_project_roles(self):
+        cfg = self.cfg(project={"roles": {"qa": {"dependabot": {}}}})
+        with self.assertRaises(ValueError) as caught:
+            d.check_routing(cfg)
+        self.assertEqual(str(caught.exception), f"projects.{REPO}.roles.qa.dependabot is not allowed under "
+                                                "roles; put it under defaults or the project")
+
+    def test_valid_object_passes(self):
+        good = {"merge": "opt-in", "fix": "on", "authors": ["dependabot[bot]", "renovate[bot]"], "major": True}
+        cfg = self.cfg(defaults={"dependabot": good}, project={"dependabot": {"merge": "off", "major": False}})
+        self.assertIs(d.check_routing(cfg), cfg)
+        empty = self.cfg(project={"dependabot": {}})
+        self.assertIs(d.check_routing(empty), empty)
+
+    def test_other_checks_still_run(self):
+        cfg = self.cfg(defaults={"dependabot": {"merge": "on"}}, project={"harness": "nowhere"})
+        with self.assertRaisesRegex(ValueError, "unknown harness"):
+            d.check_routing(cfg)
+
+    def test_example_file_passes(self):
+        path = Path(__file__).resolve().parents[1] / "routing.example.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(d.check_routing(cfg), cfg)
+        self.assertEqual(d.dependabot_settings(cfg, "your-org/your-repo"),
+                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False})
+
+
+if __name__ == "__main__":
+    unittest.main()

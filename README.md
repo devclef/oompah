@@ -71,9 +71,11 @@ To see what a ticket would do without creating it:
 - **A feature request that needs a spec.** Open an issue with `agent:spec-author`
   and `status:ready`. The spec harness writes `requirements.md`, `design.md` and
   `tasks.md` and the dispatcher opens the PR. When that PR merges, the project's
-  spec sync opens one ticket per task, and those go to the dev harness. Who
-  writes the spec and how it is approved is `defaults.roles.spec-author`; change
-  it per ticket with `harness:` and `approval:` labels.
+  spec sync opens one ticket per task, and those go to the dev harness. A task
+  already ticked in `tasks.md` and with no matching issue is treated as done,
+  so spec sync opens no ticket for it. Who writes the spec and how it is
+  approved is `defaults.roles.spec-author`; change it per ticket with
+  `harness:` and `approval:` labels.
   To route the task tickets from the request, label it `tasks:<label>`: the
   spec sync puts `<label>` on every ticket it opens from that spec. A request
   labelled `harness:claude`, `model:opus`, `tasks:harness:kiro` and

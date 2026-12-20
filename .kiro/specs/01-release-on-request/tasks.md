@@ -78,7 +78,7 @@
     - Tests added in new `tests/test_release.py`: `read_version` (one match, none, two, not X.Y.Z), `bump_version` (patch, minor, major), `plan_release` (each case above, a version in the body ignored), `replace_version`, `release_tag`.
   - _Requirements: R2.2, R2.3, R2.4, R2.8, R3.1_
 
-- [ ] 6. Add the GitHub helpers raw, ref and ci_state names
+- [x] 6. Add the GitHub helpers raw, ref and ci_state names
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_dispatch.py`
   - Design: "R2 A release request" > "Accepting the request" (`raw`, `ref`); "R4 The tag" (`ci_state` names)

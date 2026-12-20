@@ -434,5 +434,41 @@ class Labels(unittest.TestCase):
         self.assertIn(d.L_DEP_SKIP, names)
 
 
+class Major(unittest.TestCase):
+    authors = ["dependabot[bot]"]
+
+    def commit(self, message, login="dependabot[bot]"):
+        return {"author": {"login": login}, "commit": {"message": message}}
+
+    def test_listed_authors_major_line(self):
+        commits = [self.commit("Bump example\n\nupdate-type: version-update:semver-major")]
+        self.assertTrue(d.is_major_bump(commits, self.authors))
+
+    def test_regex_is_case_insensitive_and_multiline(self):
+        commits = [self.commit("Bump example\nUpdate-Type: Version-Update:Semver-Major\n")]
+        self.assertTrue(d.is_major_bump(commits, self.authors))
+
+    def test_missing_update_type_line_is_major(self):
+        commits = [self.commit("Bump example from 1.2.3 to 2.0.0")]
+        self.assertTrue(d.is_major_bump(commits, self.authors))
+
+    def test_minor_and_patch_are_not_major(self):
+        for bump in ("minor", "patch"):
+            with self.subTest(bump=bump):
+                commits = [self.commit(f"update-type: version-update:semver-{bump}")]
+                self.assertFalse(d.is_major_bump(commits, self.authors))
+
+    def test_other_authors_are_ignored(self):
+        commits = [self.commit("update-type: version-update:semver-major", login="someone-else"),
+                   self.commit("update-type: version-update:semver-minor")]
+        self.assertFalse(d.is_major_bump(commits, self.authors))
+
+    def test_no_listed_author_commits_is_major(self):
+        for commits in ([], [self.commit("update-type: version-update:semver-major",
+                                        login="someone-else")]):
+            with self.subTest(commits=commits):
+                self.assertTrue(d.is_major_bump(commits, self.authors))
+
+
 if __name__ == "__main__":
     unittest.main()

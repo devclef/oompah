@@ -11,8 +11,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
+from test_dispatch import RecGH  # noqa: E402
 
 TOOL = Path(__file__).resolve().parent.parent / "tools" / "sync_labels.py"
 _spec = importlib.util.spec_from_file_location("sync_labels_dependabot_test", TOOL)
@@ -552,6 +554,62 @@ class Globs(unittest.TestCase):
                 self.assertEqual(d.read_agents_json(), {"shared": ["README.md"]})
             with mock.patch.object(d, "DEV_CLONE", clone / "missing"):
                 self.assertEqual(d.read_agents_json(), {})
+
+
+class FixRole(unittest.TestCase):
+    AGENTS = {
+        "shared": ["README.md"],
+        "roles": {
+            "backend-dev": ["src/**", "tests/**", "pyproject.toml"],
+            "frontend-dev": ["web/**", "package.json"],
+        },
+    }
+
+    def test_one_matching_role(self):
+        files = ["src/app.py", "tests/test_app.py", "pyproject.toml"]
+        self.assertEqual(d.fix_role_for(files, self.AGENTS), ("backend-dev", ""))
+
+    def test_no_role_owns_every_file(self):
+        for files in (["docs/guide.md"], ["src/app.py", "web/app.js"]):
+            with self.subTest(files=files):
+                self.assertEqual(d.fix_role_for(files, self.AGENTS), (None, "no-role"))
+
+    def test_two_matching_roles_give_no_role(self):
+        agents = {"roles": {"dev": ["src/**"], "qa": ["**/*.py"]}}
+        self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+    def test_shared_paths_are_not_role_paths(self):
+        self.assertEqual(d.fix_role_for(["README.md"], self.AGENTS), (None, "no-role"))
+
+    def test_github_workflow_is_owner_only_even_when_a_role_matches(self):
+        agents = {"roles": {"dev": [".github/**"]}}
+        self.assertEqual(d.fix_role_for([".github/workflows/ci.yml"], agents),
+                         (None, "owner-only"))
+
+    def test_project_owner_only_overrides_a_role_match(self):
+        agents = {"roles": {"dev": ["src/**", "generated/**"]},
+                  "owner_only": ["generated/**"]}
+        self.assertEqual(d.fix_role_for(["generated/api.py"], agents),
+                         (None, "owner-only"))
+
+    def test_empty_agents_or_missing_roles_give_no_role(self):
+        for agents in ({}, {"shared": ["README.md"]}, {"roles": {}}, {"roles": None}):
+            with self.subTest(agents=agents):
+                self.assertEqual(d.fix_role_for(["src/app.py"], agents), (None, "no-role"))
+
+
+class PullRequestFiles(unittest.TestCase):
+    def test_pr_files_uses_the_files_endpoint(self):
+        class FilesGH(RecGH):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == "/pulls/7/files":
+                    self.events.append((method, path))
+                    return [{"filename": "src/app.py"}, {"filename": "README.md"}]
+                return super().call(method, path, body)
+
+        gh = FilesGH()
+        self.assertEqual(d.GitHub.pr_files(gh, 7), ["src/app.py", "README.md"])
+        self.assertEqual(gh.events, [("GET", "/pulls/7/files")])
 
 
 if __name__ == "__main__":

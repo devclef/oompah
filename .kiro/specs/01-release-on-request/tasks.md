@@ -89,7 +89,7 @@
     - Tests added in `tests/test_dispatch.py`: `test_raw_sends_the_raw_accept_header`, `test_ref_returns_none_on_404`, `test_ci_state_with_names_checks_only_those`.
   - _Requirements: R2.3, R2.4, R4.1_
 
-- [ ] 7. Queue release requests in Tick.release
+- [x] 7. Queue release requests in Tick.release
   - Agent: `dev` · Depends on: 1, 5, 6
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "Overview"; "R2 A release request" > "Where it runs", "Claim stays away (R2.7)"

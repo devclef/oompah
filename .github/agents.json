@@ -27,6 +27,8 @@
     "tools/pr_policy.py",
     "oompah_loader.py"
   ],
-  "exclude_from_size": [],
+  "exclude_from_size": [
+    ".kiro/specs/**"
+  ],
   "max_changed_lines": 1500
 }

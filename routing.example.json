@@ -12,11 +12,13 @@
     "kiro": {
       "about": "Kiro (KAS)",
       "model": "claude-sonnet-5.5",
+      "models": ["claude-sonnet-5.5", "claude-opus-5.5"],
       "max_runs": 1
     },
     "claude": {
       "about": "Claude Code",
       "model": "sonnet",
+      "models": ["sonnet", "opus"],
       "max_runs": 1
     }
   },
@@ -26,9 +28,11 @@
     "escalation": [
       {
         "harness": "kiro",
+        "model": "claude-opus-5.5",
         "fix_runs": 3
       }
     ],
+    "model": "sonnet",
     "review": true,
     "reviewer": "local",
     "merge": "auto",

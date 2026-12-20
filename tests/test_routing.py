@@ -156,6 +156,12 @@ class ResolvePolicy(unittest.TestCase):
         self.assertEqual((spec["harness"], spec["review"], spec["merge"]), ("kiro", False, "auto"))
         self.assertEqual(d.tiers(spec), [("kiro", 3)])
 
+    def test_example_routing_file_uses_model_keys(self):
+        d.check_routing(ROUTING)
+        self.assertIn("models", ROUTING["harnesses"]["kiro"])
+        self.assertIn("model", ROUTING["defaults"])
+        self.assertTrue(any("model" in s for s in ROUTING["defaults"]["escalation"]))
+
 
 class FixRoute(unittest.TestCase):
     POLICY = {"harness": "local", "fix_runs": 3,

@@ -41,6 +41,7 @@ each replacing the keys it names:
 | `harness` | Who does the work: the first run and the first fix runs. |
 | `fix_runs` | Fix runs that harness gets before the ticket moves on. |
 | `escalation` | `[{"harness": "kiro", "fix_runs": 3}, ...]`, tried in order after that. When the last one is used up the ticket is `status:blocked` for a human. |
+| `model` | The model the harness runs. Layers like the other keys; falls back to `harnesses.<name>.model`. A harness with a `models` list accepts only those; `check` fails on any other. Also allowed on an `escalation` step. |
 | `review` | `true`: a reviewer run must pass before the merge. `false`: green required checks are the approval. |
 | `reviewer` | The harness that reviews. |
 | `merge` | `auto`: the dispatcher merges. `human`: it announces the PR and waits. |
@@ -51,6 +52,7 @@ Labels that override the policy for one ticket (put them on the issue):
 | Label | Effect |
 |---|---|
 | `harness:<name>` | This harness does the work. |
+| `model:<name>` | Run this model, if the harness accepts it (its `models` list names it). Ignored otherwise. |
 | `reviewer:<name>` | This harness reviews. |
 | `approval:auto` | No review; merges on green checks. |
 | `approval:review` | Reviewed by the reviewer harness, then merges. |
@@ -81,6 +83,14 @@ To see what a ticket would do without creating it:
 Per-harness model: `harnesses.<name>.model` is written into the role agents
 installed on that Crew (`install-agents`, below). `null` leaves the harness's own
 default.
+
+Models in more detail: a harness may list the models it accepts in `models`
+(no list: any). Each accepted model gets its own agent, named
+`<project>-<role>@<model>`. An escalation step may set `model` to run a stronger
+model on that step, and a fallback harness uses its own model, because a model
+that the first harness accepts may not exist on the next. A `model:` label holds
+for review and fix runs too, but each run recomputes the model for the harness it
+runs on, so the label drops out where that harness does not accept it.
 
 ## How the Crews stay out of each other's way
 

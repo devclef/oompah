@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -1706,10 +1707,26 @@ class RunsPerProject(unittest.TestCase):
             mock.patch.object(d, "global_agents_warning", lambda *a: None),
             mock.patch.object(d, "checkout_base", lambda *a: None),
             mock.patch.object(d, "dev_spec", lambda *a: "s"),
+            # No real git and no real sleep: a call to either fails the tick loudly.
+            mock.patch.object(d, "git", self.no_git),
+            mock.patch.object(d, "_sleep", lambda *_a: None),
+            # run() ends a tick with nothing to log in kiro_crew's Skip; give it a
+            # stand-in so the test doesn't depend on kiro_crew being installed.
+            mock.patch.dict(sys.modules, {"kiro_crew": types.ModuleType("kiro_crew"),
+                                          "kiro_crew.cron_script": self.cron_script}),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    class Skip(Exception):
+        pass
+
+    cron_script = types.SimpleNamespace(Skip=Skip)
+
+    @staticmethod
+    def no_git(*args, **kwargs):
+        raise AssertionError(f"real git called: {args}")
 
     def github(self, token, repo=None):
         # The control repo is only read through load_routing, which is faked.
@@ -1735,9 +1752,8 @@ class RunsPerProject(unittest.TestCase):
         with mock.patch("builtins.print"):
             try:
                 d.run(mock.Mock())
-            except Exception as exc:  # noqa: BLE001 - a tick with nothing to log ends in Skip
-                if not type(exc).__name__.startswith("Skip"):
-                    raise
+            except self.Skip:  # a tick with nothing to log
+                pass
 
     def started_in(self, repo):
         return [name for name, ws in self.crew.started if ws.is_relative_to(self.home(repo))]

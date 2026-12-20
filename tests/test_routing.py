@@ -9,6 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# `python3 -m unittest tests.test_routing` runs from the repo root, where the
+# shared helpers in test_dispatch are not on the path; discover adds tests/ itself.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
@@ -550,6 +553,7 @@ class Review(Base):
     def test_no_review_pr_is_seen_through_by_the_work_harness(self):
         routing = cfg(roles={"spec-author": {"harness": "kiro", "review": False}})
         d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
+        self.addCleanup(d.activate, REPO, PROJECT)
         prs = [pr_item(1, "needs-qa", "agent:spec-author")]
         local = self.tick(RecGH(), "local", routing)
         local.start_qa(prs, [])

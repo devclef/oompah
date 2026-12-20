@@ -236,12 +236,14 @@ def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
     """Task Runner runs in flight, across dev, fix and QA. Returns the larger of two counts.
 
     Labels: a dev or fix run holds its issue in status:in-progress, and a QA run holds
-    its PR in status:qa-running. Labels can be missing (a run started but its label
-    write failed) or changed by hand. Runs: what Task Runner reports as still going,
-    including a run being cancelled or paused, which still holds the gateway."""
+    its PR in status:qa-running. A fix run on a PR holds status:in-progress there too.
+    Labels can be missing (a run started but its label write failed) or changed by hand.
+    Runs: what Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
     mine = mine or (lambda _item: True)  # items another Crew is running don't hold this one
     by_label = (sum(L_PROGRESS in label_names(i) and mine(i) for i in issues)
-                + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs))
+                + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs)
+                + sum(L_PROGRESS in label_names(p) and mine(p) for p in prs))
     return max(by_label, live_runs(runs))
 
 

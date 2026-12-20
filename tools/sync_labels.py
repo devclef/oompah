@@ -8,7 +8,8 @@ The loop's own labels (status:*, needs-qa, owner), one agent:<role> label per
 role in the project's .github/agents.json on its default branch, one label per
 harness for each of harness:, reviewer:, escalate: and fallback:, one
 model:<name> label per model a harness lists in `models`, plus the
-three approval modes and the two `none` labels. The four release labels
+three approval modes, the two `none` labels and the two dependabot labels
+(dependabot:auto, dependabot:skip). The four release labels
 (release, release:patch, release:minor, release:major) are added when the
 project's release block in routing.json has "allowed": true. Existing labels
 are updated, never removed.
@@ -71,6 +72,8 @@ def labels(routing: dict, roles: list[str] | tuple[str, ...] = (),
         ("approval:auto", "0e8a16", "No review: merge when the required checks are green"),
         ("approval:review", "0e8a16", "A reviewer harness must pass it, then it merges"),
         ("approval:human", "0e8a16", "A human merges it"),
+        ("dependabot:auto", "0366d6", "Dependabot PR: the dispatcher may merge it when green and fix it when red"),
+        ("dependabot:skip", "0366d6", "Dependabot PR: the dispatcher leaves it alone"),
     ]
     block = ((routing.get("projects") or {}).get(repo) or {}).get("release") if repo else None
     if isinstance(block, dict) and block.get("allowed") is True:

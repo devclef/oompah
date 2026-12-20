@@ -1,5 +1,6 @@
 """Dependabot routing keys: how a project's settings are read."""
 import contextlib
+import importlib.util
 import io
 import json
 import sys
@@ -10,6 +11,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import oompah_dispatch as d  # noqa: E402
+
+TOOL = Path(__file__).resolve().parent.parent / "tools" / "sync_labels.py"
+_spec = importlib.util.spec_from_file_location("sync_labels_dependabot_test", TOOL)
+sl = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sl)
 
 REPO = "example-org/example-repo"
 
@@ -239,6 +245,26 @@ class Labels(unittest.TestCase):
             for labels in (set(), {d.L_DEP_AUTO}, {d.L_DEP_SKIP}, {d.L_DEP_AUTO, d.L_DEP_SKIP}):
                 with self.subTest(mode=mode, labels=labels):
                     self.assertFalse(d.mode_applies(mode, labels))
+
+    def _synced(self, got):
+        for name in ("dependabot:auto", "dependabot:skip"):
+            with self.subTest(name=name):
+                found = [desc for n, _, desc in got if n == name]
+                self.assertEqual(len(found), 1, name)
+                self.assertTrue(found[0].strip(), name)
+
+    def test_sync_labels_without_roles(self):
+        self._synced(sl.labels({"harnesses": {"claude": {}}}))
+
+    def test_sync_labels_with_roles_and_repo(self):
+        routing = {"harnesses": {"claude": {"models": ["m1"]}},
+                   "projects": {"o/r": {"release": {"allowed": True}}}}
+        self._synced(sl.labels(routing, ["dev"], repo="o/r"))
+
+    def test_sync_label_names_match_dispatcher(self):
+        names = {n for n, _, _ in sl.labels({"harnesses": {"claude": {}}})}
+        self.assertIn(d.L_DEP_AUTO, names)
+        self.assertIn(d.L_DEP_SKIP, names)
 
 
 if __name__ == "__main__":

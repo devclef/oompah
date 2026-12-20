@@ -84,5 +84,67 @@ class Settings(unittest.TestCase):
                          d.resolve_policy(base, REPO, "dev", set()))
 
 
+BAD = [  # (dependabot value, message after "<where>.dependabot")
+    ("on", " must be an object"),
+    (["merge"], " must be an object"),
+    ({"colour": "blue"}, ".colour is not a known key"),
+    ({"merge": "yes"}, ".merge must be off, opt-in or on"),
+    ({"merge": True}, ".merge must be off, opt-in or on"),
+    ({"fix": "always"}, ".fix must be off, opt-in or on"),
+    ({"fix": None}, ".fix must be off, opt-in or on"),
+    ({"authors": "dependabot[bot]"}, ".authors must be a list of logins"),
+    ({"authors": []}, ".authors must be a list of logins"),
+    ({"authors": [""]}, ".authors must be a list of logins"),
+    ({"authors": ["dependabot[bot]", 7]}, ".authors must be a list of logins"),
+    ({"major": 1}, ".major must be true or false"),
+    ({"major": "true"}, ".major must be true or false"),
+]
+
+
+class CheckRouting(unittest.TestCase):
+    def cfg(self, defaults=None, project=None):
+        return {"harnesses": {"local": {}},
+                "defaults": {"harness": "local", **(defaults or {})},
+                "projects": {REPO: dict(project or {})}}
+
+    def test_bad_values_at_defaults(self):
+        for value, msg in BAD:
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                d.check_routing(self.cfg(defaults={"dependabot": value}))
+            self.assertEqual(str(caught.exception), f"defaults.dependabot{msg}")
+
+    def test_bad_values_at_project(self):
+        for value, msg in BAD:
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                d.check_routing(self.cfg(project={"dependabot": value}))
+            self.assertEqual(str(caught.exception), f"projects.{REPO}.dependabot{msg}")
+
+    def test_refused_under_defaults_roles(self):
+        cfg = self.cfg(defaults={"roles": {"dev": {"dependabot": {"merge": "on"}}}})
+        with self.assertRaises(ValueError) as caught:
+            d.check_routing(cfg)
+        self.assertEqual(str(caught.exception), "defaults.roles.dev.dependabot is not allowed under roles; "
+                                                "put it under defaults or the project")
+
+    def test_refused_under_project_roles(self):
+        cfg = self.cfg(project={"roles": {"qa": {"dependabot": {}}}})
+        with self.assertRaises(ValueError) as caught:
+            d.check_routing(cfg)
+        self.assertEqual(str(caught.exception), f"projects.{REPO}.roles.qa.dependabot is not allowed under "
+                                                "roles; put it under defaults or the project")
+
+    def test_valid_object_passes(self):
+        good = {"merge": "opt-in", "fix": "on", "authors": ["dependabot[bot]", "renovate[bot]"], "major": True}
+        cfg = self.cfg(defaults={"dependabot": good}, project={"dependabot": {"merge": "off", "major": False}})
+        self.assertIs(d.check_routing(cfg), cfg)
+        empty = self.cfg(project={"dependabot": {}})
+        self.assertIs(d.check_routing(empty), empty)
+
+    def test_other_checks_still_run(self):
+        cfg = self.cfg(defaults={"dependabot": {"merge": "on"}}, project={"harness": "nowhere"})
+        with self.assertRaisesRegex(ValueError, "unknown harness"):
+            d.check_routing(cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

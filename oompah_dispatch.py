@@ -2403,6 +2403,22 @@ def check_pin(where: str, pin: Any) -> None:
         raise ValueError(f"{where}.repo must be owner/repo")
 
 
+def check_dependabot(where: str, value: Any) -> None:
+    """The `dependabot` object under defaults or a project: known keys, each of its type."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}.dependabot must be an object")
+    for key, item in value.items():
+        if key not in DEPENDABOT_KEYS:
+            raise ValueError(f"{where}.dependabot.{key} is not a known key")
+        if key in ("merge", "fix") and (not isinstance(item, str) or item not in DEPENDABOT_MODES):
+            raise ValueError(f"{where}.dependabot.{key} must be off, opt-in or on")
+        if key == "authors" and not (isinstance(item, list) and item
+                                     and all(isinstance(login, str) and login for login in item)):
+            raise ValueError(f"{where}.dependabot.authors must be a list of logins")
+        if key == "major" and not isinstance(item, bool):
+            raise ValueError(f"{where}.dependabot.major must be true or false")
+
+
 def check_routing(cfg: Any) -> dict:
     """Refuse a routing file that would strand work: every harness a policy names must
     be declared under `harnesses`."""
@@ -2431,6 +2447,15 @@ def check_routing(cfg: Any) -> dict:
         layers.append((f"projects.{repo}", project))
         layers += [(f"projects.{repo}.roles.{r}", v) for r, v in (project.get("roles") or {}).items()
                    if isinstance(project.get("roles"), dict)]
+    tops = [("defaults", defaults)] + [(f"projects.{repo}", p) for repo, p in cfg["projects"].items()]
+    for where, layer in tops:
+        if "dependabot" in layer:
+            check_dependabot(where, layer["dependabot"])
+        roles = layer.get("roles")
+        for role, sub in (roles.items() if isinstance(roles, dict) else ()):
+            if isinstance(sub, dict) and "dependabot" in sub:
+                raise ValueError(f"{where}.roles.{role}.dependabot is not allowed under roles; "
+                                 "put it under defaults or the project")
     for where, layer in layers:
         layer = _policy_layer(layer)
         _check_types(where, layer)

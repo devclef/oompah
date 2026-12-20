@@ -24,7 +24,7 @@
   `tools/pr_policy.py`, `oompah_loader.py` or `__version__`. Those are listed
   under `## For the owner` in `requirements.md`.
 
-- [ ] 1. Read and check the `release` block in routing.json
+- [x] 1. Read and check the `release` block in routing.json
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_routing.py`
   - Design: "Overview" (constants only), "R1 A `release` block per project, off by default" > "Reading the block", "`check_routing`"; "Tests" (`ReleaseRouting`)

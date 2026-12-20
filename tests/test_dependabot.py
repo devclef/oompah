@@ -507,6 +507,11 @@ class Counting(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, d, "REQUIRED_CHECKS", d.REQUIRED_CHECKS)
         d.REQUIRED_CHECKS = ("CI OK", "policy")
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        self.addCleanup(setattr, d, "_MARKER_RE", d._MARKER_RE)
+        d.MARKER = "oompah"
+        d._MARKER_RE = re.compile(
+            r"<!--\s*" + re.escape(d.MARKER) + r"\s+(\{.*?\})\s*-->", re.S)
 
     @staticmethod
     def check_run(conclusion=None, started="2026-01-01T00:00:00Z"):
@@ -518,6 +523,10 @@ class Counting(unittest.TestCase):
         replies = {f"/repos/{REPO}{d.check_runs_path(self.SHA, name)}": runs
                    for name, runs in runs_by_name.items()}
         return self.GH(replies)
+
+    @staticmethod
+    def marker(trusted=True, **data):
+        return {"body": d.make_marker(data), "_trusted": trusted}
 
     def test_check_states_has_one_entry_per_required_check(self):
         d.REQUIRED_CHECKS = ("CI OK", "policy", "lint")
@@ -550,6 +559,87 @@ class Counting(unittest.TestCase):
                            "policy": [self.check_run("success")]})
         self.assertEqual(d.GitHub.ci_state(failing, self.SHA), "failure")
         self.assertEqual(d.GitHub.ci_state(failing, self.SHA, ["policy"]), "success")
+
+    def test_fix_attempts_count_by_tier_crew_and_legacy(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro"),
+                    self.marker(kind="dependabot-fix", task_id="b", crew="claude"),
+                    self.marker(kind="dependabot-fix", task_id="c")]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments),
+                         {"kiro": 1, "claude": 1, d.LEGACY_CREW: 1})
+
+    def test_fix_attempts_fall_back_from_an_empty_tier(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="", crew="claude")]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"claude": 1})
+
+    def test_empty_result_removes_only_its_task_id(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro"),
+                    self.marker(kind="dependabot-fix", task_id="b", tier="kiro"),
+                    self.marker(kind="dependabot-fix", task_id="c", tier="kiro"),
+                    self.marker(kind="dependabot-fix-result", task_id="a", commits=False),
+                    self.marker(kind="dependabot-fix-result", task_id="b", commits=True,
+                                pushed=["abc"]),
+                    self.marker(kind="dependabot-fix-result", task_id="missing",
+                                commits=False)]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"kiro": 2})
+
+    def test_unavailable_empty_result_still_removes_its_start(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro"),
+                    self.marker(kind="dependabot-fix-result", task_id="a", commits=False,
+                                unavailable=True)]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {})
+
+    def test_fix_attempts_survive_head_shas(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro", sha="one"),
+                    self.marker(kind="dependabot-fix", task_id="b", tier="kiro", sha="two")]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"kiro": 2})
+
+    def test_trusted_fix_reset_clears_starts(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro"),
+                    self.marker(kind="fix-reset"),
+                    self.marker(kind="dependabot-fix", task_id="b", tier="claude")]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"claude": 1})
+
+    def test_untrusted_reset_and_markers_are_ignored(self):
+        comments = [self.marker(kind="dependabot-fix", task_id="a", tier="kiro"),
+                    self.marker(kind="fix-reset", trusted=False),
+                    self.marker(kind="dependabot-fix", task_id="b", tier="claude",
+                                trusted=False),
+                    self.marker(kind="dependabot-fix-result", task_id="a", commits=False,
+                                trusted=False)]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"kiro": 1})
+
+    def test_missing_trust_flag_and_malformed_markers_are_ignored(self):
+        comments = [
+            {"body": d.make_marker({"kind": "dependabot-fix", "task_id": "untrusted"})},
+            {"body": f"<!-- {d.MARKER} {{not json}} -->", "_trusted": True},
+            {"body": None, "_trusted": True},
+            self.marker(kind="dependabot-fix", task_id="a", tier=7),
+            self.marker(kind="dependabot-fix", task_id=""),
+            self.marker(kind="dependabot-fix", tier="kiro"),
+            self.marker(kind="dependabot-fix", task_id="ok", tier="kiro"),
+        ]
+        self.assertEqual(d.dependabot_fix_attempts_by(comments), {"kiro": 1})
+        self.assertEqual(d.dependabot_empty_runs(comments, self.SHA), 0)
+
+    def test_empty_runs_match_the_sha_and_exclude_unavailable(self):
+        comments = [
+            self.marker(kind="dependabot-fix-result", task_id="a", commits=False, sha="one"),
+            self.marker(kind="dependabot-fix-result", task_id="b", commits=False, sha="two"),
+            self.marker(kind="dependabot-fix-result", task_id="c", commits=False, sha="one",
+                        unavailable=True),
+            self.marker(kind="dependabot-fix-result", task_id="d", commits=True, sha="one",
+                        pushed=["abc"]),
+            self.marker(kind="dependabot-fix-result", task_id="e", commits=False, sha="one",
+                        unavailable=False),
+        ]
+        self.assertEqual(d.dependabot_empty_runs(comments, "one"), 2)
+        self.assertEqual(d.dependabot_empty_runs(comments, "two"), 1)
+        self.assertEqual(d.dependabot_empty_runs(comments, "missing"), 0)
+
+    def test_untrusted_empty_results_are_ignored(self):
+        comments = [self.marker(kind="dependabot-fix-result", task_id="a", commits=False,
+                                sha="one", trusted=False)]
+        self.assertEqual(d.dependabot_empty_runs(comments, "one"), 0)
 
 
 class Labels(unittest.TestCase):

@@ -194,8 +194,8 @@ empty fix runs block only their own head commit.
 
 ### For the owner
 
-These need changes no role may make (`tools/pr_policy.py` and `.github/**` are
-owner-only):
+These need changes no role may make (`tools/pr_policy.py`, `.github/**` and
+`oompah_loader.py` are owner-only):
 
 1. **Let the policy check pass Dependabot PRs.** `tools/pr_policy.py` fails
    every PR without `Closes #n`, so `policy` is never green on a Dependabot PR
@@ -212,6 +212,11 @@ owner-only):
 3. **Make CI work on Dependabot PRs.** GitHub runs `pull_request` workflows for
    Dependabot with a read-only token and no Actions secrets. A project whose
    `CI OK` needs secrets stays red until you change `.github/workflows`.
+4. **Check the token's permissions.** Merging a PR that changes
+   `.github/workflows` needs Workflows write on the token. The dispatcher
+   leaves such PRs to you instead.
+5. **Cut the release yourself.** `oompah_loader.py` needs no change. A release
+   with this feature is cut by you (`__version__`, tag), not by a task.
 
 ## How the Crews stay out of each other's way
 

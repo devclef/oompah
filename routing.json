@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "control": { "status_issue": 1 },
+  "harnesses": {
+    "local":  { "about": "OpenCode on the local Qwen server", "model": null, "max_runs": 1 },
+    "kiro":   { "about": "Kiro (KAS)", "model": "claude-sonnet-5.5", "max_runs": 1 },
+    "claude": { "about": "Claude Code", "model": "sonnet", "max_runs": 1 }
+  },
+  "defaults": {
+    "harness": "local",
+    "fix_runs": 3,
+    "escalation": [{ "harness": "kiro", "fix_runs": 3 }],
+    "review": true,
+    "reviewer": "local",
+    "merge": "auto",
+    "fallback": { "after_minutes": 30, "to": ["local"] },
+    "roles": {
+      "spec-author": {
+        "harness": "kiro",
+        "escalation": [],
+        "review": false,
+        "merge": "auto"
+      }
+    }
+  },
+  "projects": {
+    "devclef/oxidize": {
+      "name": "oxidize",
+      "marker": "oxidize-dispatch",
+      "notes_marker": "oxidize-agent-notes",
+      "agent_name": "{role}",
+      "targeted_checks": "`cargo test --test <name>`, `cargo test <filter>`, `cargo clippy --all-targets`, `npx vitest run <file>`"
+    }
+  }
+}

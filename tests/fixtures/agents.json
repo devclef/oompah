@@ -1,0 +1,24 @@
+{
+  "shared": [
+    "docs/src/**",
+    "README.md"
+  ],
+  "roles": {
+    "backend-dev": [
+      "src/**",
+      "tests/**",
+      "Cargo.toml",
+      "Cargo.lock"
+    ],
+    "frontend-dev": [
+      "static/**",
+      "package.json",
+      "package-lock.json"
+    ]
+  },
+  "exclude_from_size": [
+    "Cargo.lock",
+    "package-lock.json"
+  ],
+  "max_changed_lines": 1500
+}

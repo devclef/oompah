@@ -1,0 +1,133 @@
+# agent-loop
+
+One dispatcher that runs the ticket loop on several [Kiro Crew](https://kiro.dev/docs/crew.md)
+instances, one per agent harness, for any number of projects. Which harness
+does what is decided by `routing.json` in this repository and by labels on the
+ticket.
+
+- `agent_loop_dispatch.py`: the dispatcher. The same script is installed as a
+  script cron on every Crew.
+- `routing.json`: the harnesses, the default policy, and the projects. Read from
+  `main` on every tick: a change here takes effect within a tick, with nothing to
+  deploy or re-approve.
+- `tools/sync_labels.py`: creates the routing labels on a project.
+
+## How a ticket is routed
+
+Every ticket has one `agent:<role>` label. Its **policy** is built from layers,
+each replacing the keys it names:
+
+    built-in  <  defaults  <  defaults.roles[role]  <  projects[repo]
+              <  projects[repo].roles[role]  <  labels on the ticket
+
+| Key | Meaning |
+|---|---|
+| `harness` | Who does the work: the first run and the first fix runs. |
+| `fix_runs` | Fix runs that harness gets before the ticket moves on. |
+| `escalation` | `[{"harness": "kiro", "fix_runs": 3}, ...]`, tried in order after that. When the last one is used up the ticket is `status:blocked` for a human. |
+| `review` | `true`: a reviewer run must pass before the merge. `false`: green required checks are the approval. |
+| `reviewer` | The harness that reviews. |
+| `merge` | `auto`: the dispatcher merges. `human`: it announces the PR and waits. |
+| `fallback` | `{"after_minutes": 30, "to": ["local"]}`: who takes over when the routed harness is out of credits or its Crew is silent. An empty `to` waits and tells you. |
+
+Labels that override the policy for one ticket (put them on the issue):
+
+| Label | Effect |
+|---|---|
+| `harness:<name>` | This harness does the work. |
+| `reviewer:<name>` | This harness reviews. |
+| `approval:auto` | No review; merges on green checks. |
+| `approval:review` | Reviewed by the reviewer harness, then merges. |
+| `approval:human` | You merge it. |
+| `escalate:<name>` / `escalate:none` | Escalate to this harness only / never escalate. |
+| `fallback:<name>` / `fallback:none` | Let this harness take over when the routed one is down / wait and tell me. |
+
+A label that names an unknown harness or mode is ignored.
+
+To see what a ticket would do without creating it:
+
+    python3 agent_loop_dispatch.py explain routing.json devclef/oxidize backend-dev harness:claude
+
+### The three situations
+
+- **A feature request that needs a spec.** Open an issue with `agent:spec-author`
+  and `status:ready`. The spec harness writes `requirements.md`, `design.md` and
+  `tasks.md` and the dispatcher opens the PR. When that PR merges, the project's
+  spec sync opens one ticket per task, and those go to the dev harness. Who
+  writes the spec and how it is approved is `defaults.roles.spec-author`; change
+  it per ticket with `harness:` and `approval:` labels.
+- **A ticket that keeps failing.** After `fix_runs` fix runs the next harness
+  in `escalation` takes the PR branch and the failure history. After the last
+  one, you are asked.
+- **Different harnesses for different roles.** Set `harness` under
+  `defaults.roles.<role>` or `projects.<repo>.roles.<role>`.
+
+Per-harness model: `harnesses.<name>.model` is written into the role agents
+installed on that Crew (`install-agents`, below). `null` leaves the harness's own
+default.
+
+## How the Crews stay out of each other's way
+
+State is on GitHub: status labels and hidden marker comments. Every run's marker
+names the Crew that started it, and only that Crew finishes it. For everything
+else (claiming, starting a fix or a review, merging) each Crew computes the same
+policy and acts only when the answer is its own name.
+
+Each Crew writes a heartbeat comment to the status issue (`control.status_issue`)
+every few minutes. A harness counts as down when its Crew has been silent for
+longer than `fallback.after_minutes`, or when a run of its failed with an
+out-of-credits or rate-limit error; that Crew then stands down for an hour, and
+the run does not count as an attempt.
+
+## Set up a Crew
+
+All Crews use the same GitHub account's token, with access to this repository
+(Contents R, Issues RW) and to every project (Contents RW, Pull requests RW,
+Issues RW, Actions RW, Checks R, Metadata R).
+
+1. Name the Crew, in its pod: `mkdir -p ~/kiro/agent-loop && echo kiro > ~/kiro/agent-loop/crew`
+   (the name must be a key of `harnesses` in `routing.json`).
+2. Task Runner settings, then restart the gateway:
+   ```bash
+   kirocrew config set taskrunner.test_command '["bash", "scripts/check.sh"]'
+   kirocrew config set taskrunner.max_parallel_steps 1
+   kirocrew config set agent.dangerously_skip_permissions true
+   ```
+3. Install the dispatcher and its cron:
+   ```bash
+   python3 agent_loop_dispatch.py install
+   kirocrew cron add agent-loop "agent loop dispatcher" \
+     --script ~/.kiro/crew/crons/agent_loop_dispatch.py:run --every 60
+   ```
+4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
+   request for the `agent-loop` job mapping `AGENT_LOOP_GITHUB_TOKEN` to it, and
+   approve it under **Schedule → agent-loop → Secrets**. Any change to the
+   installed script needs the grant approved again.
+5. After the first tick has cloned the projects, install the role agents from a
+   terminal (Crew seals `~/.kiro/agents` from crons):
+   `python3 ~/.kiro/crew/crons/agent_loop_dispatch.py install-agents`.
+   Run it again when a project's agents or a harness's model change; the
+   dispatcher logs "global agents need refreshing" until you do.
+
+## Add a project
+
+The project needs: `.github/agents.json` (paths per role), `.kiro/agents/<role>.json`
+for each role plus `qa` (and `spec-author` if it uses specs), `scripts/check.sh`,
+the `CI OK` and `policy` checks, and the status labels. Then:
+
+1. Add it under `projects` in `routing.json`. Useful keys: `name`,
+   `required_checks`, `ci_workflow`, `targeted_checks`, `guide`, `crews` (limit it
+   to some Crews), `enabled`.
+2. `python3 tools/sync_labels.py owner/repo`
+3. Give the token access to it, then run `install-agents` on each Crew.
+
+Agents are installed as `<project>-<role>` so projects don't collide on a Crew.
+
+## Add a harness
+
+Start a Crew on it, add it under `harnesses`, set it up as above, run
+`tools/sync_labels.py` on each project, and name it wherever you want it used.
+
+## Tests
+
+    python3 -m unittest discover -s tests -q

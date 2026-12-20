@@ -1,0 +1,579 @@
+"""Routing: who handles a ticket, and that each Crew touches only its own."""
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import agent_loop_dispatch as d  # noqa: E402
+from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
+
+REPO = "devclef/oxidize"
+ROUTING = json.loads((Path(__file__).resolve().parents[1] / "routing.json").read_text())
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+
+def cfg(**defaults):
+    """A small routing file: three harnesses, everything else from `defaults`."""
+    return {"harnesses": {"local": {}, "kiro": {}, "claude": {}},
+            "defaults": defaults, "projects": {REPO: dict(PROJECT)}}
+
+
+def beat(minutes_ago=0, down_for=None):
+    return {"at": NOW - timedelta(minutes=minutes_ago),
+            "down_until": NOW + timedelta(minutes=down_for) if down_for else None, "comment_id": 1}
+
+
+def marker_comment(data):
+    return {"body": d.make_marker(data), "_trusted": True}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        d.activate(REPO, PROJECT)
+        for p in (mock.patch.object(d, "_now", lambda: NOW), mock.patch.object(d, "checkout_base"),
+                  mock.patch.object(d, "dev_spec", lambda *a, **k: "spec"),
+                  mock.patch.object(d, "qa_spec", lambda *a, **k: "spec")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tick(self, gh, me, routing=None, health=None):
+        tick, notes = make_tick(gh)
+        tick.me, tick.cfg, tick.health = me, routing or cfg(), health or {}
+        self.notes = notes
+        return tick
+
+
+class ResolvePolicy(unittest.TestCase):
+    def test_built_in_policy_is_the_single_local_crew(self):
+        policy = d.resolve_policy({}, REPO, "backend-dev", set())
+        self.assertEqual((policy["harness"], policy["reviewer"], policy["merge"], policy["review"]),
+                         ("local", "local", "auto", True))
+        self.assertEqual(d.tiers(policy), [("local", 3)])
+
+    def test_layers_apply_in_order(self):
+        routing = cfg(harness="local", fix_runs=2, roles={"backend-dev": {"harness": "kiro"}})
+        routing["projects"][REPO].update({"fix_runs": 5, "roles": {"backend-dev": {"harness": "claude"}}})
+        self.assertEqual(d.resolve_policy(routing, REPO, "frontend-dev", set())["harness"], "local")
+        policy = d.resolve_policy(routing, REPO, "backend-dev", set())
+        self.assertEqual((policy["harness"], policy["fix_runs"]), ("claude", 5))
+        other = d.resolve_policy(routing, "devclef/other", "backend-dev", set())
+        self.assertEqual((other["harness"], other["fix_runs"]), ("kiro", 2))
+
+    def test_labels_win(self):
+        routing = cfg(harness="local", escalation=[{"harness": "kiro", "fix_runs": 3}],
+                      fallback={"after_minutes": 5, "to": ["local"]})
+        labels = {"harness:claude", "reviewer:kiro", "approval:human", "escalate:none", "fallback:none"}
+        policy = d.resolve_policy(routing, REPO, "backend-dev", labels)
+        self.assertEqual((policy["harness"], policy["reviewer"], policy["merge"]), ("claude", "kiro", "human"))
+        self.assertEqual(policy["escalation"], [])
+        self.assertEqual(policy["fallback"], {"after_minutes": 5, "to": []})
+
+    def test_approval_modes(self):
+        for label, review, merge in (("approval:auto", False, "auto"), ("approval:review", True, "auto"),
+                                     ("approval:human", True, "human")):
+            policy = d.resolve_policy(cfg(), REPO, "backend-dev", {label})
+            self.assertEqual((policy["review"], policy["merge"]), (review, merge), label)
+
+    def test_a_label_naming_an_unknown_harness_is_ignored(self):
+        policy = d.resolve_policy(cfg(), REPO, "backend-dev", {"harness:gpt", "approval:maybe", "escalate:x"})
+        self.assertEqual(policy, d.resolve_policy(cfg(), REPO, "backend-dev", set()))
+
+    def test_escalate_label_names_one_harness_with_the_policy_fix_runs(self):
+        policy = d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {"escalate:claude"})
+        self.assertEqual(d.tiers(policy), [("local", 2), ("claude", 2)])
+
+    def test_shipped_routing_file(self):
+        d.check_routing(ROUTING)
+        dev = d.resolve_policy(ROUTING, REPO, "backend-dev", set())
+        self.assertEqual(d.tiers(dev), [("local", 3), ("kiro", 3)])
+        self.assertEqual(dev["fallback"]["to"], ["local"])
+        spec = d.resolve_policy(ROUTING, REPO, "spec-author", set())
+        self.assertEqual((spec["harness"], spec["review"], spec["merge"]), ("kiro", False, "auto"))
+        self.assertEqual(d.tiers(spec), [("kiro", 3)])
+
+
+class FixRoute(unittest.TestCase):
+    POLICY = {"harness": "local", "fix_runs": 3,
+              "escalation": [{"harness": "kiro", "fix_runs": 2}, {"harness": "local"}, {"harness": "claude", "fix_runs": 1}]}
+
+    def test_a_harness_is_tried_once(self):
+        self.assertEqual(d.tiers(self.POLICY), [("local", 3), ("kiro", 2), ("claude", 1)])
+
+    def test_attempts_walk_the_chain(self):
+        got = [d.fix_route(self.POLICY, n) for n in range(7)]
+        self.assertEqual([g[0] for g in got], ["local"] * 3 + ["kiro"] * 2 + ["claude"] * 2)
+        self.assertEqual([g[2] for g in got], [False] * 6 + [True])
+
+    def test_no_escalation_is_used_up_after_fix_runs(self):
+        policy = {"harness": "local", "fix_runs": 3, "escalation": []}
+        self.assertEqual(d.fix_route(policy, 2), ("local", 0, False))
+        self.assertEqual(d.fix_route(policy, 3), ("local", 0, True))
+
+
+class Health(unittest.TestCase):
+    POLICY = {"fallback": {"after_minutes": 30, "to": ["claude", "local"]}}
+
+    def test_unknown_health_means_up_and_no_fallback(self):
+        self.assertEqual(d.effective_harness("kiro", self.POLICY, {}, NOW), "kiro")
+
+    def test_declared_down_falls_back_at_once_to_the_first_that_is_up(self):
+        health = {"kiro": beat(0, down_for=40), "claude": beat(20), "local": beat(1)}
+        self.assertEqual(d.effective_harness("kiro", self.POLICY, health, NOW), "local")
+
+    def test_silence_falls_back_only_after_the_grace(self):
+        health = {"kiro": beat(25), "local": beat(1)}
+        self.assertEqual(d.effective_harness("kiro", self.POLICY, health, NOW), "kiro")
+        health["kiro"] = beat(31)
+        self.assertEqual(d.effective_harness("kiro", self.POLICY, health, NOW), "local")
+
+    def test_a_crew_that_never_reported_is_down(self):
+        self.assertEqual(d.effective_harness("kiro", self.POLICY, {"local": beat(1)}, NOW), "local")
+
+    def test_no_fallback_waits_on_the_same_harness(self):
+        policy = {"fallback": {"after_minutes": 30, "to": []}}
+        self.assertEqual(d.effective_harness("kiro", policy, {"kiro": beat(0, 40), "local": beat()}, NOW), "kiro")
+
+    def test_heartbeat_round_trip(self):
+        body = d.heartbeat_body("kiro", NOW, NOW + timedelta(minutes=60))
+        health = d.parse_health([{"body": body, "_trusted": True, "id": 7},
+                                 {"body": d.heartbeat_body("evil", NOW, None), "_trusted": False}])
+        self.assertEqual(set(health), {"kiro"})
+        self.assertEqual(health["kiro"], {"at": NOW, "down_until": NOW + timedelta(minutes=60), "comment_id": 7})
+
+    def test_unavailable_errors(self):
+        self.assertTrue(d.harness_unavailable({"error": "You have hit your usage limit"}))
+        self.assertTrue(d.harness_unavailable({"task_details": [{"error": "429 Too Many Requests"}]}))
+        self.assertFalse(d.harness_unavailable({"error": "test failed"}))
+        self.assertFalse(d.harness_unavailable(None))
+
+
+class Claim(Base):
+    def gh(self, *labels):
+        return RecGH([issue(1, ["status:ready", "agent:backend-dev", *labels])])
+
+    def claimed(self, gh):
+        return bool(gh.has("status", 1))
+
+    def test_only_the_routed_crew_claims(self):
+        for me, expected in (("local", True), ("kiro", False)):
+            gh = self.gh()
+            tick = self.tick(gh, me)
+            tick.claim(gh.issue_list, [])
+            self.assertEqual(self.claimed(gh), expected, me)
+
+    def test_harness_label_moves_the_ticket(self):
+        for me, expected in (("local", False), ("kiro", True)):
+            gh = self.gh("harness:kiro")
+            tick = self.tick(gh, me)
+            tick.claim(gh.issue_list, [])
+            self.assertEqual(self.claimed(gh), expected, me)
+
+    def test_claim_marker_names_the_crew_and_agent_name_is_used(self):
+        gh = self.gh("harness:kiro")
+        tick = self.tick(gh, "kiro")
+        with mock.patch.object(d, "AGENT_NAME", "{project}-{role}"):
+            tick.claim(gh.issue_list, [])
+        self.assertEqual(tick.crew.start.call_args.kwargs["agent"], "oxidize-backend-dev")
+        marker = d.latest_marker([{"body": gh.has("comment", 1)[0][2]}], "dev")
+        self.assertEqual((marker["crew"], marker["role"]), ("kiro", "backend-dev"))
+
+    def test_fallback_crew_claims_when_the_routed_one_is_down(self):
+        routing = cfg(harness="kiro", fallback={"after_minutes": 30, "to": ["local"]})
+        health = {"kiro": beat(0, down_for=50), "local": beat()}
+        gh = self.gh()
+        tick = self.tick(gh, "local", routing, health)
+        tick.claim(gh.issue_list, [])
+        self.assertTrue(self.claimed(gh))
+        self.assertIn("`kiro` is unavailable", gh.has("comment", 1)[0][2])
+
+    def test_fallback_none_waits_and_tells_the_owner_once(self):
+        routing = cfg(harness="kiro", fallback={"after_minutes": 30, "to": ["local"]})
+        health = {"kiro": beat(0, down_for=50), "local": beat()}
+        gh = self.gh("fallback:none")
+        tick = self.tick(gh, "local", routing, health)
+        tick.claim(gh.issue_list, [])
+        self.assertFalse(self.claimed(gh))
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("waiting for harness kiro", self.notes[0])
+        gh.comments_by[1] = [{"body": gh.has("comment", 1)[0][2], "_trusted": True}]
+        tick.claim(gh.issue_list, [])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_another_crews_run_does_not_use_this_crews_slot(self):
+        busy = issue(2, ["status:in-progress", "agent:frontend-dev"])
+        gh = RecGH([issue(1, ["status:ready", "agent:backend-dev"]), busy])
+        tick = self.tick(gh, "local")
+        tick.owned = {2: "kiro"}
+        tick.claim(gh.issue_list, [])
+        self.assertTrue(self.claimed(gh))
+        gh2 = RecGH([issue(1, ["status:ready", "agent:backend-dev"]), busy])
+        tick2 = self.tick(gh2, "local")
+        tick2.owned = {2: "local"}
+        tick2.claim(gh2.issue_list, [])
+        self.assertFalse(self.claimed(gh2))
+
+
+class FinishRuns(Base):
+    def test_a_crew_leaves_another_crews_dev_run_alone(self):
+        gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro"})]
+        tick = self.tick(gh, "local")
+        tick.finish_dev_runs(gh.issue_list, [], {})  # the run is unknown here: it is kiro's
+        self.assertEqual(gh.events, [])
+        self.assertEqual(tick.owned, {1: "kiro"})
+
+    def test_a_marker_without_a_crew_is_the_local_crews(self):
+        gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev"})]
+        self.tick(gh, "kiro").finish_dev_runs(gh.issue_list, [], {})
+        self.assertEqual(gh.events, [])
+        gh.events.clear()
+        self.tick(gh, "local").finish_dev_runs(gh.issue_list, [], {})
+        self.assertTrue(gh.has("status", 1))  # blocked: local does not know the run
+
+    def test_out_of_credits_queues_the_ticket_again_and_stands_down(self):
+        gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment({"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro"})]
+        tick = self.tick(gh, "kiro")
+        runs = {"t1": {"status": "failed", "error": "usage limit reached"}}
+        tick.finish_dev_runs(gh.issue_list, [], runs)
+        self.assertEqual(gh.has("status", 1), [("status", 1, "status:ready", ("status:in-progress",))])
+        self.assertTrue(tick.stand_down)
+
+    def test_out_of_credits_fix_run_is_not_an_attempt(self):
+        gh = RecGH([issue(101, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[101] = [marker_comment(
+            {"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "kiro", "fix": True})]
+        tick = self.tick(gh, "kiro")
+        tick.finish_dev_runs(gh.issue_list, [pr_item(1)], {"t1": {"status": "failed", "error": "quota exceeded"}})
+        self.assertIn(("label+", 1, ("status:changes-requested",)), gh.events)
+        posted = gh.comments_by[101] + [{"body": gh.has("comment", 101)[0][2], "_trusted": True}]
+        self.assertEqual(d.fix_attempts(posted), 0)
+
+    def test_a_crew_leaves_another_crews_review_alone(self):
+        gh = RecGH()
+        gh.comments_by[1] = [marker_comment({"kind": "qa", "task_id": "q1", "sha": "sha1", "crew": "claude"})]
+        tick = self.tick(gh, "local")
+        tick.finish_qa_runs([pr_item(1, "status:qa-running")], {})
+        self.assertEqual(gh.events, [])
+
+
+class Fixes(Base):
+    ROUTING = cfg(harness="local", fix_runs=3, escalation=[{"harness": "kiro", "fix_runs": 2}])
+
+    def setup(self, attempts):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        gh.comments_by[101] = [marker_comment({"kind": "dev", "task_id": f"f{i}", "role": "backend-dev", "fix": True})
+                               for i in range(attempts)]
+        return gh, [pr_item(1, "status:changes-requested", "agent:backend-dev")]
+
+    def started(self, me, attempts):
+        gh, prs = self.setup(attempts)
+        tick = self.tick(gh, me, self.ROUTING)
+        tick.start_fixes(prs, gh.issue_list)
+        return gh, tick
+
+    def test_first_fix_runs_stay_on_the_first_harness(self):
+        gh, tick = self.started("local", 2)
+        self.assertTrue(tick.crew.start.called)
+        self.assertFalse(self.started("kiro", 2)[1].crew.start.called)
+
+    def test_after_the_fix_runs_the_next_harness_takes_it(self):
+        gh, tick = self.started("kiro", 3)
+        self.assertTrue(tick.crew.start.called)
+        self.assertIn("Escalated to `kiro`", " ".join(c[2] for c in gh.has("comment", 1)))
+        self.assertEqual(self.notes, ["oxidize #101 escalated from local to kiro"])
+        marker = d.latest_marker([{"body": gh.has("comment", 101)[0][2]}], "dev")
+        self.assertEqual((marker["crew"], marker["fix"]), ("kiro", True))
+        local_gh, local = self.started("local", 3)
+        self.assertFalse(local.crew.start.called)
+        self.assertEqual(local_gh.events, [])
+
+    def test_escalation_is_announced_once(self):
+        gh, tick = self.started("kiro", 4)
+        self.assertTrue(tick.crew.start.called)
+        self.assertEqual(self.notes, [])
+
+    def test_the_last_harness_asks_a_human_when_the_chain_is_used_up(self):
+        gh, tick = self.started("kiro", 5)
+        self.assertFalse(tick.crew.start.called)
+        self.assertIn(("status", 1, "status:blocked", ("status:changes-requested",)), gh.events)
+        self.assertIn("tried `local`, then `kiro`", gh.has("comment", 1)[0][2])
+        self.assertEqual(self.started("local", 5)[0].events, [])
+
+    def test_escalate_none_label_keeps_the_ticket_from_the_paid_harness(self):
+        gh, prs = self.setup(3)
+        gh.issue_list[0]["labels"].append({"name": "escalate:none"})
+        tick = self.tick(gh, "local", self.ROUTING)
+        tick.start_fixes(prs, gh.issue_list)
+        self.assertFalse(tick.crew.start.called)
+        self.assertIn(("status", 101, "status:blocked", ("status:in-review",)), gh.events)
+
+    def test_escalated_fix_falls_back_when_the_paid_harness_is_down(self):
+        routing = cfg(harness="local", fix_runs=3, escalation=[{"harness": "kiro", "fix_runs": 2}],
+                      fallback={"after_minutes": 30, "to": ["local"]})
+        gh, prs = self.setup(3)
+        tick = self.tick(gh, "local", routing, {"local": beat()})
+        tick.start_fixes(prs, gh.issue_list)
+        self.assertTrue(tick.crew.start.called)
+
+
+class Review(Base):
+    def prs(self, *labels):
+        return [pr_item(1, "needs-qa", "agent:backend-dev", *labels)]
+
+    def test_only_the_reviewer_crew_starts_the_review(self):
+        routing = cfg(reviewer="claude")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "QA_CLONE", Path(tmp)):
+            for me, expected in (("local", False), ("claude", True)):
+                gh = RecGH()
+                tick = self.tick(gh, me, routing)
+                tick.start_qa(self.prs(), [])
+                self.assertEqual(tick.crew.start.called, expected, me)
+            marker = d.latest_marker([{"body": gh.has("comment", 1)[0][2]}], "qa")
+            self.assertEqual(marker["crew"], "claude")
+
+    def test_approval_auto_approves_on_green_checks_without_a_run(self):
+        gh = RecGH()
+        tick = self.tick(gh, "local")
+        tick.start_qa(self.prs("approval:auto"), [])
+        self.assertFalse(tick.crew.start.called)
+        self.assertIn(("status", 1, "status:qa-passed", ("needs-qa",)), gh.events)
+        marker = d.latest_marker([{"body": gh.has("comment", 1)[0][2]}], "qa")
+        self.assertEqual((marker["sha"], marker["skipped"]), ("sha1", True))
+
+    def test_no_review_pr_is_seen_through_by_the_work_harness(self):
+        routing = cfg(roles={"spec-author": {"harness": "kiro", "review": False}})
+        d.activate(REPO, {**PROJECT, "role_names": ["backend-dev", "spec-author"]})
+        prs = [pr_item(1, "needs-qa", "agent:spec-author")]
+        local = self.tick(RecGH(), "local", routing)
+        local.start_qa(prs, [])
+        self.assertEqual(local.gh.events, [])
+        kiro = self.tick(RecGH(), "kiro", routing)
+        kiro.start_qa(prs, [])
+        self.assertTrue(kiro.gh.has("status", 1))
+
+    def test_ci_failure_still_goes_back_to_the_agent_without_review(self):
+        gh = RecGH(failed=[{"name": "CI OK", "annotations": "boom", "logs": "log"}])
+        tick = self.tick(gh, "local")
+        tick.start_qa(self.prs("approval:auto"), [])
+        self.assertIn(("status", 1, "status:changes-requested", ("needs-qa",)), gh.events)
+
+
+class Merge(Base):
+    def test_exactly_one_crew_merges(self):
+        prs = [pr_item(1, "status:qa-passed", "agent:backend-dev")]
+        for me, expected in (("local", True), ("kiro", False)):
+            gh = RecGH()
+            self.tick(gh, me).merge_ready(prs)
+            self.assertEqual(bool([e for e in gh.events if e[0] == "PUT"]), expected, me)
+
+    def test_approval_human_announces_instead_of_merging(self):
+        gh = RecGH()
+        self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev", "approval:human")])
+        self.assertFalse([e for e in gh.events if e[0] == "PUT"])
+        self.assertEqual(self.notes, ["oxidize PR #1 is ready to merge: PR 1"])
+
+    def test_issue_labels_decide_for_the_pr(self):
+        gh = RecGH()
+        tick = self.tick(gh, "local")
+        tick.issue_map = {101: issue(101, ["agent:backend-dev", "approval:human"])}
+        tick.merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
+        self.assertFalse([e for e in gh.events if e[0] == "PUT"])
+
+
+class SpecAuthor(unittest.TestCase):
+    def test_spec_role_gets_the_spec_writing_run(self):
+        d.activate(REPO, PROJECT)
+        spec = d.dev_spec({"number": 9, "title": "Add budgets", "body": "I want budgets"}, "spec-author",
+                          paths=[".kiro/specs/**"])
+        self.assertIn("`requirements.md`, `design.md`, `tasks.md`", spec)
+        self.assertIn("Write no product code", spec)
+        self.assertIn("`.kiro/specs/**`", spec)
+        self.assertIn("I want budgets", spec)
+        self.assertNotIn("Implement GitHub issue", spec)
+
+
+class Projects(unittest.TestCase):
+    def test_activate_sets_the_project(self):
+        d.activate("acme/shop", {"required_checks": ["build"], "targeted_checks": "`go test ./x`"})
+        self.addCleanup(d.activate, REPO, PROJECT)
+        self.assertEqual((d.NAME, d.REPO, d.MARKER), ("shop", "acme/shop", "agent-loop"))
+        self.assertEqual(d.DEV_CLONE, d.BASE.parent / "shop-crew" / "dev")
+        self.assertEqual((d.REQUIRED_CHECKS, d.CI_CHECK), (("build",), "build"))
+        self.assertEqual(d.agent_name("backend-dev"), "shop-backend-dev")
+        self.assertIn("shop-crew/dev", d.WORKTREE_RULE)
+        self.assertIn("`go test ./x`", d.dev_spec({"number": 1, "title": "t", "body": ""}, "dev", paths=[]))
+        self.assertEqual(d.latest_marker([{"body": d.make_marker({"kind": "dev"})}])["kind"], "dev")
+
+    def test_render_agent_sets_name_and_model(self):
+        d.activate("acme/shop", {})
+        self.addCleanup(d.activate, REPO, PROJECT)
+        out = json.loads(d.render_agent(json.dumps({"name": "qa", "prompt": "p"}), "qa", "sonnet"))
+        self.assertEqual(out, {"name": "shop-qa", "prompt": "p", "model": "sonnet"})
+
+
+class RoutingFile(unittest.TestCase):
+    def control(self, content=None, error=None):
+        gh = mock.Mock()
+        gh.r.side_effect = lambda p: p
+        if error:
+            gh.call.side_effect = error
+        else:
+            gh.call.return_value = {"content": base64.b64encode(json.dumps(content).encode()).decode()}
+        return gh
+
+    def test_check_names_the_unknown_harness(self):
+        bad = cfg(escalation=[{"harness": "gpt"}])
+        with self.assertRaisesRegex(ValueError, "defaults names unknown harness.*gpt"):
+            d.check_routing(bad)
+        with self.assertRaisesRegex(ValueError, "projects"):
+            d.check_routing({"harnesses": {"local": {}}})
+
+    def test_a_bad_or_unreadable_file_uses_the_last_good_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "BASE", Path(tmp)), \
+                mock.patch.object(d, "ROUTING_CACHE", Path(tmp) / "routing.cache.json"):
+            with self.assertRaises(RuntimeError):
+                d.load_routing(self.control(error=RuntimeError("GitHub GET -> 404")))
+            good = cfg(harness="kiro")
+            self.assertEqual(d.load_routing(self.control(good)), good)
+            said = []
+            self.assertEqual(d.load_routing(self.control(cfg(harness="gpt")), said.append), good)
+            self.assertEqual(d.load_routing(self.control(error=d.TransientError("503")), said.append), good)
+            self.assertEqual(len(said), 2)
+
+    def test_crew_name_must_be_set(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "CREW_FILE", Path(tmp) / "crew"), \
+                mock.patch.dict(d.os.environ, {}, clear=False):
+            d.os.environ.pop("AGENT_LOOP_CREW", None)
+            with self.assertRaises(RuntimeError):
+                d.crew_name()
+            (Path(tmp) / "crew").write_text("kiro\n")
+            self.assertEqual(d.crew_name(), "kiro")
+
+
+class Heartbeat(unittest.TestCase):
+    def control(self, comments):
+        gh = mock.Mock()
+        gh.r.side_effect = lambda p: p
+        gh.comments.return_value = comments
+        return gh
+
+    ROUTING = {"control": {"status_issue": 1}}
+
+    def test_no_status_issue_means_nothing_is_known(self):
+        self.assertEqual(d.sync_heartbeat(self.control([]), {}, "local", NOW, None), {})
+
+    def test_first_beat_is_posted_and_a_fresh_one_is_left_alone(self):
+        gh = self.control([])
+        health = d.sync_heartbeat(gh, self.ROUTING, "local", NOW, None)
+        self.assertEqual(gh.call.call_args.args[:2], ("POST", "/issues/1/comments"))
+        self.assertEqual(set(health), {"local"})
+        fresh = [{"body": d.heartbeat_body("local", NOW - timedelta(minutes=1), None), "_trusted": True, "id": 5}]
+        gh = self.control(fresh)
+        d.sync_heartbeat(gh, self.ROUTING, "local", NOW, None)
+        gh.call.assert_not_called()
+
+    def test_an_old_beat_or_a_change_of_state_is_patched(self):
+        old = [{"body": d.heartbeat_body("local", NOW - timedelta(minutes=5), None), "_trusted": True, "id": 5}]
+        gh = self.control(old)
+        d.sync_heartbeat(gh, self.ROUTING, "local", NOW, None)
+        self.assertEqual(gh.call.call_args.args[:2], ("PATCH", "/issues/comments/5"))
+        fresh = [{"body": d.heartbeat_body("local", NOW, None), "_trusted": True, "id": 5}]
+        gh = self.control(fresh)
+        health = d.sync_heartbeat(gh, self.ROUTING, "local", NOW, NOW + timedelta(minutes=60))
+        self.assertIn("standing down", gh.call.call_args.args[2]["body"])
+        self.assertEqual(health["local"]["down_until"], NOW + timedelta(minutes=60))
+
+    def test_an_unreadable_status_issue_means_nothing_is_known(self):
+        gh = self.control([])
+        gh.comments.side_effect = d.TransientError("503")
+        self.assertEqual(d.sync_heartbeat(gh, self.ROUTING, "local", NOW, None), {})
+
+
+class EntryPoint(unittest.TestCase):
+    """run(): every project ticks as this Crew; one failing project doesn't stop the rest."""
+
+    def run_it(self, routing, state=None, tick_run=None):
+        seen = []
+
+        def fake_run(tick):
+            seen.append((d.NAME, tick.me, tick.standing_down, d.MAX_DEV_RUNS))
+            if tick_run:
+                tick_run(tick)
+
+        ctx = mock.Mock()
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        self.addCleanup(d.activate, REPO, PROJECT)
+        self.state = tmp / "state.json"
+        if state:
+            self.state.write_text(json.dumps(state))
+        patches = [
+            mock.patch.dict(d.os.environ, {d.TOKEN_ENV: "tok", "AGENT_LOOP_CREW": "kiro"}),
+            mock.patch.object(d, "load_routing", lambda control, say: routing),
+            mock.patch.object(d, "sync_heartbeat", return_value={}),
+            mock.patch.object(d, "STATE_FILE", self.state), mock.patch.object(d, "BASE", tmp),
+            mock.patch.object(d, "_now", lambda: NOW), mock.patch.object(d.Tick, "run", fake_run),
+            mock.patch.object(d, "MAX_DEV_RUNS", 1),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        try:
+            d.run(ctx)
+        except Exception as exc:  # noqa: BLE001
+            self.error = exc
+        return seen
+
+    def routing(self):
+        r = cfg()
+        r["harnesses"]["kiro"] = {"max_runs": 2}
+        r["projects"] = {"devclef/oxidize": dict(PROJECT), "devclef/off": {"enabled": False},
+                         "devclef/localonly": {"crews": ["local"]}, "acme/shop": {}}
+        return r
+
+    def test_ticks_each_enabled_project_as_this_crew(self):
+        def say(tick):
+            tick.say("did something")
+        seen = self.run_it(self.routing(), tick_run=say)
+        self.assertEqual(seen, [("oxidize", "kiro", False, 2), ("shop", "kiro", False, 2)])
+
+    def test_one_failing_project_does_not_stop_the_next(self):
+        def boom(tick):
+            if d.NAME == "oxidize":
+                raise RuntimeError("clone failed")
+        seen = self.run_it(self.routing(), tick_run=boom)
+        self.assertEqual([s[0] for s in seen], ["oxidize", "shop"])
+        self.assertIn("oxidize: clone failed", str(self.error))
+
+    def test_cooldown_is_kept_across_ticks_and_ends(self):
+        later = (NOW + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(all(s[2] for s in self.run_it(self.routing(), {"down_until": later})))
+        earlier = (NOW - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertFalse(any(s[2] for s in self.run_it(self.routing(), {"down_until": earlier})))
+
+    def test_a_run_out_of_credits_starts_the_cooldown_for_later_projects(self):
+        def out(tick):
+            if d.NAME == "oxidize":
+                tick.stand_down = True
+        seen = self.run_it(self.routing(), tick_run=out)
+        self.assertEqual([s[2] for s in seen], [False, True])
+        until = d.parse_github_time(json.loads(self.state.read_text())["down_until"])
+        self.assertEqual(until, NOW + d.COOLDOWN)
+
+    def test_a_crew_not_in_the_routing_file_refuses_to_run(self):
+        r = self.routing()
+        del r["harnesses"]["kiro"]
+        self.assertEqual(self.run_it(r), [])
+        self.assertIn("does not list", str(self.error))
+
+
+if __name__ == "__main__":
+    unittest.main()

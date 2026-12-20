@@ -64,7 +64,12 @@
   },
   "projects": {
     "your-org/your-repo": {
-      "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`"
+      "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`",
+      "dependabot": {
+        "merge": "opt-in",
+        "fix": "opt-in",
+        "major": false
+      }
     }
   }
 }

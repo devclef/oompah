@@ -56,7 +56,7 @@
     - Test added in `tests/test_routing.py`: `test_example_routing_file_has_release_off` (through `main(["check", ...])` and `release_config` returning `None`).
   - _Requirements: R1.6, R7.2_
 
-- [ ] 4. Create the release labels in sync_labels.py
+- [x] 4. Create the release labels in sync_labels.py
   - Agent: `dev` · Depends on: none
   - Scope: `tools/sync_labels.py`, `tests/test_sync_labels.py`
   - Design: "R1 A `release` block per project, off by default" > "Labels"

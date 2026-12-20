@@ -12,6 +12,7 @@
       "about": "OpenCode on a local model",
       "model": null,
       "max_runs": 1,
+      "max_runs_per_project": 1,
       "models": []
     },
     "kiro": {
@@ -21,7 +22,8 @@
         "claude-sonnet-5.5",
         "claude-opus-5.5"
       ],
-      "max_runs": 1
+      "max_runs": 1,
+      "max_runs_per_project": 1
     },
     "claude": {
       "about": "Claude Code",
@@ -30,7 +32,8 @@
         "sonnet",
         "opus"
       ],
-      "max_runs": 1
+      "max_runs": 1,
+      "max_runs_per_project": 1
     }
   },
   "defaults": {

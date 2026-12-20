@@ -90,6 +90,11 @@ Per-harness model: `harnesses.<name>.model` is written into the role agents
 installed on that Crew (`install-agents`, below). `null` leaves the harness's own
 default.
 
+Run limits: `harnesses.<name>.max_runs_per_project` (a whole number, at least 1,
+default 1) caps the dev, fix and QA runs that Crew has in flight for one project.
+`harnesses.<name>.max_runs` (default 1) caps the Crew's total across all enabled
+projects. A run starts only when both allow it. `explain` prints both.
+
 Models in more detail: a harness may list the models it accepts in `models`
 (no list: any). Each accepted model gets its own agent, named
 `<project>-<role>--<model>`. An escalation step may set `model` to run a stronger

@@ -644,6 +644,16 @@ class RoutingFile(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.check_routing({**cfg(), "harnesses": {"local": {"max_runs": "2"}}})
 
+    def test_check_refuses_a_bad_max_runs_per_project(self):
+        for bad in ("2", 0, 1.5, True):
+            routing = cfg()
+            routing["harnesses"]["local"] = {"max_runs_per_project": bad}
+            with self.assertRaisesRegex(ValueError, r"harnesses\.local\.max_runs_per_project", msg=bad):
+                d.check_routing(routing)
+        routing = cfg()
+        routing["harnesses"]["local"] = {"max_runs": 3, "max_runs_per_project": 2}
+        self.assertIs(d.check_routing(routing), routing)
+
     def test_a_bad_or_unreadable_file_uses_the_last_good_copy(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "BASE", Path(tmp)), \
                 mock.patch.object(d, "ROUTING_CACHE", Path(tmp) / "routing.cache.json"):
@@ -872,6 +882,13 @@ class ModelCheckAndExplain(unittest.TestCase):
         text = self.run_explain(routing, "model:opus")
         self.assertIn("claude on sonnet (1 fix runs)", text)
         self.assertIn("review:  by claude on opus", text)
+
+    def test_explain_prints_both_run_limits_for_each_harness(self):
+        routing = self.routing()
+        routing["harnesses"]["claude"].update(max_runs=3, max_runs_per_project=2)
+        text = self.run_explain(routing)
+        self.assertIn("claude: max_runs 3, max_runs_per_project 2", text)
+        self.assertIn("local: max_runs 1, max_runs_per_project 1", text)
 
 
 class SyncLabels(unittest.TestCase):

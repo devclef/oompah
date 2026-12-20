@@ -2440,6 +2440,9 @@ def check_routing(cfg: Any) -> dict:
     for name, harness in cfg["harnesses"].items():
         if not isinstance(harness, dict) or not _count(harness.get("max_runs", 1)):
             raise ValueError(f"harnesses.{name} must be an object, with max_runs a whole number")
+        per_project = harness.get("max_runs_per_project", 1)
+        if not _count(per_project) or per_project < 1:
+            raise ValueError(f"harnesses.{name}.max_runs_per_project must be a whole number of at least 1")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():
@@ -2683,6 +2686,10 @@ def _explain(argv: list[str]) -> int:
     to = policy["fallback"].get("to") or []
     print("if down: " + (f"after {policy['fallback'].get('after_minutes')} min -> {', '.join(to)}"
                         if to else "wait and tell the owner"))
+    print("limits:  " + "; ".join(
+        f"{name}: max_runs {harness.get('max_runs', 1)}, "
+        f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"
+        for name, harness in cfg["harnesses"].items()))
     return 0
 
 

@@ -476,6 +476,67 @@ class ReleaseOne(unittest.TestCase):
         self.assertEqual([b[:2] for b in gh.bodies if b[1] == "/pulls"], [])
         self.assertEqual(gh.has("label+"), [])
 
+    WRITES = ("POST", "PUT", "PATCH", "DELETE", "comment", "status", "label+", "label-")
+
+    def test_a_second_tick_creates_nothing_again(self):
+        gh = ReleaseGH('__version__ = "1.4.2"\n')
+        tick, _ = td.make_tick(gh)
+        issue = {**rel_issue(20, "release", "status:ready"), "title": "Cut a release"}
+        tick._release_one(issue, self.rel, [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        first = len(gh.events)
+        tick._release_one(issue, self.rel, [])
+        again = [e for e in gh.events[first:] if e[0] in self.WRITES]
+        self.assertEqual(again, [])
+        self.assertEqual(len(gh.pull_list), 1)
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def half_done(self, pulls=()):
+        """Branch release/v1.4.3 made and bumped by an earlier tick, no marker yet."""
+        gh = ReleaseGH('__version__ = "1.4.2"\n', refs=("heads/release/v1.4.3",), pulls=pulls)
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        tick, _ = td.make_tick(gh)
+        tick._release_one({**rel_issue(20, "release", "status:ready"), "title": "Cut a release"},
+                          self.rel, [])
+        return gh, [e for e in gh.events if e[0] in self.WRITES]
+
+    def test_half_done_branch_and_commit_only_add_pr_label_and_marker(self):
+        gh, writes = self.half_done()
+        self.assertEqual([e[:2] for e in writes],
+                         [("POST", "/pulls"), ("label+", 40), ("comment", 20), ("status", 20)])
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
+
+    def test_half_done_with_own_pr_only_adds_the_marker(self):
+        own = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "bot"}}
+        gh, writes = self.half_done(pulls=[own])
+        self.assertEqual([e[:2] for e in writes], [("comment", 20), ("status", 20)])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release")[0]["pr"], 41)
+
+    def test_issue_text_is_never_used_as_a_command(self):
+        import os
+        import subprocess
+        from unittest import mock
+        shell = "$(rm -rf /); `id`"
+        cases = {"accept": (), "refuse": ("release:minor", "release:major")}
+        for name, labels in cases.items():
+            with self.subTest(name), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError) as run, \
+                    mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as popen, \
+                    mock.patch.object(os, "system", side_effect=AssertionError) as system:
+                gh = ReleaseGH('__version__ = "1.4.2"\n')
+                tick, _ = td.make_tick(gh)
+                issue = {**rel_issue(20, "release", "status:ready", *labels),
+                         "title": f"Release {shell}", "body": f"{shell}\n```\n{shell}\n```"}
+                tick._release_one(issue, self.rel, [])
+                for fake in (run, popen, system):
+                    fake.assert_not_called()
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                self.assertEqual(comments[0][2].startswith("Release refused: "), name == "refuse")
+                sent = json.dumps([b[2] for b in gh.bodies]) + comments[0][2]
+                self.assertNotIn("rm -rf", sent)
+                self.assertNotIn("`id`", sent)
+
 
 if __name__ == "__main__":
     unittest.main()

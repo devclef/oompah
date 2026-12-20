@@ -366,6 +366,56 @@ def strip_validation(body: str | None) -> str:
     return _VALIDATION_RE.sub("", body or "")
 
 
+# Paths no role may change unless .github/agents.json hands them to it. Kept equal
+# to tools/pr_policy.py OWNER_ONLY, which runs the `policy` check on every PR.
+OWNER_ONLY_PATHS = [".kiro/**", ".github/**", "scripts/check.sh", ".qa/**", "CLAUDE.md", "AGENTS.md"]
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    """The glob rules of tools/pr_policy.py `glob_to_regex`, which checks every PR's
+    paths, so fix-role selection and the policy check agree: `**/` is any number of
+    leading directories (including none), `**` any characters, `*` any characters but
+    `/`, `?` one character but `/`; the pattern is anchored at both ends."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += r"(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += r".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += r"[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out += r"[^/]"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(rf"^{out}$")
+
+
+def path_matches(path: str, patterns: list[str]) -> bool:
+    """True when `path` matches any glob in `patterns` (see `glob_regex`)."""
+    return any(glob_regex(p).match(path) for p in patterns)
+
+
+def read_agents_json(path: Path | None = None) -> dict:
+    """The project's .github/agents.json, or {} when it can't be read or parsed.
+
+    Defaults to the dispatcher's dev clone, which global_agents_warning keeps on
+    main. A missing or broken file means no roles, never an error the tick must
+    handle.
+    """
+    try:
+        data = json.loads(
+            (path if path is not None else DEV_CLONE / ".github" / "agents.json").read_text())
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def owned_paths(role: str, agents_json: Path | None = None) -> list[str]:
     """The paths `role` may change, from .github/agents.json (role paths, then shared).
     The dispatcher's dev clone is synced to origin/main every tick, so its copy is

@@ -1335,10 +1335,11 @@ class GitHub:
             if lbl != add:
                 self.remove_label(number, lbl)
 
-    def ci_state(self, sha: str) -> str:
-        """success / failure / pending across the required checks on a commit."""
+    def ci_state(self, sha: str, names: list[str] | tuple[str, ...] | None = None) -> str:
+        """success / failure / pending across the given checks on a commit, by default
+        the required ones. REQUIRED_CHECKS is read here: load_project rebinds it."""
         states = []
-        for name in REQUIRED_CHECKS:
+        for name in REQUIRED_CHECKS if names is None else tuple(names):
             runs = self.call("GET", self.r(check_runs_path(sha, name)))
             states.append(check_state(runs.get("check_runs", [])))
         if "failure" in states:

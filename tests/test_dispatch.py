@@ -1618,6 +1618,20 @@ class CheckRunsPath(unittest.TestCase):
         self.assertIn("/repos/devclef/oxidize/commits/abc/check-runs?check_name=CI%20OK", paths)
         self.assertTrue(all(" " not in p for p in paths))
 
+    def test_ci_state_with_names_checks_only_those(self):
+        from unittest import mock
+        gh = d.GitHub("tok")
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc", names=["release"])
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", "release"))])
+        for name in d.REQUIRED_CHECKS:
+            self.assertNotIn(gh.r(d.check_runs_path("abc", name)), paths)
+        with mock.patch.object(gh, "call", return_value={"check_runs": []}) as call:
+            gh.ci_state("abc")
+        paths = [c.args[1] for c in call.call_args_list]
+        self.assertEqual(paths, [gh.r(d.check_runs_path("abc", n)) for n in d.REQUIRED_CHECKS])
+
 
 
 class GlobalAgentsWarning(unittest.TestCase):

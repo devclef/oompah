@@ -151,7 +151,7 @@
     - New tests: one `active_runs` case and one `claim` return-value case in `tests/test_dispatch.py`.
   - _Requirements: R10.1, R10.2_
 
-- [ ] 12. Start a fix run on a red Dependabot pull request
+- [x] 12. Start a fix run on a red Dependabot pull request
   - Agent: `dev` · Depends on: 4, 7, 8, 10, 11
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R6 Fix when red" (`start_dependabot_fix`, `_start_dependabot_fix_one`), "R7 Choosing the fix role", "R9 Dependabot rebases and which branch gets the fix" (R9.3), "R10 Run limits and fairness", "R11 Two Crews never work the same pull request" (fix)

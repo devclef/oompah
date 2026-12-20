@@ -95,5 +95,118 @@ class Project(unittest.TestCase):
         self.assertIn("tools/x.py", dev["permissions"]["rules"][2]["match"])
 
 
+class PerRoleConfig(unittest.TestCase):
+    """The optional mcp, hooks and role_shell maps in .github/agents.json."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        project.init(self.root, "demo", "CLAUDE.md")
+        self.data = json.loads((self.root / ".github/agents.json").read_text())
+
+    def test_absent_keys_leave_the_agent_unchanged(self):
+        dev = project.build(self.root, "dev", self.data)
+        self.assertNotIn("mcpServers", dev)
+        self.assertNotIn("includeMcpJson", dev)
+        self.assertEqual(dev["hooks"], {})
+        self.assertEqual(dev["tools"], ["fs_read", "fs_write", "execute_bash", "grep", "glob"])
+        self.assertEqual(dev["allowedTools"], ["fs_read", "grep", "glob"])
+
+    def test_unknown_roles_are_rejected_with_the_key_and_role(self):
+        for key, config in (("mcp", {"ghost": {}}), ("hooks", {"ghost": {}}),
+                            ("role_shell", {"ghost": []})):
+            data = dict(self.data)
+            data[key] = config
+            with self.assertRaises(ValueError) as caught:
+                project.build(self.root, "dev", data)
+            self.assertIn(key, str(caught.exception))
+            self.assertIn("ghost", str(caught.exception))
+
+    def test_qa_is_an_implicit_role_for_the_optional_maps(self):
+        data = dict(self.data)
+        data.update(mcp={"qa": {"srv": {"command": "run"}}},
+                    hooks={"qa": {"stop": [{"command": "true"}]}},
+                    role_shell={"qa": ["make *"]})
+        qa = project.build(self.root, "qa", data)
+        self.assertEqual(qa["mcpServers"], {"srv": {"command": "run"}})
+        self.assertEqual(qa["hooks"], {"stop": [{"command": "true"}]})
+        self.assertIn("make *", qa["permissions"]["rules"][3]["match"])
+
+    def test_an_mcp_server_without_a_command_is_rejected(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {"fetch": {"args": ["mcp-server-fetch"]}}}
+        with self.assertRaises(ValueError) as caught:
+            project.build(self.root, "dev", data)
+        message = str(caught.exception)
+        self.assertIn("fetch", message)
+        self.assertIn("dev", message)
+        self.assertIn("command", message)
+
+    def test_mcp_servers_render_full_and_minimal_entries(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {
+            "full": {"command": "uvx", "args": ["mcp-server-fetch"], "timeout": 30},
+            "minimal": {"command": "run-server"},
+        }}
+        dev = project.build(self.root, "dev", data)
+        self.assertEqual(dev["mcpServers"], {
+            "full": {"command": "uvx", "args": ["mcp-server-fetch"], "timeout": 30},
+            "minimal": {"command": "run-server"},
+        })
+        self.assertIs(dev["includeMcpJson"], False)
+
+    def test_mcp_tools_and_permissions_keep_their_order(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {
+            "first": {"command": "one"},
+            "second": {"command": "two"},
+        }}
+        dev = project.build(self.root, "dev", data)
+        self.assertEqual(dev["tools"][-2:], ["@first", "@second"])
+        self.assertEqual(dev["allowedTools"][-2:], ["@first", "@second"])
+        self.assertEqual(dev["permissions"]["rules"][-2:], [
+            {"capability": "mcp", "match": ["first/*", "second/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["*"],
+             "exclude": ["first/*", "second/*"], "effect": "deny"},
+        ])
+
+    def test_mcp_rules_never_have_an_empty_match(self):
+        data = dict(self.data)
+        data["mcp"] = {"dev": {"srv": {"command": "run"}}}
+        rules = project.build(self.root, "dev", data)["permissions"]["rules"]
+        mcp_rules = [rule for rule in rules if rule["capability"] == "mcp"]
+        self.assertTrue(mcp_rules)
+        for rule in mcp_rules:
+            self.assertTrue(rule.get("match"))
+        data["mcp"] = {"dev": {}}
+        rules = project.build(self.root, "dev", data)["permissions"]["rules"]
+        self.assertFalse([rule for rule in rules if rule["capability"] == "mcp"])
+
+    def test_hooks_are_emitted_only_for_the_configured_role(self):
+        hooks = {"stop": [{"command": "echo stop"}], "preToolUse": [{"command": "echo pre"}]}
+        data = dict(self.data)
+        data["hooks"] = {"dev": hooks}
+        self.assertEqual(project.build(self.root, "dev", data)["hooks"], hooks)
+        self.assertEqual(project.build(self.root, "qa", data)["hooks"], {})
+
+    def test_role_shell_is_appended_before_qa_filters_git_writes(self):
+        data = dict(self.data)
+        data["role_shell"] = {"dev": ["make *"], "qa": ["make *", "git add bad*", "git commit bad*"]}
+        dev_shell = project.build(self.root, "dev", data)["permissions"]["rules"][3]["match"]
+        qa_shell = project.build(self.root, "qa", data)["permissions"]["rules"][3]["match"]
+        self.assertEqual(dev_shell[-1], "make *")
+        self.assertIn("make *", qa_shell)
+        self.assertNotIn("git add bad*", qa_shell)
+        self.assertNotIn("git commit bad*", qa_shell)
+        self.assertIn("git add .qa*", qa_shell)
+        self.assertIn("git commit *", qa_shell)
+
+    def test_agents_rejects_an_invalid_map_without_writing(self):
+        data = dict(self.data)
+        data["mcp"] = {"ghost": {"srv": {"command": "run"}}}
+        (self.root / ".github/agents.json").write_text(json.dumps(data))
+        self.assertEqual(project.agents(self.root, check=False), 1)
+        self.assertFalse((self.root / ".kiro/agents/dev.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

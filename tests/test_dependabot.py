@@ -668,6 +668,92 @@ class Gate(unittest.TestCase):
         self.assertEqual(len(gh.has("comment", 9)), 1)
         self.assertEqual(len(notes), 1)
 
+    # Tick._dependabot_gate
+
+    SETTINGS = {"merge": "on", "fix": "on", "authors": ["dependabot[bot]"], "major": False}
+    FULL = {"head": {"sha": "f" * 40}}
+
+    @staticmethod
+    def commit(sha, kind="minor", login="dependabot[bot]", verified=True):
+        msg = f"Bump lib\n\nupdate-type: version-update:semver-{kind}\n"
+        return {"sha": sha, "author": {"login": login},
+                "commit": {"message": msg, "verification": {"verified": verified}}}
+
+    def gate(self, commits, files=(), merge=True, major=False):
+        gh, tick, notes = self.make()
+        gh.pr_commits = lambda n: commits
+        gh.pr_files = mock.Mock(return_value=list(files))
+        settings = dict(self.SETTINGS, major=major)
+        return gh, tick, notes, settings
+
+    def run_gate(self, gh, tick, settings, merge=True):
+        return tick._dependabot_gate({"number": 9}, self.FULL, settings, merge)
+
+    def test_untrusted_commit_asks_commits(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, login="someone")])
+        self.assertTrue(self.run_gate(gh, tick, s))
+        mark = d.latest_marker(self.asked(gh), "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "f" * 40, "why": "commits"})
+        self.assertEqual(len(notes), 1)
+
+    def test_seven_bad_commits_name_five_short_shas(self):
+        commits = [self.commit(str(i) * 40, verified=False) for i in range(1, 8)]
+        gh, tick, notes, s = self.gate(commits)
+        self.assertTrue(self.run_gate(gh, tick, s))
+        body = gh.has("comment", 9)[0][2]
+        self.assertEqual(re.findall(r"\b(\d{7})\b", body), [str(i) * 7 for i in range(1, 6)])
+        self.assertNotIn("6" * 7, body)
+        self.assertNotIn("1" * 8, body)
+
+    def test_major_bump_posts_one_note_and_no_label(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")])
+        self.assertTrue(self.run_gate(gh, tick, s))
+        comments = gh.has("comment", 9)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("`dependabot.major` is false", comments[0][2])
+        self.assertEqual(d.latest_marker(self.asked(gh), "dependabot-major"), {"kind": "dependabot-major"})
+        self.assertEqual(gh.has("label+", 9), [])
+        self.assertEqual(gh.has("status", 9), [])
+        self.assertEqual(len(notes), 1)
+        gh.comments_by[9] = self.asked(gh)
+        before = list(gh.events)
+        self.assertTrue(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, before)
+        self.assertEqual(len(notes), 1)
+
+    def test_untrusted_major_marker_does_not_stop_the_note(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")])
+        gh.comments_by[9] = [{"body": d.make_marker({"kind": "dependabot-major"}), "_trusted": False}]
+        self.assertTrue(self.run_gate(gh, tick, s))
+        self.assertEqual(len(gh.has("comment", 9)), 1)
+        self.assertEqual(len(notes), 1)
+
+    def test_major_allowed_does_not_stop(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40, kind="major")], major=True)
+        self.assertFalse(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+
+    def test_workflow_path_asks_when_merging(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=[".github/workflows/x.yml"])
+        self.assertTrue(self.run_gate(gh, tick, s, merge=True))
+        mark = d.latest_marker(self.asked(gh), "dependabot-ask")
+        self.assertEqual(mark, {"kind": "dependabot-ask", "sha": "f" * 40, "why": "workflows"})
+        self.assertIn("changes `.github/`", gh.has("comment", 9)[0][2])
+
+    def test_workflow_path_ignored_when_not_merging(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=[".github/workflows/x.yml"])
+        gh.pr_files.side_effect = AssertionError("pr_files not needed")
+        self.assertFalse(self.run_gate(gh, tick, s, merge=False))
+        gh.pr_files.assert_not_called()
+        self.assertEqual(gh.events, [])
+
+    def test_clean_minor_bump_passes_and_writes_nothing(self):
+        gh, tick, notes, s = self.gate([self.commit("1" * 40)], files=["requirements.txt"])
+        self.assertFalse(self.run_gate(gh, tick, s))
+        self.assertEqual(gh.events, [])
+        self.assertEqual(notes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

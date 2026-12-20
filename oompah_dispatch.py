@@ -208,6 +208,22 @@ def agent_name(role: str, model: str | None = None) -> str:
 _DEPENDS_RE = re.compile(r"(?im)^\**depends on:?\**\s*(.+)$")
 _BLOCKED_RE = re.compile(r"(?i)blocked by\s+((?:#\d+[\s,]*)+)")
 _CLOSES_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)")
+_UPDATE_TYPE_RE = re.compile(r"(?im)^\s*update-type:\s*version-update:semver-(\w+)")
+
+
+def is_major_bump(commits: list[dict], authors: list[str]) -> bool:
+    """True when a listed author's commit says semver-major, or no listed
+    author's commit states an update type. Commits by other authors are ignored."""
+    stated = False
+    for commit in commits:
+        if (commit.get("author") or {}).get("login") not in authors:
+            continue
+        message = (commit.get("commit") or {}).get("message") or ""
+        for match in _UPDATE_TYPE_RE.finditer(message):
+            stated = True
+            if match.group(1).lower() == "major":
+                return True
+    return not stated
 
 
 def label_names(item: dict) -> set[str]:

@@ -1982,6 +1982,11 @@ class Tick:
             if pr is None and self._nothing_ahead_of_main(local):
                 self.dev_run_made_no_commits(issue, marker, branch)
                 continue
+            if marker.get("fix") and pr is not None:
+                conflict_problem = self._conflict_fix_problem(pr, local)
+                if conflict_problem:
+                    self.conflict_fix_failed(issue, pr, marker, conflict_problem)
+                    continue
             git(DEV_CLONE, "push", "--force-with-lease", "origin",
                 f"{local}:refs/heads/{branch}", token=self.token)
             if pr is None:
@@ -2010,6 +2015,72 @@ class Tick:
             return int(ahead.strip()) == 0
         except (RuntimeError, ValueError, AttributeError):
             return False
+
+    def _conflict_fix_problem(self, pr: dict, local: str) -> str | None:
+        """Why a conflict fix run did not finish its merge, or None when it did.
+
+        Only a fix run started for the dispatcher's conflict feedback is checked:
+        any other fix run has no conflict to resolve. The branch must carry no
+        conflict markers and a merge commit that brings origin/main in."""
+        feedback = latest_marker(self.gh.comments(pr["number"]), "feedback")
+        if not feedback or feedback.get("source") != "conflict":
+            return None
+        try:
+            files = self._conflict_marker_files(local)
+        except RuntimeError as exc:
+            return f"could not be checked for conflict markers: {http_reason(exc)}"
+        if files:
+            shown = ", ".join(f"`{name}`" for name in files[:5])
+            return f"still has conflict markers in {shown}" + (" and more" if len(files) > 5 else "")
+        if not self._has_origin_main_merge(local):
+            return "has no merge commit with `origin/main` as a parent"
+        return None
+
+    def _conflict_marker_files(self, local: str) -> list[str]:
+        """Tracked files on `local` that still contain conflict markers."""
+        try:
+            out = git(DEV_CLONE, "grep", "-l", "-E", r"^(<{7}|={7}|>{7})", local, "--",
+                      token=self.token)
+        except RuntimeError as exc:
+            if str(exc).rstrip().endswith("failed:"):
+                return []  # git grep exits 1 with no output when nothing matches
+            raise
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def _has_origin_main_merge(self, local: str) -> bool:
+        """True when a commit on `local` that main does not have is a merge commit
+        whose second parent is origin/main. When main moved on during the run, an
+        earlier main commit counts too: it is an ancestor of origin/main."""
+        try:
+            main = git(DEV_CLONE, "rev-parse", "origin/main", token=self.token).strip()
+            log = git(DEV_CLONE, "rev-list", "--parents", f"origin/main..{local}", token=self.token)
+        except RuntimeError:
+            return False
+        for line in log.splitlines():
+            parts = line.split()
+            if len(parts) < 3:  # not a merge commit
+                continue
+            if main and main in parts[1:]:
+                return True
+            for parent in parts[2:]:  # the first parent is the branch itself
+                try:
+                    git(DEV_CLONE, "merge-base", "--is-ancestor", parent, "origin/main",
+                        token=self.token)
+                except RuntimeError:
+                    continue
+                return True
+        return False
+
+    def conflict_fix_failed(self, issue: dict, pr: dict, marker: dict, problem: str) -> None:
+        """A conflict fix run passed but did not finish the merge. Treat it as failed:
+        do not push, block the issue once, and leave the PR for a human."""
+        n = issue["number"]
+        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
+        self.gh.comment(n, f"The conflict fix run `{marker['task_id']}` for PR #{pr['number']} "
+                           f"{problem}. The run is treated as failed and its branch was not pushed. "
+                           "A human needs to finish the merge.")
+        self.notify(f"{NAME} #{n} blocked: conflict fix run {problem}")
+        self.say(f"#{n}: conflict fix run failed: {problem}")
 
     def dev_run_made_no_commits(self, issue: dict, marker: dict, branch: str) -> None:
         """A dev run that passed but left its branch level with main: nothing to open a PR

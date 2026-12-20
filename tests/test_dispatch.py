@@ -1370,6 +1370,88 @@ class EmptyFixRun(unittest.TestCase):
         self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")), gh.events)
 
 
+class ConflictFixCompletion(unittest.TestCase):
+    """A conflict fix run is not done until the merge is committed without markers.
+
+    The Task Runner can call a run passed while the agent committed conflict
+    markers, or committed something else without ever committing the merge.
+    Both are treated as failed: nothing is pushed and the issue is blocked.
+    """
+
+    def finish(self, *, grep="", log="", main="mainsha", run="runsha", source="conflict"):
+        from unittest import mock
+        gh = RecGH()
+        gh.comments_by[105] = [{"body": d.make_marker({"kind": "dev", "task_id": "T1",
+                                                       "role": "backend-dev", "fix": True}),
+                                "_trusted": True}]
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "feedback", "source": source,
+                                                     "sha": "sha5"}), "_trusted": True}]
+        tick, notes = make_tick(gh)
+        git_calls = []
+
+        def fake_git(cwd, *args, token=None):
+            git_calls.append(args)
+            if args[0] == "grep":
+                return grep
+            if args[0] == "rev-parse":
+                return main if args[1] == "origin/main" else run
+            if args[0] == "rev-list":
+                return log
+            if args[0] == "merge-base":
+                return ""
+            return ""
+
+        with mock.patch.object(d, "git", fake_git):
+            tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                                 [pr_item(5, "status:changes-requested")],
+                                 {"T1": {"status": "completed"}})
+        return gh, notes, git_calls
+
+    def test_remaining_conflict_markers_fail_without_push(self):
+        gh, notes, git_calls = self.finish(grep="src/a.py\n", log="c1 p1 mainsha")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("conflict markers", note)
+        self.assertIn("src/a.py", note)
+        self.assertIn("treated as failed", note)
+        self.assertIn("not pushed", note)
+        self.assertTrue(notes)
+
+    def test_missing_origin_main_merge_parent_fails_without_push(self):
+        gh, notes, git_calls = self.finish(log="c1 p1")
+        self.assertFalse(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 5), [])
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("no merge commit with `origin/main` as a parent", note)
+        self.assertIn("treated as failed", note)
+        self.assertTrue(notes)
+
+    def test_successful_conflict_fix_pushes_and_returns_to_needs_qa(self):
+        gh, _, git_calls = self.finish(log="c1 p1 mainsha")
+        push = next(a for a in git_calls if a[0] == "push")
+        self.assertEqual(push[-1], "kirocrew/task/T1:refs/heads/agent/backend-dev/issue-105")
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+        self.assertIn(("status", 105, "status:in-review", ("status:in-progress",)), gh.events)
+        self.assertEqual(gh.has("status", 105)[0][2], "status:in-review")
+
+    def test_earlier_main_commit_counts_when_main_moved_during_the_run(self):
+        gh, _, git_calls = self.finish(log="c1 p1 oldmain", main="newmain")
+        self.assertTrue(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+
+    def test_non_conflict_fix_does_not_check_the_merge(self):
+        gh, _, git_calls = self.finish(grep="src/a.py\n", log="c1 p1", source="qa")
+        self.assertFalse(any(a[0] == "grep" for a in git_calls))
+        self.assertTrue(any(a[0] == "push" for a in git_calls))
+        self.assertIn(("status", 5, "needs-qa", ("status:changes-requested", "status:qa-passed")),
+                      gh.events)
+
+
 class TransientRunRetry(unittest.TestCase):
     """A run that failed in the Task Runner itself is started again, up to MAX_RUN_RETRIES."""
 

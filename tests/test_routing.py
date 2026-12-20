@@ -1030,6 +1030,20 @@ class ReleaseRouting(unittest.TestCase):
                 self.assertIs(block["allowed"], False)
                 self.assertIsNone(d.release_config(example, repo))
 
+    def test_example_routing_file_has_release_off(self):
+        import contextlib
+        import io
+        path = Path(__file__).resolve().parents[1] / "routing.example.json"
+        example = json.loads(json.dumps(ROUTING))
+        self.assertEqual(example["projects"]["your-org/your-repo"]["release"],
+                         {"allowed": False, "version_file": "oompah_dispatch.py", "tag_format": "v{version}"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = d.main(["check", str(path)])
+        self.assertEqual(code, 0)
+        self.assertIn("routing.example.json: OK", out.getvalue())
+        self.assertIsNone(d.release_config(example, "your-org/your-repo"))
+
     def test_release_line(self):
         self.assertEqual(d.release_line(self.routing(), REPO), "release: off")
         self.assertEqual(d.release_line(self.routing({"allowed": False}), REPO), "release: off")

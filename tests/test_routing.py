@@ -1030,6 +1030,49 @@ class ReleaseRouting(unittest.TestCase):
                 self.assertIs(block["allowed"], False)
                 self.assertIsNone(d.release_config(example, repo))
 
+    def test_release_line(self):
+        self.assertEqual(d.release_line(self.routing(), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": False}), REPO), "release: off")
+        self.assertEqual(d.release_line(self.routing({"allowed": True}), "devclef/unknown"), "release: off")
+        self.assertEqual(
+            d.release_line(self.routing({"allowed": True}), REPO),
+            "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: no)")
+        custom = self.routing({"allowed": True, "version_file": "pkg/version.py", "tag_format": "release-{version}",
+                               "auto_after_merge": True, "rollout": True})
+        self.assertEqual(
+            d.release_line(custom, REPO),
+            "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: yes)")
+
+    def explain_lines(self, routing):
+        """Run explain for REPO/dev on its own routing.json; return the stdout lines."""
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(routing))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = d._explain([str(path), REPO, "dev"])
+        self.assertEqual(code, 0)
+        return out.getvalue().splitlines()
+
+    def test_explain_prints_release_off(self):
+        cases = {"no block": self.routing(),
+                 "allowed false": self.routing({"allowed": False}),
+                 "repo not in projects": self.routing({"allowed": True}, repo="devclef/other-fake")}
+        for name, routing in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.explain_lines(routing)[-1], "release: off")
+
+    def test_explain_prints_release_on(self):
+        routing = self.routing({"allowed": True, "version_file": "pkg/version.py",
+                                "tag_format": "release-{version}", "auto_after_merge": True})
+        lines = self.explain_lines(routing)
+        want = "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: no)"
+        self.assertEqual(lines[-1], want)
+        limits = next(i for i, line in enumerate(lines) if line.startswith("limits:"))
+        self.assertGreater(lines.index(want), limits)
+
 
 if __name__ == "__main__":
     unittest.main()

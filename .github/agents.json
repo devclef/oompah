@@ -10,11 +10,15 @@
       "tools/**",
       "templates/**",
       "routing.example.json"
+    ],
+    "spec-author": [
+      ".kiro/specs/**"
     ]
   },
   "descriptions": {
     "dev": "oompah engineer: the dispatcher (Python, standard library only), its tools and tests.",
-    "qa": "oompah independent reviewer: checks a PR against its ticket and README.md, writes .qa/verdict.json."
+    "qa": "oompah independent reviewer: checks a PR against its ticket and README.md, writes .qa/verdict.json.",
+    "spec-author": "oompah spec author: turns a feature request into requirements.md, design.md and tasks.md under .kiro/specs/. Writes no code."
   },
   "shell": [
     "python3 *"

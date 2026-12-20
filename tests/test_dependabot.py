@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -269,10 +270,16 @@ class Author(unittest.TestCase):
 
 class Commits(unittest.TestCase):
     AUTHORS = ["dependabot[bot]"]
+    MARKER = "oompah"
 
     def setUp(self):
-        d.activate(REPO)
-        self.addCleanup(d.activate, REPO)
+        # trusted_fix_shas reads the active project's marker regex. Set it directly
+        # instead of activate(), so a later test file's project stays active.
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        self.addCleanup(setattr, d, "_MARKER_RE", d._MARKER_RE)
+        d.MARKER = self.MARKER
+        d._MARKER_RE = re.compile(
+            r"<!--\s*" + re.escape(self.MARKER) + r"\s+(\{.*?\})\s*-->", re.S)
 
     def commit(self, sha, login="dependabot[bot]", verified=True):
         return {"sha": sha,

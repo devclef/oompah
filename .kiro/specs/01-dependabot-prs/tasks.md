@@ -114,7 +114,7 @@
     - New tests: `Gate` class in `tests/test_dependabot.py`.
   - _Requirements: R2.4, R5.4, R8.3, R8.4_
 
-- [ ] 9. Merge green Dependabot pull requests
+- [x] 9. Merge green Dependabot pull requests
   - Agent: `dev` · Depends on: 1, 3, 4, 8
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R5 Merge when green", "R10 Run limits and fairness" (R10.4 only), "R11 Two Crews never work the same pull request" (merge only)

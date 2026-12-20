@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,16 @@ OWNERSHIP = {
     "exclude_from_size": ["Cargo.lock"],
     "max_changed_lines": 10,
 }
+README = Path(__file__).resolve().parents[1] / "README.md"
+
+
+def readme_agents_example():
+    """The one .github/agents.json example in README's "Add a project" section."""
+    section = README.read_text().split("## Add a project", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"```json\n(.*?)```", section, re.S)
+    if len(blocks) != 1:
+        raise AssertionError(f"expected one .github/agents.json example, found {len(blocks)}")
+    return section, json.loads(blocks[0])
 
 
 def f(name, add=1, rem=0):
@@ -84,6 +95,21 @@ class Project(unittest.TestCase):
         (self.root / "scripts/check.sh").write_text("mine\n")
         project.init(self.root, "demo", "CLAUDE.md")
         self.assertEqual((self.root / "scripts/check.sh").read_text(), "mine\n")
+
+    def test_init_writes_empty_optional_role_maps(self):
+        project.init(self.root, "demo", "CLAUDE.md")
+        data = json.loads((self.root / ".github/agents.json").read_text())
+        for key in project.ROLE_MAPS:
+            self.assertEqual(data[key], {})
+        self.assertIsNone(project.validate(data))
+
+    def test_empty_optional_role_maps_do_not_change_generated_agents(self):
+        project.init(self.root, "demo", "CLAUDE.md")
+        data = json.loads((self.root / ".github/agents.json").read_text())
+        without = {key: value for key, value in data.items() if key not in project.ROLE_MAPS}
+        for role in ("dev", "qa"):
+            self.assertEqual(project.render(self.root, role, data),
+                             project.render(self.root, role, without))
 
     def test_shell_and_owner_only_come_from_agents_json(self):
         project.init(self.root, "demo", "CLAUDE.md")
@@ -392,6 +418,51 @@ class PerRoleConfig(unittest.TestCase):
                     self.assertIn("make *", shell)
                 self.assertEqual(run_agents(root, check=False)[0], 0)
                 self.assertEqual(run_agents(root, check=True)[0], 0)
+
+
+class ReadmeAgentsExample(unittest.TestCase):
+    """The .github/agents.json example in README.md's "Add a project" section."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        with contextlib.redirect_stdout(io.StringIO()):
+            project.init(self.root, "demo", "CLAUDE.md")
+        self.section, self.example = readme_agents_example()
+
+    def test_example_documents_all_three_optional_keys(self):
+        for key in project.ROLE_MAPS:
+            self.assertIn(key, self.example)
+        self.assertIn("Crew image must provide", self.section)
+        self.assertIn("`playwright-mcp`", self.section)
+
+    def test_example_is_valid(self):
+        self.assertIsNone(project.validate(self.example))
+
+    def test_example_gives_qa_the_playwright_mcp_server(self):
+        qa = project.build(self.root, "qa", self.example)
+        self.assertEqual(qa["mcpServers"], {
+            "playwright": {
+                "command": "playwright-mcp",
+                "args": ["--headless", "--isolated", "--executable-path", "/usr/bin/chromium"],
+            }
+        })
+        self.assertIs(qa["includeMcpJson"], False)
+        self.assertEqual(qa["tools"][-1], "@playwright")
+        self.assertEqual(qa["allowedTools"][-1], "@playwright")
+        self.assertEqual(qa["permissions"]["rules"][-2:], [
+            {"capability": "mcp", "match": ["playwright/*"], "effect": "allow"},
+            {"capability": "mcp", "match": ["*"],
+             "exclude": ["playwright/*"], "effect": "deny"},
+        ])
+
+    def test_example_hooks_and_role_shell_reach_only_their_role(self):
+        dev = project.build(self.root, "dev", self.example)
+        self.assertEqual(dev["hooks"], self.example["hooks"]["dev"])
+        qa_shell = project.build(self.root, "qa", self.example)["permissions"]["rules"][3]["match"]
+        dev_shell = dev["permissions"]["rules"][3]["match"]
+        for pattern in self.example["role_shell"]["qa"]:
+            self.assertIn(pattern, qa_shell)
+            self.assertNotIn(pattern, dev_shell)
 
 
 def run_agents(root, check):

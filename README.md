@@ -204,6 +204,49 @@ publishes the file and its checksum.
 5. `python3 tools/sync_labels.py owner/repo path/to/routing.json`
 6. Give the token access to it, then run `install-agents` on each Crew.
 
+`.github/agents.json` may carry three optional maps, keyed by role (`qa` is
+implicit, so it needs no entry under `roles`):
+
+- `mcp`: `{role: {server: {"command": ..., "args": [...], "timeout": ...}}}`.
+  The role's generated agent gets those MCP servers. `command` and `args` are
+  what the Crew runs to start one; `timeout` is optional.
+- `hooks`: `{role: {...}}`, a hooks object emitted into that role's generated
+  agent file as is.
+- `role_shell`: `{role: ["<command pattern>", ...]}`, extra shell commands the
+  role may run on top of `shell`.
+
+One `.github/agents.json` using all three, giving `qa` a `playwright` MCP
+server:
+
+```json
+{
+  "roles": {
+    "dev": ["src/**", "tests/**"]
+  },
+  "mcp": {
+    "qa": {
+      "playwright": {
+        "command": "playwright-mcp",
+        "args": ["--headless", "--isolated", "--executable-path", "/usr/bin/chromium"]
+      }
+    }
+  },
+  "hooks": {
+    "dev": {
+      "stop": [{"command": "scripts/check.sh"}]
+    }
+  },
+  "role_shell": {
+    "qa": ["npx playwright *"]
+  }
+}
+```
+
+The Crew image must provide the `playwright-mcp` command, and the Chromium at
+the path `args` names. The generated `qa` agent then lists the server under
+`mcpServers`, grants its tools, and denies every MCP server not named in
+`agents.json`.
+
 Agents are installed as `<project>-<role>` so projects don't collide on a Crew.
 Every Crew runs one check command for all projects
 (`taskrunner.test_command`), so each project keeps it at `scripts/check.sh`,

@@ -12,6 +12,9 @@
   "descriptions": {},
   "shell": [],
   "owner_only": [],
+  "mcp": {},
+  "hooks": {},
+  "role_shell": {},
   "exclude_from_size": [
     ".kiro/specs/**"
   ],

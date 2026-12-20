@@ -226,10 +226,23 @@ class RunState(unittest.TestCase):
         self.assertEqual(d.run_state({"status": "cancelled"}), "failed")
 
 
+def fake_pr(n, role="backend-dev"):
+    """A full pull request as the dispatcher opens it for issue n + 100."""
+    return {"number": n, "user": {"login": "bot", "type": "User"},
+            "head": {"sha": f"sha{n}", "ref": d.branch_for(n + 100, role), "repo": {"full_name": d.REPO}}}
+
+
 class FakeGH:
+    pr_role = "backend-dev"
+
     def call(self, method, path, body=None):
+        if "/pulls?state=open" in path:
+            return []
         n = int(path.rsplit("/", 1)[1])
-        return {"head": {"sha": f"sha{n}", "ref": f"branch-{n}"}, "number": n}
+        return fake_pr(n, self.pr_role)
+
+    def login(self):
+        return "bot"
 
     def r(self, p):
         return p
@@ -336,6 +349,7 @@ class RecGH:
         self.events, self.issue_list, self.pulls = [], list(issues), pulls or {}
         self.merge_error, self.failed = merge_error, list(failed)
         self.comments_by, self.rerun_ok = {}, True
+        self.pr_role = "backend-dev"
 
     def r(self, p):
         return p
@@ -345,6 +359,11 @@ class RecGH:
 
     def issues(self, state="open"):
         return [] if state == "closed" else self.issue_list
+
+    open_pulls = d.GitHub.open_pulls
+
+    def list(self, path):
+        return self.call("GET", path) or []
 
     def comments(self, n):
         return self.comments_by.get(n, [])
@@ -359,9 +378,11 @@ class RecGH:
         self.events.append((method, path))
         if method == "PUT" and self.merge_error:
             raise RuntimeError(self.merge_error)
+        if method == "GET" and "/pulls?state=open" in path:
+            return [fake_pr(n, self.pr_role) for n in sorted(self.pulls)]
         if method == "GET" and "/pulls/" in path:
             n = int(path.rsplit("/", 1)[1])
-            return {"head": {"sha": f"sha{n}", "ref": f"b{n}"}}
+            return fake_pr(n, self.pr_role)
         if method == "GET" and "/issues/" in path:
             n = int(path.rsplit("/", 1)[1])
             return {**issue(n, list(getattr(self, "issue_labels", {}).get(n, []))),

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import oompah_dispatch as d  # noqa: E402
 from test_dispatch import PROJECT, RecGH, issue, make_tick, pr_item  # noqa: E402
+from test_dispatch import fake_pr  # noqa: E402
 
 REPO = "devclef/oxidize"
 ROUTING = json.loads((Path(__file__).resolve().parents[1] / "routing.example.json").read_text())
@@ -335,7 +336,7 @@ class Races(Base):
     def test_a_pr_merged_meanwhile_is_left_alone(self):
         gh = RecGH()
         gh.call = lambda method, path, body=None: gh.events.append((method, path)) or {
-            "state": "closed", "head": {"sha": "sha1", "ref": "b1"}}
+            **fake_pr(1), "state": "closed"}
         self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])
         self.assertFalse([e for e in gh.events if e[0] == "PUT"])
         self.assertFalse(gh.has("status"))
@@ -445,7 +446,7 @@ class Notes(Base):
             calls.append(method)
             if method == "PUT":
                 raise RuntimeError(gh.merge_error)
-            return {"head": {"sha": "sha1", "ref": "b1"}, "state": "open" if calls.count("GET") < 2 else "closed",
+            return {**fake_pr(1), "state": "open" if calls.count("GET") < 2 else "closed",
                     "merged": calls.count("GET") >= 2}
         gh.call = call
         self.tick(gh, "local").merge_ready([pr_item(1, "status:qa-passed", "agent:backend-dev")])

@@ -222,6 +222,27 @@ def closes_issue(body: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def own_ticket_pr(full: dict, login: str, repo: str, issue: dict | None) -> int | None:
+    """The issue a PR closes, only when the dispatcher opened it for that issue: its own
+    login, a branch in this repo, named for the issue's role. A "Closes #n" line in
+    anyone else's PR adopts nothing. Missing keys give None."""
+    if issue is None:
+        return None
+    role = issue_role(issue)
+    if role is None:
+        return None
+    try:
+        n = closes_issue(full.get("body"))
+        if n is None or full["user"]["login"] != login:
+            return None
+        head = full["head"]
+        if (head["repo"] or {})["full_name"] != repo or head["ref"] != branch_for(n, role):
+            return None
+    except (KeyError, TypeError):
+        return None
+    return n
+
+
 def make_marker(data: dict) -> str:
     return f"<!-- {MARKER} {json.dumps(data, sort_keys=True)} -->"
 
@@ -1290,6 +1311,9 @@ class GitHub:
     def issues(self, state: str = "open") -> list[dict]:
         return self.list(self.r(f"/issues?state={state}"))
 
+    def open_pulls(self) -> list[dict]:
+        return self.list(self.r("/pulls?state=open"))
+
     def comments(self, number: int) -> list[dict]:
         me = self.login()
         items = self.list(self.r(f"/issues/{number}/comments"))
@@ -1582,6 +1606,26 @@ class Tick:
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
+
+    def pull(self, n: int) -> dict:
+        """The full pull request `n`: from this tick's open list, else one GET (cached)."""
+        if n not in self.pulls:
+            self.pulls[n] = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
+        return self.pulls[n]
+
+    def own_ticket_issue(self, pr: dict) -> int | None:
+        """The issue `pr` closes, only when the dispatcher opened it for that issue."""
+        n = closes_issue(pr.get("body"))
+        if n is None:
+            return None
+        full = pr if "head" in pr else self.pull(pr["number"])
+        if n not in self.issue_map:
+            try:
+                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
+            except RuntimeError:
+                self.issue_map[n] = {}
+        return own_ticket_pr(full, self.gh.login(), REPO, self.issue_map.get(n) or None)
 
     # Routing ─ who handles what
     def policy(self, issue: dict | None, pr: dict | None = None) -> dict:
@@ -1688,6 +1732,7 @@ class Tick:
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
         self.issue_map = {i["number"]: i for i in issues}
+        self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
         self.merge_ready(prs)

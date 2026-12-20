@@ -226,10 +226,25 @@ class RunState(unittest.TestCase):
         self.assertEqual(d.run_state({"status": "cancelled"}), "failed")
 
 
+def fake_pr(n, role="backend-dev"):
+    """A full pull request as the dispatcher opens it for issue n + 100."""
+    return {"number": n, "body": f"Closes #{n + 100}", "user": {"login": "bot", "type": "User"},
+            "head": {"sha": f"sha{n}", "ref": d.branch_for(n + 100, role), "repo": {"full_name": d.REPO}}}
+
+
 class FakeGH:
+    pr_role = "backend-dev"
+
     def call(self, method, path, body=None):
+        if "/pulls?state=open" in path:
+            return []
         n = int(path.rsplit("/", 1)[1])
-        return {"head": {"sha": f"sha{n}", "ref": f"branch-{n}"}, "number": n}
+        if "/issues/" in path:
+            return issue(n, [f"agent:{self.pr_role}"])
+        return fake_pr(n, self.pr_role)
+
+    def login(self):
+        return "bot"
 
     def r(self, p):
         return p
@@ -336,6 +351,7 @@ class RecGH:
         self.events, self.issue_list, self.pulls = [], list(issues), pulls or {}
         self.merge_error, self.failed = merge_error, list(failed)
         self.comments_by, self.rerun_ok = {}, True
+        self.pr_role = "backend-dev"
 
     def r(self, p):
         return p
@@ -345,6 +361,11 @@ class RecGH:
 
     def issues(self, state="open"):
         return [] if state == "closed" else self.issue_list
+
+    open_pulls = d.GitHub.open_pulls
+
+    def list(self, path):
+        return self.call("GET", path) or []
 
     def comments(self, n):
         return self.comments_by.get(n, [])
@@ -359,13 +380,23 @@ class RecGH:
         self.events.append((method, path))
         if method == "PUT" and self.merge_error:
             raise RuntimeError(self.merge_error)
+        if method == "GET" and "/pulls?state=open" in path:
+            return [fake_pr(n, self.role_of(n + 100)) for n in sorted(self.pulls)]
         if method == "GET" and "/pulls/" in path:
             n = int(path.rsplit("/", 1)[1])
-            return {"head": {"sha": f"sha{n}", "ref": f"b{n}"}}
+            return fake_pr(n, self.role_of(n + 100))
         if method == "GET" and "/issues/" in path:
             n = int(path.rsplit("/", 1)[1])
-            return {**issue(n, list(getattr(self, "issue_labels", {}).get(n, []))),
-                    "state": getattr(self, "issue_state", {}).get(n, "open")}
+            labels = list(getattr(self, "issue_labels", {}).get(n, []))
+            if not any(lbl.startswith("agent:") for lbl in labels):
+                labels.append(f"agent:{self.role_of(n)}")
+            return {**issue(n, labels), "state": getattr(self, "issue_state", {}).get(n, "open")}
+
+    def role_of(self, n):
+        """The role of issue n: its agent: label in issue_labels or issue_list, else pr_role."""
+        labels = list(getattr(self, "issue_labels", {}).get(n, []))
+        labels += [lbl["name"] for i in self.issue_list if i["number"] == n for lbl in i["labels"]]
+        return next((lbl.split(":", 1)[1] for lbl in labels if lbl.startswith("agent:")), self.pr_role)
 
     def ci_state(self, sha):
         return "failure" if self.failed else "success"
@@ -398,8 +429,9 @@ def make_tick(gh):
 
 
 def pr_item(n, *labels):
-    return {"number": n, "title": f"PR {n}", "body": f"Closes #{n + 100}",
-            "labels": [{"name": l} for l in labels]}
+    """An open PR the dispatcher opened for issue n + 100, as the /pulls list gives it."""
+    role = next((l.split(":", 1)[1] for l in labels if l.startswith("agent:")), "backend-dev")
+    return {**fake_pr(n, role), "title": f"PR {n}", "labels": [{"name": l} for l in labels]}
 
 
 class Claim(unittest.TestCase):
@@ -535,6 +567,7 @@ class CloseHumanMerged(unittest.TestCase):
         from unittest import mock
         gh = mock.Mock()
         gh.r.side_effect = lambda p: p
+        gh.login.return_value = "bot"
         calls = []
 
         def call(method, path, body=None):
@@ -543,13 +576,15 @@ class CloseHumanMerged(unittest.TestCase):
                 return closed_prs
             if method == "GET" and path.startswith("/issues/"):
                 return {"number": int(path.rsplit("/", 1)[1]), "state": issue_state,
-                        "labels": [{"name": "status:in-review"}]}
+                        "labels": [{"name": "status:in-review"}, {"name": "agent:backend-dev"}]}
             return {}
         gh.call.side_effect = call
         return gh, calls
 
     def test_closes_issue_of_merged_pr(self):
-        gh, calls = self._gh([{"number": 5, "body": "Closes #7", "merged_at": "2026-01-01T00:00:00Z"}])
+        gh, calls = self._gh([{**fake_pr(5), "body": "Closes #7", "merged_at": "2026-01-01T00:00:00Z",
+                               "head": {"sha": "sha5", "ref": d.branch_for(7, "backend-dev"),
+                                        "repo": {"full_name": d.REPO}}}])
         tick, _ = make_tick(gh)
         tick.close_human_merged([issue(7, ["status:in-review", "agent:backend-dev"])], [])
         self.assertIn(("PATCH", "/issues/7", {"state": "closed", "state_reason": "completed"}), calls)

@@ -517,6 +517,26 @@ class Claim(unittest.TestCase):
         self.assertIn(("status", 2, "status:in-progress", ("status:ready",)), gh.events)
         self.assertEqual(len([e for e in gh.events if e[0] == "POST"]), 1)
 
+    def test_claim_reports_whether_a_run_started(self):
+        from unittest import mock
+        ready = issue(79, ["status:ready", "agent:backend-dev"])
+        with mock.patch.object(d, "checkout_base", lambda *a: None), \
+                mock.patch.object(d, "dev_spec", lambda *a: "s"):
+            gh = RecGH()
+            tick, _ = make_tick(gh)
+            self.assertTrue(tick.claim([ready], []))
+
+            gh = RecGH()
+            tick, _ = make_tick(gh)
+            self.assertFalse(tick.claim([], []))
+            tick.crew.start.assert_not_called()
+
+            gh = RecGH()
+            tick, _ = make_tick(gh)
+            tick.crew.start.side_effect = RuntimeError("Task Runner is down")
+            self.assertFalse(tick.claim([ready], []))
+            tick.crew.start.assert_called_once()
+
 
 class MergeReady(unittest.TestCase):
     """Auto-merge mode (OXIDIZE_AUTO_MERGE=1)."""
@@ -1149,6 +1169,16 @@ class OneRunAtATime(unittest.TestCase):
         self.assertEqual(d.active_runs([], [theirs], {}, mine), 0)
         running = {"TASK_a": {"running": True, "status": "running"}}
         self.assertEqual(d.active_runs([], [ours], running, mine), 1)  # one run, not two
+
+    def test_in_progress_pr_counts_against_the_run_limit(self):
+        ours = pr_item(5, "status:in-progress")
+        theirs = pr_item(6, "status:in-progress")
+        self.tick.owned = {ours["number"]: self.tick.me, theirs["number"]: "claude"}
+        ready = [issue(79, ["status:ready", "agent:backend-dev"])]
+        self.assertFalse(self.tick.claim(ready, [ours, theirs]))
+        self.assertEqual(self.started(), 0)
+        self.assertTrue(self.tick.claim(ready, [theirs]))
+        self.assertEqual(self.started(), 1)
 
     # 2. Task Runner runs count too, and the larger of label and run counts wins.
 

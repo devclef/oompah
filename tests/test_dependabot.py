@@ -1532,5 +1532,225 @@ class Fix(_FixCase):
                 self.assertNotIn("start_dependabot_fix", order)
 
 
+# Tick.finish_dependabot_runs
+
+FIX_SHAS = ("e" * 40, "f" * 40)
+NOW = d.datetime(2026, 12, 1, 12, 0, tzinfo=d.timezone.utc)
+
+
+class FakeGit:
+    """`git` double: `rev-list --count` gives `ahead`, `rev-list` gives `shas`, and
+    `push` fails with `push_error` when set. Every call is recorded."""
+
+    def __init__(self, ahead=2, shas=FIX_SHAS, push_error=None):
+        self.ahead, self.shas, self.push_error, self.calls = ahead, list(shas), push_error, []
+
+    def __call__(self, cwd, *args, token=None):
+        self.calls.append((cwd, args, token))
+        if args[:2] == ("rev-list", "--count"):
+            return str(self.ahead)
+        if args[:1] == ("rev-list",):
+            return "\n".join(self.shas)
+        if args[:1] == ("push",) and self.push_error:
+            raise RuntimeError(self.push_error)
+        return ""
+
+    def pushes(self):
+        return [c for c in self.calls if c[1][:1] == ("push",)]
+
+
+class FinishGH(FixGH):
+    """FixGH whose fresh `GET /pulls/<n>` returns `fresh_pr`."""
+
+    def __init__(self, fresh_pr=None, **kw):
+        super().__init__(**kw)
+        self.fresh_pr = fresh_pr
+
+    def call(self, method, path, body=None):
+        if method == "GET" and re.fullmatch(r"/pulls/\d+", path):
+            self.events.append((method, path))
+            return self.fresh_pr or bot_pr(int(path.rsplit("/", 1)[1]))
+        return super().call(method, path, body)
+
+
+def start_marker(task_id="task-1", crew="local", sha=BOT_SHA):
+    return {"body": d.make_marker({"kind": "dependabot-fix", "task_id": task_id, "role": "dev", "crew": crew,
+                                   "tier": crew, "sha": sha, "base": BASE_SHA}), "_trusted": True}
+
+
+class Finish(_FixCase):
+    """A finished fix run is pushed to the PR's own branch with a lease, or its
+    outcome is recorded once; another Crew's run is left alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.git = FakeGit()
+        p = mock.patch.object(d, "git", self.git)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def make(self, cfg=None, prs=None, me="local", **gh_kw):
+        prs = prs if prs is not None else [bot_pr(7, d.L_PROGRESS, "agent:dev")]
+        gh = FinishGH(**gh_kw)
+        notes = []
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append, cfg=cfg or fix_cfg(), me=me)
+        tick.pulls = {p["number"]: p for p in prs}
+        gh.comments_by[7] = [start_marker()]
+        self.addCleanup(self.assert_no_dependabot_mention, gh)
+        return gh, tick, notes
+
+    def assert_no_dependabot_mention(self, gh):
+        for e in gh.has("comment"):
+            self.assertFalse(e[2].lstrip().startswith("@dependabot"), e[2])
+
+    def finish(self, tick, runs, prs=None):
+        tick.finish_dependabot_runs(prs or list(tick.pulls.values()), runs)
+
+    def results(self, gh, n=7):
+        return d.all_markers(gh.comments_by.get(n, []), "dependabot-fix-result")
+
+    def test_run_calls_finish_after_finish_qa_even_when_dependabot_is_off(self):
+        for cfg in ({}, fix_cfg("off")):
+            with self.subTest(cfg=cfg):
+                _, tick, _ = self.make(cfg)
+                order = []
+                tick.crew.runs.return_value = {}
+                patches = [mock.patch.object(d, "ensure_clone", lambda *a: None),
+                           mock.patch.object(d, "global_agents_warning", lambda *a: None),
+                           mock.patch.object(tick.gh, "open_pulls", lambda: [], create=True),
+                           mock.patch.object(tick.gh, "issues", create=True, new=lambda state="open": [])]
+                for s in ("finish_dev_runs", "finish_qa_runs", "finish_dependabot_runs", "merge_ready",
+                          "merge_dependabot", "close_human_merged", "release", "start_qa", "start_fixes",
+                          "claim", "start_dependabot_fix"):
+                    patches.append(mock.patch.object(tick, s, lambda *a, s=s: order.append(s) or False))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    tick.run()
+                self.assertEqual(order[:3], ["finish_dev_runs", "finish_qa_runs", "finish_dependabot_runs"])
+
+    def test_passed_run_with_commits_pushes_with_lease_and_records_shas(self):
+        gh, tick, notes = self.make()
+        self.finish(tick, {"task-1": {"status": "completed"}})
+        ref = "dependabot/pip/lib-7"
+        self.assertEqual(self.git.pushes(), [(d.DEV_CLONE, (
+            "push", f"--force-with-lease=refs/heads/{ref}:{BOT_SHA}", "origin",
+            f"kirocrew/task/task-1:refs/heads/{ref}"), "tok")])
+        self.assertEqual(self.results(gh), [{"kind": "dependabot-fix-result", "task_id": "task-1",
+                                             "sha": BOT_SHA, "commits": True, "pushed": list(FIX_SHAS)}])
+        self.assertEqual(d.trusted_fix_shas(gh.comments_by[7]), set(FIX_SHAS))
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+        self.assertEqual(self.asks(gh), [])
+        tick.crew.start.assert_not_called()
+
+    def test_refused_push_records_moved(self):
+        gh, tick, _ = self.make()
+        self.git.push_error = "git push failed: ! [rejected] (stale info)"
+        self.finish(tick, {"task-1": {"status": "completed"}})
+        self.assertEqual(len(self.git.pushes()), 1)
+        self.assertEqual(self.results(gh), [{"kind": "dependabot-fix-result", "task_id": "task-1",
+                                             "sha": BOT_SHA, "commits": False, "moved": True}])
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+        self.assertEqual(self.asks(gh), [])
+
+    def test_wrong_branch_asks_branch_and_pushes_nothing(self):
+        main_pr, agent_pr, user_pr = bot_pr(7), bot_pr(7), bot_pr(7)
+        main_pr["head"] = {**main_pr["head"], "ref": "main"}
+        agent_pr["head"] = {**agent_pr["head"], "ref": "agent/dev/7"}
+        user_pr["user"] = {"login": "dependabot[bot]", "type": "User"}
+        for name, fresh in (("main", main_pr), ("agent", agent_pr), ("not-dependabot", user_pr)):
+            with self.subTest(name=name):
+                self.git.calls.clear()
+                gh, tick, _ = self.make(fresh_pr=fresh)
+                self.finish(tick, {"task-1": {"status": "completed"}})
+                self.assertEqual(self.git.pushes(), [])
+                self.assert_asked_only(gh, tick, "branch")
+                self.assertEqual([m["commits"] for m in self.results(gh)], [False])
+
+    def test_empty_run_records_and_second_empty_on_the_sha_asks(self):
+        self.git.ahead = 0
+        gh, tick, notes = self.make()
+        self.finish(tick, {"task-1": {"status": "completed"}})
+        self.assertEqual(self.results(gh), [{"kind": "dependabot-fix-result", "task_id": "task-1",
+                                             "sha": BOT_SHA, "commits": False}])
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+        self.assertEqual(self.asks(gh), [])
+        self.assertEqual(self.git.pushes(), [])
+        # A second run on the same SHA also makes no commits.
+        gh, tick, notes = self.make()
+        gh.comments_by[7] = [start_marker("task-0"), empty_result("task-0"), start_marker("task-1")]
+        self.finish(tick, {"task-1": {"status": "completed"}})
+        self.assertEqual(d.dependabot_empty_runs(gh.comments_by[7], BOT_SHA), 2)
+        self.assertEqual([m["why"] for m in self.asks(gh)], ["empty"])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_failed_or_resumed_as_another_agent_asks_run_failed(self):
+        for name, runs in (("failed", {"task-1": {"status": "failed", "error": "step 2 failed: tests"}}),
+                           ("resumed", {"task-1~2": {"status": "completed", "agent": "kirocrew"}})):
+            with self.subTest(name=name):
+                self.git.calls.clear()
+                gh, tick, notes = self.make()
+                self.finish(tick, runs)
+                self.assert_asked_only(gh, tick, "run-failed")
+                self.assertEqual([m["commits"] for m in self.results(gh)], [False])
+                self.assertEqual(self.git.pushes(), [])
+                self.assertEqual(len(notes), 1)
+
+    def test_out_of_credits_run_is_not_counted_and_stands_down(self):
+        gh, tick, notes = self.make()
+        self.finish(tick, {"task-1": {"status": "failed", "error": "usage limit reached"}})
+        self.assertEqual(self.results(gh), [{"kind": "dependabot-fix-result", "task_id": "task-1",
+                                             "sha": BOT_SHA, "commits": False, "unavailable": True}])
+        self.assertEqual(d.dependabot_fix_attempts_by(gh.comments_by[7]), {})
+        self.assertEqual(d.dependabot_empty_runs(gh.comments_by[7], BOT_SHA), 0)
+        self.assertTrue(tick.stand_down)
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+        self.assertEqual(self.asks(gh), [])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_running_run_and_recorded_result_do_nothing_more(self):
+        gh, tick, notes = self.make()
+        self.finish(tick, {"task-1": {"status": "running"}})
+        self.assertEqual(gh.writes(), [])
+        gh.comments_by[7].append(empty_result("task-1"))
+        self.finish(tick, {"task-1": {"status": "completed"}})
+        self.assertEqual(gh.has("comment"), [])
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+        self.assertEqual(self.git.calls, [])
+        self.assertEqual(notes, [])
+
+    def test_other_crews_run_is_untouched(self):
+        gh, tick, notes = self.make()
+        gh.comments_by[7] = [start_marker(crew="other")]
+        tick.health = {"local": {"at": NOW}, "other": {"at": NOW}}
+        with mock.patch.object(d, "_now", lambda: NOW):
+            self.finish(tick, {"task-1": {"status": "completed"}})
+        self.assertEqual(gh.writes(), [])
+        self.assertEqual(self.git.calls, [])
+        self.assertEqual(notes, [])
+        self.assertEqual(tick.owned[7], "other")
+
+    def test_stale_other_crew_gets_one_stranded_note_over_two_ticks(self):
+        gh, tick, notes = self.make()
+        gh.comments_by[7] = [start_marker(crew="other")]
+        health = {"local": {"at": NOW}, "other": {"at": NOW - d.timedelta(hours=2)}}
+        with mock.patch.object(d, "_now", lambda: NOW):
+            for _ in range(2):
+                t = d.Tick(gh, mock.Mock(), "tok", notify=notes.append, cfg=fix_cfg(), me="local",
+                           health=health)
+                t.pulls = dict(tick.pulls)
+                self.finish(t, {})
+        stranded = [e for e in gh.has("comment", 7) if d.all_markers([{"body": e[2], "_trusted": True}],
+                                                                     "stranded")]
+        self.assertEqual(len(stranded), 1)
+        self.assertEqual(len(gh.has("comment")), 1)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(self.results(gh), [])
+        self.assertEqual(gh.has("label-"), [])
+        self.assertEqual(self.git.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

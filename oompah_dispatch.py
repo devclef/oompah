@@ -2531,7 +2531,10 @@ class Tick:
         the planned version: one POST /git/refs, never PATCH or DELETE. The marker
         check and the ref read before the POST keep it to one tag and one notice."""
         n, tag, sha7 = issue["number"], marker["tag"], merge_sha[:7]
-        if all_markers(self.gh.comments(n), "release-tag"):
+        tagged = all_markers(self.gh.comments(n), "release-tag")
+        if tagged:
+            if tagged[-1].get("sha") == merge_sha:
+                self._watch_release(issue, tagged[-1], rel, merge_sha)
             return
         found = self._tag_commit(tag)
         if found == merge_sha:
@@ -2577,6 +2580,44 @@ class Tick:
         self.gh.comment(n, f"Tagged {tag} on {sha7}.\n\n"
                            + make_marker({"kind": "release-tag", "tag": tag, "sha": merge_sha}))
         self.say(f"#{n}: tagged {tag} on {sha7}")
+
+    def _watch_release(self, issue: dict, marker: dict, rel: dict, merge_sha: str) -> None:
+        """Watch the Release run the tag push started (design R5). Reached only with
+        this Crew's trusted `release-tag` marker on merge_sha. No run or a run not
+        completed waits. A first failure re-runs the failed jobs once, recorded by a
+        `release-rerun` marker read before the POST. A failure of a later attempt
+        blocks once with each failed job's steps and log tail. The tag is never
+        touched. On success the release must exist; a missing one waits. Rollout
+        (R5.5, R6) is not started here yet."""
+        n, tag = issue["number"], marker["tag"]
+        run = self.gh.release_run(tag, merge_sha)
+        if run is None or run.get("status") != "completed":
+            return
+        if run.get("conclusion") != "success":
+            reruns = all_markers(self.gh.comments(n), "release-rerun")
+            attempt = run.get("run_attempt") or 1
+            if not reruns:
+                self.gh.call("POST", self.gh.r(f"/actions/runs/{run['id']}/rerun-failed-jobs"))
+                self.gh.comment(n, f"Release workflow failed on {tag}; re-running its failed jobs once.\n\n"
+                                   + make_marker({"kind": "release-rerun", "run_id": run["id"],
+                                                  "attempt": attempt}))
+                self.say(f"#{n}: release run for {tag} failed; re-running its failed jobs once")
+                return
+            if attempt <= (reruns[-1].get("attempt") or 0):
+                return  # the re-run has not started yet
+            jobs = self.gh.call("GET", self.gh.r(f"/actions/runs/{run['id']}/jobs?per_page=100")).get("jobs", [])
+            sections = []
+            for job in jobs:
+                if job.get("conclusion") != "failure":
+                    continue
+                log = log_tail(self.gh.text(self.gh.r(f"/actions/jobs/{job['id']}/logs")))
+                sections.append(f"Job `{job['name']}`, failing step: {failed_steps(job)}\n{log}")
+            logs = "\n\n".join(sections) or "(no failed job was found for this run)"
+            self.block(n, f"Release workflow failed again on {tag} after one re-run. "
+                          f"The tag stays. Needs a human.\n\n{logs}", label_names(issue))
+            return
+        if self.gh.release_by_tag(tag) is None:
+            return  # the release is made by the run's last step; check again next tick
 
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:

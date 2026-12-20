@@ -330,6 +330,22 @@ class ReleaseGH(td.RecGH):
         self.ci = "pending"  # state of the required checks on every commit
         self.compare = "ahead"  # status of GET /compare/<sha>...main
         self.tag_objects = {}  # annotated tag object sha -> GET /git/tags/<sha> body
+        self.run = None  # what release_run returns
+        self.release = None  # what release_by_tag returns
+        self.jobs = []  # GET /actions/runs/<id>/jobs
+        self.logs = {}  # job id -> log text
+
+    def release_run(self, tag, sha):
+        self.events.append(("release_run", tag, sha))
+        return self.run
+
+    def release_by_tag(self, tag):
+        self.events.append(("release_by_tag", tag))
+        return self.release
+
+    def text(self, path):
+        self.events.append(("text", path))
+        return self.logs[int(path.split("/")[-2])]
 
     def ci_state(self, sha, names=None):
         self.events.append(("ci", sha) if names is None else ("ci", sha, tuple(names)))
@@ -372,6 +388,10 @@ class ReleaseGH(td.RecGH):
             return {"status": self.compare}
         if method == "GET" and path.startswith("/git/tags/"):
             return self.tag_objects[path.removeprefix("/git/tags/")]
+        if method == "POST" and path.startswith("/actions/runs/") and path.endswith("/rerun-failed-jobs"):
+            return {}
+        if method == "GET" and path.startswith("/actions/runs/") and "/jobs?" in path:
+            return {"jobs": self.jobs}
         raise AssertionError(f"unexpected call {method} {path}")
 
     def raw(self, path):
@@ -784,6 +804,133 @@ class TagRelease(unittest.TestCase):
                 self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
                 self.assertEqual(gh.refs["tags/v1.4.3"]["object"], target)
                 self.assertFalse(d.all_markers(gh.comments_by[20], "release-tag"))
+
+
+class WatchRelease(unittest.TestCase):
+    """_watch_release waits, re-runs a failed Release run once, then blocks with logs."""
+
+    MERGE = "5" * 40
+    RERUN = "/actions/runs/77/rerun-failed-jobs"
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        self.rel = d.release_config(routing(), REPO)
+
+    def make(self):
+        pr = {"number": 40, "state": "closed", "merged": True, "merge_commit_sha": self.MERGE,
+              "head": {"ref": "release/v1.4.3", "sha": "1" * 40}, "user": {"login": "bot"}}
+        gh = ReleaseGH('__version__ = "1.4.2"\n', pulls=[pr])
+        gh.comments_by[20] = [
+            {"body": d.make_marker({"kind": "release", "version": "1.4.3", "tag": "v1.4.3",
+                                    "pr": 40}), "_trusted": True},
+            {"body": d.make_marker({"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}),
+             "_trusted": True}]
+        tick, notes = td.make_tick(gh)
+        return gh, tick, notes
+
+    def tick_once(self, tick, status="status:in-progress"):
+        tick._release_one(rel_issue(20, "release", status), self.rel, [])
+
+    @staticmethod
+    def fake_run(status="completed", conclusion="failure", attempt=1):
+        return {"id": 77, "status": status, "conclusion": conclusion, "run_attempt": attempt}
+
+    def test_failed_release_run_is_rerun_once_then_blocks_with_log(self):
+        gh, tick, notes = self.make()
+        gh.run = self.fake_run()
+        self.tick_once(tick)
+        self.tick_once(tick)  # same failed attempt: the marker stops a second re-run
+        self.assertEqual([b[:2] for b in gh.bodies], [("POST", self.RERUN)])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-rerun"),
+                         [{"kind": "release-rerun", "run_id": 77, "attempt": 1}])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith(
+            "Release workflow failed on v1.4.3; re-running its failed jobs once."))
+        self.assertEqual(gh.has("status"), [])
+
+        # The re-run fails too: block once with each failed job's steps and log tail.
+        gh.run = self.fake_run(attempt=2)
+        gh.jobs = [
+            {"id": 5, "name": "build", "conclusion": "failure",
+             "steps": [{"name": "Compile", "conclusion": "failure"}]},
+            {"id": 6, "name": "lint", "conclusion": "success", "steps": []},
+            {"id": 7, "name": "publish", "conclusion": "failure",
+             "steps": [{"name": "Upload", "conclusion": "failure"}]}]
+        gh.logs = {5: "ok\n##[error]compile broke\n", 7: "ok\n##[error]upload denied\n"}
+        self.tick_once(tick)
+        tick.cfg, tick.me = routing(), "local"  # later ticks see status:blocked and skip it
+        for _ in range(2):
+            tick.release([rel_issue(20, "release", "status:blocked")], [])
+        self.assertEqual([e for e in gh.events if e[0] == "text"],
+                         [("text", "/actions/jobs/5/logs"), ("text", "/actions/jobs/7/logs")])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 2)
+        body = posted[1][2]
+        for want in ("Job `build`, failing step: `Compile`", "compile broke",
+                     "Job `publish`, failing step: `Upload`", "upload denied"):
+            self.assertIn(want, body)
+        self.assertNotIn("lint", body)
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual([b[:2] for b in gh.bodies], [("POST", self.RERUN)])
+        self.assertFalse([b for b in gh.bodies if b[0] in ("PATCH", "DELETE")])
+        self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
+
+    def test_rerun_not_started_yet_waits(self):
+        gh, tick, _ = self.make()
+        gh.comments_by[20].append({"body": d.make_marker(
+            {"kind": "release-rerun", "run_id": 77, "attempt": 1}), "_trusted": True})
+        gh.run = self.fake_run(attempt=1)
+        self.tick_once(tick)
+        self.assertEqual(gh.bodies, [])
+        self.assertEqual(gh.has("comment", 20), [])
+        self.assertEqual(gh.has("status"), [])
+
+    def test_untrusted_rerun_marker_is_ignored(self):
+        gh, tick, _ = self.make()
+        gh.comments_by[20].append({"body": d.make_marker(
+            {"kind": "release-rerun", "run_id": 77, "attempt": 1}), "_trusted": False})
+        gh.run = self.fake_run(attempt=1)
+        self.tick_once(tick)
+        self.assertEqual([b[:2] for b in gh.bodies], [("POST", self.RERUN)])
+        self.assertEqual(gh.has("status"), [])
+
+    def test_no_rollout_while_the_run_is_pending_or_failed(self):
+        cases = {"no run": (None, None),
+                 "in progress": (self.fake_run(status="in_progress", conclusion=None), None),
+                 "failed": (self.fake_run(), None),
+                 "success, release missing": (self.fake_run(conclusion="success"), None)}
+        for name, (run, release) in cases.items():
+            with self.subTest(name):
+                gh, tick, notes = self.make()
+                gh.run, gh.release = run, release
+                self.tick_once(tick)
+                self.assertIn(("release_run", "v1.4.3", self.MERGE), gh.events)
+                self.assertFalse([b for b in gh.bodies if "rollout" in str(b).lower()])
+                self.assertFalse([e for e in gh.events if "rollout" in str(e).lower()])
+                self.assertFalse([b for b in gh.bodies if b[0] in ("PATCH", "DELETE", "PUT")])
+                self.assertEqual(gh.has("status"), [])
+                self.assertEqual(notes, [])
+                if name == "failed":  # only the one re-run and its notice
+                    self.assertEqual([b[:2] for b in gh.bodies], [("POST", self.RERUN)])
+                    self.assertEqual(len(gh.has("comment", 20)), 1)
+                else:
+                    self.assertEqual(gh.bodies, [])
+                    self.assertEqual(gh.has("comment", 20), [])
+                self.assertEqual(name == "success, release missing",
+                                 ("release_by_tag", "v1.4.3") in gh.events)
+
+    def test_a_tag_marker_for_another_commit_is_not_watched(self):
+        gh, tick, _ = self.make()
+        gh.comments_by[20][1] = {"body": d.make_marker(
+            {"kind": "release-tag", "tag": "v1.4.3", "sha": "8" * 40}), "_trusted": True}
+        gh.run = self.fake_run()
+        self.tick_once(tick)
+        self.assertFalse([e for e in gh.events if e[0] == "release_run"])
+        self.assertEqual(gh.bodies, [])
 
 
 class MergeGuard(unittest.TestCase):

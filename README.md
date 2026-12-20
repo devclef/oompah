@@ -159,6 +159,60 @@ Example, matching `routing.example.json`:
 `dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no`, or
 `dependabot: off` when no layer has a `dependabot` object.
 
+### When a Dependabot PR needs a human
+
+The dispatcher adds `status:blocked` to a Dependabot PR (and removes
+`status:in-progress`) when it will not go on alone. That happens when:
+
+- a commit on the PR is not from a listed author, or is not verified;
+- the PR changes `.github/` and would be merged (the token cannot merge
+  workflow changes);
+- only the `policy` check failed, so a fix run cannot help;
+- no single role owns every changed file, or a changed file is owner-only;
+- the PR does not merge cleanly with `main`, so a fix run cannot reproduce CI;
+- every fix tier has used its `fix_runs`;
+- a fix run failed or resumed as another agent, or two fix runs on the same
+  head commit made no commits;
+- the fix commits could not go to the PR's own Dependabot branch;
+- the merge, or the start of a fix run, failed with an error.
+
+The PR gets one comment saying why, ending in "Needs a human. Remove
+`status:blocked` to let the dispatcher try again.", with a `dependabot-ask`
+marker for the head commit. The dispatcher also sends a notice. It asks at most
+once per head commit: a new commit from Dependabot can be asked about again.
+
+A major-version bump with `major: false` is different. It gets one comment per
+PR saying it is left to you, and no `status:blocked`. The dispatcher never
+merges or fixes it.
+
+To retry, fix the cause, then remove `status:blocked` from the PR. The
+dispatcher looks at the PR again on its next tick. If the same problem is still
+there on the same head commit, it skips the PR without a second comment. Fix
+runs are counted per PR across head commits, so once every tier is used up, a
+new fix run starts only when `routing.json` gives a tier more `fix_runs`. Two
+empty fix runs block only their own head commit.
+
+### For the owner
+
+These need changes no role may make (`tools/pr_policy.py` and `.github/**` are
+owner-only):
+
+1. **Let the policy check pass Dependabot PRs.** `tools/pr_policy.py` fails
+   every PR without `Closes #n`, so `policy` is never green on a Dependabot PR
+   and the dispatcher never merges one. Add a rule that accepts a PR whose
+   `user.login` is `dependabot[bot]` with `user.type` `"Bot"` and whose head is
+   in the same repo, with no `Closes #n`. Its files must still pass
+   `check_files` for the role in the PR's single `agent:<role>` label when it
+   has one (the dispatcher adds it with the first fix run), and otherwise must
+   be dependency files you list (for example a new `dependabot_paths` key in
+   `.github/agents.json`). Until then, the dispatcher asks you about each such
+   PR.
+2. **Add the project's `.github/dependabot.yml`.** Only you can add it. To opt
+   PRs in one by one, its `labels:` can add `dependabot:auto`.
+3. **Make CI work on Dependabot PRs.** GitHub runs `pull_request` workflows for
+   Dependabot with a read-only token and no Actions secrets. A project whose
+   `CI OK` needs secrets stays red until you change `.github/workflows`.
+
 ## How the Crews stay out of each other's way
 
 State is on GitHub: status labels and hidden marker comments. Every run's marker

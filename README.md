@@ -74,6 +74,12 @@ To see what a ticket would do without creating it:
   spec sync opens one ticket per task, and those go to the dev harness. Who
   writes the spec and how it is approved is `defaults.roles.spec-author`; change
   it per ticket with `harness:` and `approval:` labels.
+  To route the task tickets from the request, label it `tasks:<label>`: the
+  spec sync puts `<label>` on every ticket it opens from that spec. A request
+  labelled `harness:claude`, `model:opus`, `tasks:harness:kiro` and
+  `tasks:model:amazon-ergo` has its spec written by Claude on Opus and its
+  tasks worked by Kiro on Ergo. The project needs a `spec-author` role and
+  `templates/spec-sync.yml` as `.github/workflows/spec-sync.yml`.
 - **A ticket that keeps failing.** After `fix_runs` fix runs the next harness
   in `escalation` takes the PR branch and the failure history. After the last
   one, you are asked.

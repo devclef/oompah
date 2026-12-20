@@ -166,7 +166,7 @@
     - New tests: `OffByDefault` (fix part) and `Fix` classes in `tests/test_dependabot.py`.
   - _Requirements: R1.3, R1.4, R6.1, R6.2, R6.4, R6.5, R6.8, R7.2, R7.3, R7.5, R9.3, R10.2, R10.3, R11.2, R11.3_
 
-- [ ] 13. Finish Dependabot fix runs and push to the pull request branch
+- [x] 13. Finish Dependabot fix runs and push to the pull request branch
   - Agent: `dev` · Depends on: 12
   - Scope: `oompah_dispatch.py`, `tests/test_dependabot.py`
   - Design: "R6 Fix when red" (`finish_dependabot_runs`, `_finish_dependabot_one`), "R9 Dependabot rebases and which branch gets the fix", "R11 Two Crews never work the same pull request"

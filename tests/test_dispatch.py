@@ -4768,3 +4768,57 @@ class ConditionalGitHub(unittest.TestCase):
             self.assertEqual(first.call("GET", "/repos/o/r/pulls/1"), {"value": 1})
 
         self.assertEqual(shared, {"get_200": 2, "get_304": 1})
+
+    def test_cross_tick_reads_use_disk_cache_and_a_write_forces_fresh_data(self):
+        from unittest import mock
+        read_path = "/repos/o/r/issues/1"
+        write_path = "/repos/o/r/issues/1/comments"
+        server = {"body": b'{"version": 1}', "etag": 'W/"v1"', "calls": []}
+
+        def fake(req, timeout=30):
+            method = req.get_method()
+            server["calls"].append(
+                (method, req.full_url, req.get_header("If-none-match")))
+            if method == "GET":
+                if req.get_header("If-none-match") == server["etag"]:
+                    raise self.not_modified(req)
+                return self.Resp(server["body"], server["etag"])
+            self.assertEqual(method, "POST")
+            self.assertEqual(json.loads(req.data.decode()), {"body": "changed"})
+            server.update(body=b'{"version": 2}', etag='W/"v2"')
+            return self.Resp(b'{"ok": true}', 'W/"write-response"')
+
+        def tick():
+            # A tick is a fresh dispatcher process: only the files in the
+            # temporary cache directory carry over to the next one.
+            cache = d.ETagCache(self.tmp, clock=lambda: self.now[0])
+            counts = d.new_request_counts()
+            return d.GitHub("tok", "o/r", cache=cache, counts=counts), counts
+
+        first, first_counts = tick()
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(first.call("GET", read_path), {"version": 1})
+
+            second, second_counts = tick()
+            self.assertEqual(second.call("GET", read_path), {"version": 1})
+            second.call("POST", write_path, {"body": "changed"})
+
+            third, third_counts = tick()
+            self.assertEqual(third.call("GET", read_path), {"version": 2})
+
+        self.assertEqual(first_counts, {"get_200": 1, "get_304": 0})
+        self.assertEqual(second_counts, {"get_200": 0, "get_304": 1})
+        self.assertEqual(third_counts, {"get_200": 1, "get_304": 0})
+        self.assertEqual(
+            {key: first_counts[key] + second_counts[key] + third_counts[key]
+             for key in first_counts},
+            {"get_200": 2, "get_304": 1},
+        )
+        self.assertEqual(server["calls"], [
+            ("GET", "https://api.github.com" + read_path, None),
+            ("GET", "https://api.github.com" + read_path, 'W/"v1"'),
+            ("POST", "https://api.github.com" + write_path, None),
+            # The write invalidated the repository's cached GETs, so this
+            # tick fetches the changed body instead of replaying version 1.
+            ("GET", "https://api.github.com" + read_path, None),
+        ])

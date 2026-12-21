@@ -295,6 +295,15 @@ its Crew has been silent for longer than `fallback.after_minutes`, or when a run
 of its failed with an out-of-credits or rate-limit error; that Crew then stands
 down for an hour, and the run does not count as an attempt.
 
+### GitHub rate limit
+
+All Crews use the same GitHub token, so they share the token owner's
+5,000-requests-per-hour limit. Reads are conditional: when GitHub answers a GET
+that carries a cached ETag with `304 Not Modified`, the read does not count
+against that limit. The ETag cache lives under `BASE` (`BASE/etags`, with `BASE`
+defaulting to `~/kiro/oompah`) and can be deleted at any time. The next reads
+simply fetch full responses and rebuild it.
+
 ## Set up a Crew
 
 All Crews use the same GitHub account's token, with access to your deployment

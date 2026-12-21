@@ -806,6 +806,43 @@ class RoutingFile(unittest.TestCase):
             self.assertEqual(d.crew_name(), "kiro")
 
 
+class TickBudget(unittest.TestCase):
+    def test_the_default_is_twenty_seconds(self):
+        self.assertEqual(d.TICK_BUDGET_SECS, 20)
+        self.assertEqual(d.tick_budget_secs(cfg(), "local"), 20)
+        self.assertEqual(d.tick_budget_secs({}, "local"), 20)
+        self.assertEqual(d.tick_budget_secs(None, "local"), 20)
+
+    def test_a_harness_can_set_its_own_budget(self):
+        routing = cfg()
+        routing["harnesses"]["local"]["tick_budget_secs"] = 5
+        routing["harnesses"]["kiro"]["tick_budget_secs"] = 90
+        self.assertEqual(d.tick_budget_secs(routing, "local"), 5)
+        self.assertEqual(d.tick_budget_secs(routing, "kiro"), 90)
+        self.assertEqual(d.tick_budget_secs(routing, "claude"), 20)
+
+    def test_check_accepts_whole_seconds_of_at_least_five(self):
+        for value in (5, 6, 20, 120):
+            routing = cfg()
+            routing["harnesses"]["local"]["tick_budget_secs"] = value
+            with self.subTest(value=value):
+                self.assertIs(d.check_routing(routing), routing)
+
+    def test_check_refuses_bad_budgets(self):
+        for bad in ("20", 20.0, None, True, False, 4, 0, -5):
+            routing = cfg()
+            routing["harnesses"]["local"]["tick_budget_secs"] = bad
+            with self.subTest(bad=bad), \
+                    self.assertRaisesRegex(ValueError, r"harnesses\.local\.tick_budget_secs"):
+                d.check_routing(routing)
+
+    def test_the_example_routing_file_sets_a_valid_budget(self):
+        d.check_routing(ROUTING)
+        for name, harness in ROUTING["harnesses"].items():
+            self.assertEqual(d.tick_budget_secs(ROUTING, name), 20)
+            self.assertEqual(harness["tick_budget_secs"], 20)
+
+
 class ControlRepo(unittest.TestCase):
     def test_the_deployment_repository_must_be_named(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "CONTROL_FILE", Path(tmp) / "control"), \

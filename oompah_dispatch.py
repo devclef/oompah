@@ -58,6 +58,13 @@ CREW_FILE = BASE / "crew"  # one line: this Crew's harness name
 CONTROL_FILE = BASE / "control"
 ROUTING_CACHE = BASE / "routing.cache.json"
 STATE_FILE = BASE / "state.json"
+# Dependabot metadata is reusable across ticks, so it lives beside the Crew state
+# rather than in state.json (which also carries the heartbeat summary and rotation).
+DEPENDABOT_CACHE_FILE = BASE / "dependabot-cache.json"
+DEPENDABOT_CACHE = DEPENDABOT_CACHE_FILE
+_DEFAULT_STATE_FILE = STATE_FILE
+_DEFAULT_DEPENDABOT_CACHE_FILE = DEPENDABOT_CACHE_FILE
+_DEFAULT_DEPENDABOT_CACHE = DEPENDABOT_CACHE
 # Markers written before routing existed carry no crew; they belong to this one.
 LEGACY_CREW = "local"
 # How to run this script's commands on a Crew. The loader sets it to itself.
@@ -84,6 +91,11 @@ GUIDE = "CLAUDE.md"
 MAX_DEV_RUNS = 1
 # Task Runner runs this Crew may have in flight on any one project.
 MAX_RUNS_PER_PROJECT = 1
+# Seconds of a tick a Crew may spend starting project runs before the projects it
+# has not reached wait for the next tick.
+TICK_BUDGET_SECS = 20
+# The lowest budget routing.json may set: below this a tick would barely start.
+TICK_BUDGET_MIN_SECS = 5
 # Kill switch for tests and emergencies; the per-item policy decides otherwise.
 AUTO_MERGE = True
 MAX_FIX_ATTEMPTS = 3  # the built-in default for a policy's fix_runs
@@ -121,6 +133,12 @@ CI_RETRY_WAIT = timedelta(minutes=10)
 # Seconds between retries of a safe GitHub request after a 5xx, 429 or network error.
 RETRY_DELAYS = (2, 5)
 _sleep = time.sleep  # replaced in tests
+
+
+def _monotonic() -> float:
+    """The tick's elapsed-time clock; replaced in tests. Seconds since an
+    arbitrary point, so only differences mean anything."""
+    return time.monotonic()
 
 L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
@@ -232,6 +250,253 @@ def is_major_bump(commits: list[dict], authors: list[str]) -> bool:
 
 def label_names(item: dict) -> set[str]:
     return {lbl["name"] if isinstance(lbl, dict) else lbl for lbl in item.get("labels", [])}
+
+
+# ── Dependabot metadata cache ────────────────────────────────────────────────
+#
+# A Dependabot PR changes only when its head moves, and its routing changes only
+# when its labels change. Commits, changed files and completed check runs are
+# therefore reusable across ticks. They live in their own file under the Crew
+# state directory, keyed by repository and head SHA, so another Crew's rotation
+# and cache never decide this Crew's work.
+
+def dependabot_cache_path() -> Path:
+    """The cache file for this Crew. Tests may point BASE, STATE_FILE or a
+    DEPENDABOT_CACHE_* name at a temporary directory; production uses BASE."""
+    if DEPENDABOT_CACHE_FILE != _DEFAULT_DEPENDABOT_CACHE_FILE:
+        return Path(DEPENDABOT_CACHE_FILE)
+    if DEPENDABOT_CACHE != _DEFAULT_DEPENDABOT_CACHE:
+        return Path(DEPENDABOT_CACHE)
+    if STATE_FILE != _DEFAULT_STATE_FILE:
+        return Path(STATE_FILE).parent / "dependabot-cache.json"
+    return Path(BASE) / "dependabot-cache.json"
+
+
+def label_fingerprint(labels: Any) -> str:
+    """A stable fingerprint of a PR's labels; order and duplicate labels do not
+    matter. A changed label set must not reuse metadata cached for another."""
+    if isinstance(labels, str):
+        labels = [labels]
+    elif isinstance(labels, dict):
+        labels = [labels]
+    names = []
+    for label in labels or []:
+        if isinstance(label, dict):
+            label = label.get("name")
+        if isinstance(label, str):
+            names.append(label)
+    joined = "\n".join(sorted(set(names)))
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _cache_check_run(run: Any) -> dict | None:
+    """The parts of a check run the dispatcher reads, as JSON-safe data."""
+    if not isinstance(run, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool):
+        out["id"] = run["id"]
+    for key in ("status", "conclusion", "started_at", "completed_at"):
+        if isinstance(run.get(key), str):
+            out[key] = run[key]
+    output = run.get("output")
+    if isinstance(output, dict) and isinstance(output.get("title"), str):
+        out["output"] = {"title": output["title"]}
+    return out
+
+
+def _completed_check_runs(runs: Any) -> list[dict]:
+    """The reusable part of one check-runs response: only when the newest run
+    has completed, and only completed runs. A pending or absent result is never
+    reused across ticks, so a running check is read again."""
+    if not isinstance(runs, list) or not runs:
+        return []
+    usable = [cached for cached in (_cache_check_run(r) for r in runs) if cached]
+    if not usable:
+        return []
+    latest = max(usable, key=lambda c: c.get("started_at") or "")
+    if latest.get("status") != "completed":
+        return []
+    return [run for run in usable if run.get("status") == "completed"]
+
+
+def _cache_commit(commit: Any) -> dict | None:
+    """The commit fields the Dependabot gate and fix spec read. Corrupt cache
+    entries are reduced to a safe shape rather than trusted."""
+    if not isinstance(commit, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(commit.get("sha"), str):
+        out["sha"] = commit["sha"]
+    author = commit.get("author")
+    if isinstance(author, dict) and isinstance(author.get("login"), str):
+        out["author"] = {"login": author["login"]}
+    body = commit.get("commit")
+    if isinstance(body, dict):
+        inner: dict[str, Any] = {}
+        if isinstance(body.get("message"), str):
+            inner["message"] = body["message"]
+        verification = body.get("verification")
+        if isinstance(verification, dict) and isinstance(verification.get("verified"), bool):
+            inner["verification"] = {"verified": verification["verified"]}
+        if inner:
+            out["commit"] = inner
+    return out
+
+
+def _empty_dependabot_cache() -> dict:
+    return {"version": 1, "repos": {}}
+
+
+def _safe_failed_detail(item: Any) -> dict | None:
+    """The fields ci_failure_comment reads from a failed-check entry."""
+    if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+        return None
+    out = {"name": item["name"],
+           "annotations": item["annotations"] if isinstance(item.get("annotations"), str) else ""}
+    if isinstance(item.get("logs"), str):
+        out["logs"] = item["logs"]
+    return out
+
+
+def _normalise_dependabot_cache(raw: Any) -> dict:
+    """A safe cache: bad JSON, wrong types and half-written entries are dropped
+    instead of reaching the tick. An unreadable cache is simply a cold one."""
+    out = _empty_dependabot_cache()
+    if not isinstance(raw, dict) or not isinstance(raw.get("repos"), dict):
+        return out
+    for repo, entries in raw["repos"].items():
+        if not isinstance(repo, str) or not isinstance(entries, dict):
+            continue
+        kept: dict[str, dict] = {}
+        for sha, entry in entries.items():
+            if not isinstance(sha, str) or not sha or not isinstance(entry, dict):
+                continue
+            number, fingerprint = entry.get("pr"), entry.get("label_fingerprint")
+            if (not isinstance(number, int) or isinstance(number, bool)
+                    or not isinstance(fingerprint, str) or not fingerprint):
+                continue
+            clean: dict[str, Any] = {"pr": number, "label_fingerprint": fingerprint}
+            labels = entry.get("labels")
+            if isinstance(labels, list) and all(isinstance(x, str) for x in labels):
+                clean["labels"] = sorted(set(labels))
+            commits = entry.get("commits")
+            if isinstance(commits, list):
+                safe_commits = [_cache_commit(c) for c in commits]
+                if all(c is not None for c in safe_commits):
+                    clean["commits"] = safe_commits
+            files = entry.get("files")
+            if isinstance(files, list) and all(isinstance(f, str) for f in files):
+                clean["files"] = list(files)
+            check_runs = entry.get("check_runs")
+            if isinstance(check_runs, dict):
+                safe_runs = {}
+                for name, runs in check_runs.items():
+                    completed = _completed_check_runs(runs)
+                    if isinstance(name, str) and completed:
+                        safe_runs[name] = completed
+                if safe_runs:
+                    clean["check_runs"] = safe_runs
+            states = entry.get("check_states")
+            if isinstance(states, dict):
+                safe_states = {name: state for name, state in states.items()
+                               if isinstance(name, str) and state in ("success", "failure")}
+                if safe_states:
+                    clean["check_states"] = safe_states
+            if entry.get("ci_state") in ("success", "failure"):
+                clean["ci_state"] = entry["ci_state"]
+            failed = entry.get("failed_checks")
+            if isinstance(failed, list):
+                safe_failed = [_safe_failed_detail(f) for f in failed]
+                if all(f is not None for f in safe_failed):
+                    clean["failed_checks"] = safe_failed
+            by_check = entry.get("failed_by_check")
+            if isinstance(by_check, dict):
+                safe_by_check = {}
+                for name, item in by_check.items():
+                    if not isinstance(name, str) or not isinstance(item, dict):
+                        continue
+                    detail = _safe_failed_detail(item.get("check"))
+                    if isinstance(item.get("id"), int) and detail is not None:
+                        safe_by_check[name] = {"id": item["id"], "check": detail}
+                if safe_by_check:
+                    clean["failed_by_check"] = safe_by_check
+            kept[sha] = clean
+        if kept:
+            out["repos"][repo] = kept
+    return out
+
+
+def read_dependabot_cache(path: Path | None = None) -> dict:
+    """The saved Dependabot metadata, or an empty cache when it is missing or
+    corrupt. Cache trouble must never stop the tick."""
+    try:
+        raw = json.loads(Path(path or dependabot_cache_path()).read_text())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return _empty_dependabot_cache()
+    return _normalise_dependabot_cache(raw)
+
+
+def write_dependabot_cache(cache: dict, path: Path | None = None) -> None:
+    """Write the cache atomically. A read-only state directory only costs a
+    refetch on the next tick."""
+    try:
+        target = Path(path or dependabot_cache_path())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(json.dumps(cache) + "\n")
+        tmp.replace(target)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+load_dependabot_cache = read_dependabot_cache
+save_dependabot_cache = write_dependabot_cache
+
+
+class DependabotCache:
+    """In-memory view of the Dependabot metadata file. One instance is shared
+    by every project Tick in a dispatcher run, then saved once."""
+    def __init__(self, path: Path | None = None, data: dict | None = None,
+                 autosave: bool = True):
+        self.path = Path(path) if path is not None else dependabot_cache_path()
+        self.data = _normalise_dependabot_cache(data) if data is not None \
+            else read_dependabot_cache(self.path)
+        self.dirty = False
+        # A directly constructed Tick saves each change so a new Tick sees it.
+        # run() shares one store and saves once at the end of the tick.
+        self.autosave = autosave
+
+    def entry(self, repo: str, sha: str, number: int, fingerprint: str,
+              labels: set[str] | list[str]) -> dict:
+        """The current entry for `repo`/`sha`, empty when it is new or its labels
+        changed. Entries for the same PR at an older head SHA are dropped."""
+        repos = self.data.setdefault("repos", {})
+        entries = repos.setdefault(repo, {})
+        for old_sha, old in list(entries.items()):
+            if isinstance(old, dict) and old.get("pr") == number and old_sha != sha:
+                del entries[old_sha]
+                self.dirty = True
+        entry = entries.get(sha)
+        if (not isinstance(entry, dict) or entry.get("pr") != number
+                or entry.get("label_fingerprint") != fingerprint):
+            entry = {"pr": number, "label_fingerprint": fingerprint,
+                     "labels": sorted({x for x in (labels or []) if isinstance(x, str)})}
+            entries[sha] = entry
+            self.dirty = True
+        return entry
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        # Transient per-tick keys and pending check runs stay in memory; only
+        # reusable metadata reaches the file.
+        write_dependabot_cache(_normalise_dependabot_cache(self.data), self.path)
+        self.dirty = False
+
+
+# A descriptive alias for callers that do not need the storage details.
+DependabotCacheStore = DependabotCache
 
 
 def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
@@ -1573,6 +1838,43 @@ def dependabot_settings(cfg: dict | None, repo: str) -> dict | None:
     return out
 
 
+def tick_budget_secs(cfg: dict | None, crew: str) -> int:
+    """The seconds of a tick `crew` may spend starting project runs:
+    `harnesses.<crew>.tick_budget_secs`, or TICK_BUDGET_SECS when routing.json
+    does not set it. check_routing refuses any other value."""
+    harnesses = (cfg or {}).get("harnesses") if isinstance(cfg, dict) else None
+    harness = harnesses.get(crew) if isinstance(harnesses, dict) else None
+    if not isinstance(harness, dict):
+        return TICK_BUDGET_SECS
+    return harness.get("tick_budget_secs", TICK_BUDGET_SECS)
+
+
+def project_order(projects: dict, last: str | None) -> list[tuple[str, dict]]:
+    """Enabled projects in the order this tick starts them.
+
+    The project after `last` (the repository the previous tick started last)
+    comes first, then the rest of the list wraps around, so a tick that stops
+    early hands the next tick the projects it did not reach. `last` is read in
+    the configured order, so a project that has since been disabled still
+    decides where the rotation resumes; an unknown one starts at the top.
+    """
+    enabled = [(repo, project) for repo, project in projects.items()
+               if isinstance(project, dict) and project.get("enabled") is not False]
+    if last not in projects:
+        return enabled
+    names = list(projects)
+    after = names[names.index(last) + 1:] + names[:names.index(last) + 1]
+    rank = {repo: n for n, repo in enumerate(after)}
+    enabled.sort(key=lambda item: rank[item[0]])
+    return enabled
+
+
+def tick_summary(visited: int, enabled: int, elapsed: float) -> dict:
+    """What a completed tick records about its time budget: how many of the
+    enabled projects it started, and how long the whole tick took."""
+    return {"visited": visited, "enabled": enabled, "elapsed": round(elapsed, 3)}
+
+
 def tiers(policy: dict) -> list[tuple[str, int]]:
     """(harness, fix runs) in the order a ticket moves through them. A harness
     appears once: escalating to the one that already failed gains nothing."""
@@ -1668,17 +1970,27 @@ def parse_health(comments: list[dict]) -> dict[str, dict]:
             continue
         out[data["crew"]] = {"at": at, "down_until": parse_github_time(data.get("down_until")),
                              "comment_id": c.get("id")}
+        if isinstance(data.get("tick"), dict):
+            out[data["crew"]]["tick"] = data["tick"]
     return out
 
 
-def heartbeat_body(crew: str, now: datetime, down_until: datetime | None) -> str:
+def heartbeat_body(crew: str, now: datetime, down_until: datetime | None,
+                   summary: dict | None = None) -> str:
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     data = {"crew": crew, "at": stamp, "version": __version__}
     state = "up"
     if down_until and down_until > now:
         data["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
         state = f"standing down until {data['down_until']} (out of credits or over its limit)"
-    return (f"Crew `{crew}`: {state}. oompah {__version__}. Last tick {stamp}.\n\n"
+    text = f"Crew `{crew}`: {state}. oompah {__version__}. Last tick {stamp}."
+    if isinstance(summary, dict) and summary:
+        data["tick"] = summary
+        elapsed = summary.get("elapsed", 0)
+        shown = f"{elapsed:g}" if isinstance(elapsed, (int, float)) else str(elapsed)
+        text += (f" Last tick visited {summary.get('visited', 0)} of "
+                 f"{summary.get('enabled', 0)} projects in {shown}s.")
+    return (f"{text}\n\n"
             f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
 
@@ -2137,17 +2449,345 @@ class Tick:
     # Task Runner runs as of this tick's start, set by run() before any start step.
     runs: dict[str, dict] = field(default_factory=dict)
     me: str = LEGACY_CREW  # this Crew's harness name
+    repo: str = ""  # the project this Tick works; set by run(), else the active one
     cfg: dict = field(default_factory=dict)  # routing.json
     health: dict = field(default_factory=dict)  # heartbeats; empty when unknown
     standing_down: bool = False  # this harness is out of credits: start no runs
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    # Lazy GitHub list snapshots for this Tick's project: {"issues:open": [...], ...}.
+    # One Tick is one project; the key keeps that true if one is ever reused.
+    snapshots: dict[str, dict[str, list[dict]]] = field(default_factory=dict)
+    # Labels by item number, built from the snapshots. The source object is kept so
+    # a caller's freshly built item with the same number never gets stale labels.
+    label_map: dict[int, set[str]] = field(default_factory=dict)
+    _label_sources: dict[int, dict] = field(default_factory=dict)
     # Shared by every project's Tick in one dispatcher tick: {"total": live Crew runs}.
     # Set from Task Runner's run list once, then raised by each start, so a later
     # project sees a slot taken earlier in the same tick.
     crew_total: dict = field(default_factory=dict)
     pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
+    # Dependabot metadata. `dep_cache` is one store for the whole dispatcher
+    # tick; a directly constructed Tick with a repo lazily uses its own file.
+    dep_cache: Any = None
+    cache: Any = None  # accepted alias, for callers that prefer it
+    cache_file: Path | None = None
+    dep_entries: dict[tuple[str, int], dict] = field(default_factory=dict)
+    _dep_store: Any = None
+    _dep_store_loaded: bool = False
+
+    def _snapshot_project(self) -> str:
+        return self.repo or REPO
+
+    def _project_snapshots(self) -> dict[str, list[dict]]:
+        return self.snapshots.setdefault(self._snapshot_project(), {})
+
+    def _remember_labels(self, item: dict) -> None:
+        n = item.get("number")
+        if not isinstance(n, int):
+            return
+        labels = label_names(item)
+        # A full PR list item can omit labels the issue list gave it; a non-empty
+        # snapshot view fills that gap without replacing a real label set.
+        if n not in self.label_map or (not self.label_map[n] and labels):
+            self.label_map[n] = labels
+            self._label_sources[n] = item
+
+    def labels_for(self, item: dict | None) -> set[str]:
+        """`item`'s labels, using the snapshot's label map for snapshot objects.
+
+        A phase may be handed an item it built itself, or a fresh view of one after
+        a label write. That view keeps its own labels instead of reusing a map entry
+        for another object with the same number. A full PR with no `labels` key uses
+        the labels the issue snapshot gave the same PR.
+        """
+        if not item:
+            return set()
+        n = item.get("number")
+        if not isinstance(n, int):
+            return label_names(item)
+        if self._label_sources.get(n) is item:
+            return set(self.label_map[n])
+        if n not in self.label_map:
+            self._remember_labels(item)
+            return set(self.label_map[n])
+        if "labels" not in item:
+            return set(self.label_map[n])
+        return label_names(item)
+
+    def _index_issue_snapshot(self, items: list[dict]) -> None:
+        for item in items:
+            n = item.get("number")
+            if not isinstance(n, int):
+                continue
+            if "pull_request" not in item:
+                self.issue_map.setdefault(n, item)
+            self._remember_labels(item)
+
+    def issue_snapshot(self, state: str = "open") -> list[dict]:
+        """The project's issue list for `state`, fetched at most once per Tick.
+
+        Issues and pull requests share this endpoint; the caller separates them.
+        The lazy closed read lets claim() reuse the same snapshot without making
+        every tick fetch a state it may not need.
+        """
+        snapshots = self._project_snapshots()
+        key = f"issues:{state}"
+        if key not in snapshots:
+            snapshots[key] = self.gh.issues(state)
+            self._index_issue_snapshot(snapshots[key])
+        else:
+            # The map may have been rebuilt for a later run of this Tick.
+            self._index_issue_snapshot(snapshots[key])
+        return snapshots[key]
+
+    def open_pull_snapshot(self) -> list[dict]:
+        """The project's open pull-request list, fetched at most once per Tick."""
+        snapshots = self._project_snapshots()
+        key = "pulls:open"
+        if key not in snapshots:
+            snapshots[key] = self.gh.open_pulls()
+            for pr in snapshots[key]:
+                n = pr.get("number")
+                if isinstance(n, int):
+                    self.pulls[n] = pr
+                    self._remember_labels(pr)
+        return snapshots[key]
+
+    # Dependabot metadata ─ one entry per repository and head SHA, shared by
+    # the merge gate, the fix start and the fix spec.
+    def _dependabot_store(self) -> Any:
+        """The persistent cache for this Tick, or None when no repository is
+        active (unit tests call Tick methods directly). run() passes one store
+        to every project's Tick; a direct Tick with a repo loads its own."""
+        store = self.dep_cache if self.dep_cache is not None else self.cache
+        if store is not None:
+            if isinstance(store, dict):
+                store = DependabotCache(self.cache_file, data=store)
+                self.dep_cache = store
+            return store
+        if not self.repo:
+            return None
+        if not self._dep_store_loaded:
+            self._dep_store = DependabotCache(self.cache_file)
+            self._dep_store_loaded = True
+        return self._dep_store
+
+    def _dep_changed(self) -> None:
+        """Mark the store dirty and save it when this Tick owns the store."""
+        store = self._dependabot_store()
+        if store is None:
+            return
+        store.dirty = True
+        if getattr(store, "autosave", True):
+            store.save()
+
+    def _dep_entry(self, pr: dict, full: dict | None = None) -> dict:
+        """This PR's metadata entry for the current head SHA and label set.
+
+        The per-Tick map makes all phases share one entry. The persistent store
+        keys it by repository and head SHA and drops the entry when either the
+        head or the labels change.
+        """
+        n = pr.get("number") if isinstance(pr, dict) else None
+        if not isinstance(n, int):
+            return {}
+        if full is None:
+            full = pr if "head" in pr else self.pull(n)
+        sha = ((full.get("head") or {}).get("sha")) or ""
+        repo = self._snapshot_project()
+        labels = self.labels_for(pr)
+        if not labels and isinstance(full.get("labels"), list):
+            labels = label_names(full)
+        fingerprint = label_fingerprint(labels)
+        key = (repo, n)
+        entry = self.dep_entries.get(key)
+        if (entry is not None and entry.get("_sha") == sha
+                and entry.get("label_fingerprint") == fingerprint):
+            return entry
+        store = self._dependabot_store()
+        if store is not None and repo and sha:
+            entry = store.entry(repo, sha, n, fingerprint, labels)
+            entry["_sha"] = sha
+            # Persist a head replacement before the API reads: if they fail,
+            # the old head is still gone rather than coming back next tick.
+            if store.dirty and getattr(store, "autosave", True):
+                store.save()
+        else:
+            entry = {"pr": n, "_sha": sha, "label_fingerprint": fingerprint,
+                     "labels": sorted({x for x in labels if isinstance(x, str)})}
+        self.dep_entries[key] = entry
+        return entry
+
+    def _dep_commits(self, pr: dict, full: dict | None = None) -> list[dict]:
+        """PR commits, fetched at most once per Tick and reused across ticks
+        while the head SHA and labels are unchanged."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("commits")
+        if isinstance(cached, list):
+            return cached
+        commits = self.gh.pr_commits(entry["pr"])
+        entry["commits"] = [c for c in commits if isinstance(c, dict)] \
+            if isinstance(commits, list) else []
+        self._dep_changed()
+        return entry["commits"]
+
+    def _dep_files(self, pr: dict, full: dict | None = None) -> list[str]:
+        """Changed file names, shared by the workflow gate and fix-role choice."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("files")
+        if isinstance(cached, list):
+            return cached
+        files = self.gh.pr_files(entry["pr"])
+        entry["files"] = [f for f in files if isinstance(f, str)] \
+            if isinstance(files, list) else []
+        self._dep_changed()
+        return entry["files"]
+
+    def _native_github(self, method: str) -> bool:
+        """True when `method` is GitHub's own implementation. Tests often replace
+        the high-level method with a fake; those fakes keep working and are
+        cached at their own level."""
+        return getattr(type(self.gh), method, None) is getattr(GitHub, method, None)
+
+    def _dep_check_runs(self, entry: dict, name: str) -> list[dict]:
+        """One check-name's runs for this head. The per-Tick entry keeps pending
+        results too; the saved form drops them."""
+        sha = entry.get("_sha") or ""
+        by_name = entry.setdefault("check_runs", {})
+        if name in by_name:
+            return by_name[name]
+        if not sha:
+            return []
+        data = self.gh.call("GET", self.gh.r(check_runs_path(sha, name)))
+        runs = data.get("check_runs", []) if isinstance(data, dict) else []
+        by_name[name] = runs if isinstance(runs, list) else []
+        self._dep_changed()
+        return by_name[name]
+
+    def _dep_check_states(self, pr: dict, full: dict | None = None,
+                          names: list[str] | tuple[str, ...] | None = None) -> dict[str, str]:
+        """State of each required check, sharing check-run reads with the merge
+        gate and the failure-feedback path."""
+        entry = self._dep_entry(pr, full)
+        wanted = tuple(REQUIRED_CHECKS if names is None else names)
+        cache = entry.setdefault("_check_states_cache", {})
+        if wanted in cache:
+            return dict(cache[wanted])
+        if self._native_github("check_states"):
+            states = {name: check_state(self._dep_check_runs(entry, name)) for name in wanted}
+        else:
+            saved = entry.get("check_states")
+            if (isinstance(saved, dict)
+                    and all(saved.get(name) in ("success", "failure") for name in wanted)):
+                states = {name: saved[name] for name in wanted}
+            else:
+                got = self.gh.check_states(entry.get("_sha") or "")
+                states = dict(got) if isinstance(got, dict) else {}
+                entry["check_states"] = dict(states)
+                self._dep_changed()
+        cache[wanted] = dict(states)
+        return states
+
+    def _dep_ci_state(self, pr: dict, full: dict | None = None,
+                      names: list[str] | tuple[str, ...] | None = None) -> str:
+        """success / failure / pending across `names` for this PR head."""
+        if self._native_github("ci_state"):
+            states = self._dep_check_states(pr, full, names)
+            if "failure" in states.values():
+                return "failure"
+            return "pending" if "pending" in states.values() else "success"
+        entry = self._dep_entry(pr, full)
+        key = tuple(names) if names is not None else ()
+        cache = entry.setdefault("_ci_state_cache", {})
+        if key in cache:
+            return cache[key]
+        if not key and entry.get("ci_state") in ("success", "failure"):
+            cache[key] = entry["ci_state"]
+            return cache[key]
+        state = self.gh.ci_state(entry.get("_sha") or "") if names is None \
+            else self.gh.ci_state(entry.get("_sha") or "", list(names))
+        cache[key] = state
+        if not key and state in ("success", "failure"):
+            entry["ci_state"] = state
+            self._dep_changed()
+        return state
+
+    def _dep_failed_checks(self, pr: dict, full: dict | None = None) -> list[dict]:
+        """Failed required checks, including annotations/logs. Completed results
+        are reusable; pending checks are never saved as failures."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("_failed_checks_cache")
+        if cached is not None:
+            return list(cached)
+        if not self._native_github("failed_checks"):
+            saved = entry.get("failed_checks")
+            if isinstance(saved, list):
+                entry["_failed_checks_cache"] = list(saved)
+                return list(saved)
+            failed = self.gh.failed_checks(entry.get("_sha") or "")
+            failed = list(failed) if isinstance(failed, list) else []
+            entry["failed_checks"] = failed
+            entry["_failed_checks_cache"] = list(failed)
+            self._dep_changed()
+            return failed
+        by_check = entry.setdefault("failed_by_check", {})
+        failed = []
+        changed = False
+        for name in REQUIRED_CHECKS:
+            runs = self._dep_check_runs(entry, name)
+            if check_state(runs) != "failure":
+                continue
+            latest = max((r for r in runs if isinstance(r, dict)),
+                         key=lambda c: c.get("started_at") or "", default=None)
+            if latest is None:
+                continue
+            check_id = latest.get("id")
+            saved = by_check.get(name)
+            if isinstance(check_id, int) and isinstance(saved, dict) and saved.get("id") == check_id:
+                detail = saved.get("check")
+            else:
+                annotations = []
+                if isinstance(check_id, int):
+                    annotations = self.gh.call(
+                        "GET", self.gh.r(f"/check-runs/{check_id}/annotations")) or []
+                fallback = (latest.get("output") or {}).get("title") or ""
+                detail = {"name": name,
+                          "annotations": format_annotations(annotations, fallback)}
+                if name == CI_CHECK:
+                    try:
+                        detail["logs"] = self.gh.ci_failure_logs(entry.get("_sha") or "")
+                    except RuntimeError as exc:
+                        detail["logs"] = ("(the failing job logs could not be read: "
+                                          f"{http_reason(exc)})")
+                if isinstance(check_id, int):
+                    by_check[name] = {"id": check_id, "check": detail}
+                    changed = True
+            if isinstance(detail, dict):
+                failed.append(detail)
+        entry["_failed_checks_cache"] = list(failed)
+        if changed:
+            self._dep_changed()
+        return failed
+
+    def issue(self, n: int) -> dict:
+        """Issue `n`: from a snapshot already read, else one GET (cached)."""
+        if n not in self.issue_map:
+            snapshots = self.snapshots.get(self._snapshot_project(), {})
+            for key in ("issues:open", "issues:closed"):
+                for item in snapshots.get(key, ()):
+                    if item.get("number") == n and "pull_request" not in item:
+                        self.issue_map[n] = item
+                        break
+                if n in self.issue_map:
+                    break
+        if n not in self.issue_map:
+            try:
+                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
+            except RuntimeError:
+                self.issue_map[n] = {}
+        return self.issue_map[n]
 
     def pull(self, n: int) -> dict:
         """The full pull request `n`: from this tick's open list, else one GET (cached)."""
@@ -2161,18 +2801,13 @@ class Tick:
         if n is None:
             return None
         full = pr if "head" in pr else self.pull(pr["number"])
-        if n not in self.issue_map:
-            try:
-                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
-            except RuntimeError:
-                self.issue_map[n] = {}
-        return own_ticket_pr(full, self.gh.login(), REPO, self.issue_map.get(n) or None)
+        return own_ticket_pr(full, self.gh.login(), REPO, self.issue(n) or None)
 
     # Routing ─ who handles what
     def policy(self, issue: dict | None, pr: dict | None = None) -> dict:
         """The policy for a ticket. Labels on the issue decide; a PR adds its own
         (it carries the agent:<role> label, so it works when the issue is not at hand)."""
-        labels = (label_names(issue) if issue else set()) | (label_names(pr) if pr else set())
+        labels = self.labels_for(issue) | self.labels_for(pr)
         role = issue_role(issue) if issue else None
         if role is None and pr is not None:
             role = issue_role(pr)
@@ -2261,7 +2896,7 @@ class Tick:
 
     def block_pr(self, pr: dict, reason: str) -> None:
         """Block a PR and, when the dispatcher opened it for an issue, that issue."""
-        self.block(pr["number"], reason, label_names(pr))
+        self.block(pr["number"], reason, self.labels_for(pr))
         issue_n = self.own_ticket_issue(pr)
         if issue_n is not None:
             self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
@@ -2280,11 +2915,14 @@ class Tick:
         self.crew_total.setdefault("total", live_runs(runs))
         # The limits count only this project's runs; finishing looks runs up by id.
         self.runs = project_runs(runs, HOME)
-        open_items = self.gh.issues("open")
+        open_items = self.issue_snapshot("open")
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
+        # Both maps come from this Tick's snapshots, so every phase below sees the
+        # same issues, PRs and labels. The pull-request list supplies full PR data
+        # (head, state, mergeability) for the item-level reads below.
         self.issue_map = {i["number"]: i for i in issues}
-        self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
+        self.pulls = {p["number"]: p for p in self.open_pull_snapshot()}
         self.recover(issues, prs)
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
@@ -2322,7 +2960,7 @@ class Tick:
         if live_runs(self.runs):
             return
         for issue in issues:
-            if "pull_request" in issue or L_PROGRESS not in label_names(issue):
+            if "pull_request" in issue or L_PROGRESS not in self.labels_for(issue):
                 continue
             policy = self.policy(issue)
             if not self.takes(policy["harness"], policy):
@@ -2339,7 +2977,7 @@ class Tick:
                 self.say(f"#{n}: recovered a ticket with no run marker")
             self.gh.set_status(n, L_READY, L_PROGRESS)
         for pr in prs:
-            if L_QA_RUNNING not in label_names(pr):
+            if L_QA_RUNNING not in self.labels_for(pr):
                 continue
             if self.own_ticket_issue(pr) is None:
                 continue
@@ -2365,7 +3003,7 @@ class Tick:
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
         for issue in issues:
-            if L_PROGRESS not in label_names(issue):
+            if L_PROGRESS not in self.labels_for(issue):
                 continue
             marker = latest_marker(self.gh.comments(issue["number"]), "dev")
             if not marker:
@@ -2428,7 +3066,7 @@ class Tick:
                             f"`{marker['task_id']}`\n\nOpened by the {NAME} dispatcher.",
                 })
                 labels = [L_NEEDS_QA, f"agent:{role}"] + [
-                    l for l in label_names(issue) if l.startswith("spec:")]
+                    l for l in self.labels_for(issue) if l.startswith("spec:")]
                 self.gh.add_labels(pr["number"], *labels)
             else:
                 self.gh.set_status(pr["number"], L_NEEDS_QA, L_CHANGES, L_QA_PASSED)
@@ -2547,7 +3185,7 @@ class Tick:
     def _no_new_commits(self, task_id: str, pr: dict) -> bool:
         """True when the run's branch is still at the PR head, so the run added nothing.
         If git can't tell, return False: the normal path pushes and QA decides."""
-        head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["sha"]
+        head = self.pull(pr["number"])["head"]["sha"]
         try:
             run_sha = git(DEV_CLONE, "rev-parse", f"kirocrew/task/{base_task_id(task_id)}", token=self.token)
         except RuntimeError:
@@ -2640,7 +3278,7 @@ class Tick:
     # 2 ─ QA runs finished → verdict
     def finish_qa_runs(self, prs: list[dict], runs: dict) -> None:
         for pr in prs:
-            if L_QA_RUNNING not in label_names(pr):
+            if L_QA_RUNNING not in self.labels_for(pr):
                 continue
             marker = latest_marker(self.gh.comments(pr["number"]), "qa")
             if not marker:
@@ -2661,7 +3299,7 @@ class Tick:
                                   "A human needs to look at it in the Crew dashboard.")
                 self.say(f"PR #{n}: blocked, QA resumed as another agent")
                 continue
-            head = self.gh.call("GET", self.gh.r(f"/pulls/{n}"))["head"]["sha"]
+            head = self.pull(n)["head"]["sha"]
             if head != marker.get("sha"):
                 # The PR changed while QA was reviewing; that verdict is stale.
                 self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
@@ -2699,7 +3337,7 @@ class Tick:
     # 3 ─ merge
     def merge_ready(self, prs: list[dict]) -> None:
         for pr in prs:
-            if L_QA_PASSED not in label_names(pr):
+            if L_QA_PASSED not in self.labels_for(pr):
                 continue
             policy = self.pr_policy(pr)
             if not self.takes(self.approver(policy), policy):
@@ -2713,7 +3351,7 @@ class Tick:
                                   "Needs a human.")
 
     def _merge_one(self, pr: dict, policy: dict | None = None) -> None:
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
+        full = self.pull(pr["number"])
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
         if full["head"]["ref"].startswith(("release/", "oompah/rollout-")):
@@ -2785,7 +3423,7 @@ class Tick:
         if not bot or bot.get("merge", "off") == "off":
             return
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if not mode_applies(bot["merge"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
                 continue
             policy = resolve_policy(self.cfg, REPO, None, labels)
@@ -2814,7 +3452,7 @@ class Tick:
         sha = full["head"]["sha"]
         if self._dependabot_gate(pr, full, bot, merge=True):
             return
-        if self.gh.ci_state(sha) != "success":
+        if self._dep_ci_state(pr, full) != "success":
             return  # pending or red: the fix path or a later tick handles it
         try:
             self.gh.call("PUT", self.gh.r(f"/pulls/{n}/merge"), {"merge_method": "squash", "sha": sha})
@@ -2851,7 +3489,7 @@ class Tick:
         n = pr["number"]
         sha = full["head"]["sha"]
         comments = self.gh.comments(n)
-        commits = self.gh.pr_commits(n)
+        commits = self._dep_commits(pr, full)
         bad = untrusted_commits(commits, settings["authors"], trusted_fix_shas(comments))
         if bad:
             named = ", ".join(str(s)[:7] for s in bad[:5])
@@ -2866,7 +3504,7 @@ class Tick:
                 self.notify(f"{NAME} Dependabot PR #{n} is a major update; left to you")
                 self.say(f"PR #{n}: major Dependabot update, left to a human")
             return True
-        if merge and any(p.startswith(".github/") for p in self.gh.pr_files(n)):
+        if merge and any(p.startswith(".github/") for p in self._dep_files(pr, full)):
             self.ask_dependabot(pr, sha, "workflows",
                                 "This Dependabot PR changes `.github/`. The dispatcher's token cannot "
                                 "merge workflow changes; merge it yourself.")
@@ -2883,10 +3521,10 @@ class Tick:
             return False
         if self.at_limit(issues, prs):
             return False
-        if any(L_PROGRESS in label_names(p) and self._inflight_mine(p) for p in prs):
+        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p) for p in prs):
             return False  # one Dependabot fix run in flight per project per Crew (R10.3)
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if not mode_applies(bot["fix"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
                 continue
             try:
@@ -2913,14 +3551,14 @@ class Tick:
         sha, ref = full["head"]["sha"], full["head"]["ref"]
         if self._dependabot_gate(pr, full, settings, merge=False):
             return False
-        states = self.gh.check_states(sha)
+        states = self._dep_check_states(pr, full)
         if states.get(CI_CHECK) != "failure":
             others = [s for name, s in states.items() if name != "policy"]
             if states.get("policy") == "failure" and all(s == "success" for s in others):
                 self.ask_dependabot(pr, sha, "policy",
                                     "The `policy` check failed on this Dependabot PR; a fix run cannot change that.")
             return False
-        files = self.gh.pr_files(n)
+        files = self._dep_files(pr, full)
         role, why = fix_role_for(files, read_agents_json())
         if not role:
             listed = ", ".join(f"`{f}`" for f in files[:20])
@@ -2931,7 +3569,7 @@ class Tick:
         comments = self.gh.comments(n)
         if dependabot_empty_runs(comments, sha) >= 2:
             return False  # two runs made no commits on this SHA; already asked
-        labels = label_names(pr)
+        labels = self.labels_for(pr)
         policy = resolve_policy(self.cfg, REPO, role, labels)
         harness, tier, used_up = fix_route(policy, dependabot_fix_attempts_by(comments))
         if not self.takes(harness, policy):
@@ -2941,7 +3579,7 @@ class Tick:
             self.ask_dependabot(pr, sha, "used-up", f"Fix runs used up (tried {tried}).")
             return False
         if not marker_comments(comments, "feedback", sha):
-            failed = self.gh.failed_checks(sha)
+            failed = self._dep_failed_checks(pr, full)
             if not failed:
                 return False  # a newer run started in between; look again next tick
             self.gh.comment(n, ci_failure_comment(failed, sha) + "\n\n"
@@ -2969,7 +3607,7 @@ class Tick:
         if self.taken(n, L_PROGRESS, L_BLOCKED):
             return True
         model = self.model_of(policy)
-        spec = dependabot_spec(full, role, feedback, self.gh.pr_commits(n), owned_paths(role))
+        spec = dependabot_spec(full, role, feedback, self._dep_commits(pr, full), owned_paths(role))
         task_id = self.start_run(spec, agent=self.agent_for(role, model), workspace=DEV_CLONE,
                                  name=f"dependabot-{n}")
         new = [L_PROGRESS] + ([] if any(x.startswith("agent:") for x in labels) else [f"agent:{role}"])
@@ -2988,7 +3626,7 @@ class Tick:
         Crew's run is left to that Crew (R11.3), with one `stranded` note when its
         heartbeat is stale (R11.4)."""
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if L_PROGRESS not in labels:
                 continue
             n = pr["number"]
@@ -3088,7 +3726,7 @@ class Tick:
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""
         open_closers = {self.own_ticket_issue(p) for p in prs} - {None}
         waiting = {i["number"] for i in issues
-                   if L_REVIEW in label_names(i) and i["number"] not in open_closers}
+                   if L_REVIEW in self.labels_for(i) and i["number"] not in open_closers}
         if not waiting:
             return
         try:
@@ -3112,7 +3750,7 @@ class Tick:
         if rel is None:
             return
         queue = []
-        for issue in sorted((i for i in issues if L_RELEASE in label_names(i)),
+        for issue in sorted((i for i in issues if L_RELEASE in self.labels_for(i)),
                             key=lambda i: i["number"]):
             policy = self.policy(issue)
             if not self.takes(policy["harness"], policy):
@@ -3131,7 +3769,7 @@ class Tick:
         if not queue:
             return
         first, later = queue[0], queue[1:]
-        if L_BLOCKED not in label_names(first):
+        if L_BLOCKED not in self.labels_for(first):
             try:
                 self._release_one(first, rel, prs)
             except RuntimeError as exc:
@@ -3150,7 +3788,7 @@ class Tick:
         n = issue["number"]
         if not self.transient(f"#{n}: release", exc):
             self.block(n, f"The dispatcher could not work this release: {http_reason(exc)}. Needs a human.",
-                       label_names(issue))
+                       self.labels_for(issue))
 
     def _release_one(self, issue: dict, rel: dict, prs: list[dict]) -> None:
         """Work the oldest release request. Before the `release` marker exists, plan
@@ -3165,7 +3803,7 @@ class Tick:
         if planned:
             self._watch_bump_pr(issue, planned[-1], rel)
             return None
-        names = label_names(issue)
+        names = self.labels_for(issue)
         main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
         path = urllib.parse.quote(rel["version_file"])
         text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={main_sha}")).decode()
@@ -3189,10 +3827,10 @@ class Tick:
         checks, no block. Pending waits. The per-sha markers stop a second notice.
         Closed unmerged blocks the request (R3.6); release() then skips it."""
         n, pr = issue["number"], marker["pr"]
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr}"))
+        full = self.pull(pr)
         if full.get("state") != "open":
             if not full.get("merged"):
-                self.block(n, f"Bump PR #{pr} was closed without merging.", label_names(issue))
+                self.block(n, f"Bump PR #{pr} was closed without merging.", self.labels_for(issue))
             elif full.get("merge_commit_sha"):
                 self._tag_release(issue, marker, rel, full["merge_commit_sha"])
             return
@@ -3247,7 +3885,7 @@ class Tick:
             return
         if found is not None:
             self.block(n, f"Tag {tag} exists on {found[:7]}, not on the merge commit {sha7}. "
-                          "The dispatcher never moves a tag.", label_names(issue))
+                          "The dispatcher never moves a tag.", self.labels_for(issue))
             return
         if rel.get("auto_after_merge") is not True:
             if marker_comments(self.gh.comments(n), "release-push", merge_sha):
@@ -3264,14 +3902,14 @@ class Tick:
         if state == "pending":
             return
         if state == "failure":
-            self.block(n, f"Checks failed on {sha7}; no tag.", label_names(issue))
+            self.block(n, f"Checks failed on {sha7}; no tag.", self.labels_for(issue))
             return
         path = urllib.parse.quote(rel["version_file"])
         text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={merge_sha}")).decode()
         version = read_version(text, rel["version_pattern"])[0]
         if version != marker.get("version"):
             self.block(n, f"The version file on {sha7} holds {version or 'no version'}, "
-                          f"not {marker.get('version')}; no tag.", label_names(issue))
+                          f"not {marker.get('version')}; no tag.", self.labels_for(issue))
             return
         try:
             self.gh.call("POST", self.gh.r("/git/refs"), {"ref": f"refs/tags/{tag}", "sha": merge_sha})
@@ -3318,7 +3956,7 @@ class Tick:
                 sections.append(f"Job `{job['name']}`, failing step: {failed_steps(job)}\n{log}")
             logs = "\n\n".join(sections) or "(no failed job was found for this run)"
             self.block(n, f"Release workflow failed again on {tag} after one re-run. "
-                          f"The tag stays. Needs a human.\n\n{logs}", label_names(issue))
+                          f"The tag stays. Needs a human.\n\n{logs}", self.labels_for(issue))
             return
         release = self.gh.release_by_tag(tag)
         if release is None:
@@ -3339,7 +3977,7 @@ class Tick:
         (R6.6): before any SHA or write work, a trusted marker only closes the
         request, and an existing branch or PR gets the marker and the close but
         no new ref, file or PR."""
-        n, names, tag = issue["number"], label_names(issue), release["tag_name"]
+        n, names, tag = issue["number"], self.labels_for(issue), release["tag_name"]
         if all_markers(self.gh.comments(n), "release-rollout"):
             self._close_request(issue)
             return
@@ -3394,7 +4032,7 @@ class Tick:
         """Drop status:in-progress if present and close the request as completed
         unless it is already closed. Posts nothing."""
         n = issue["number"]
-        if L_PROGRESS in label_names(issue):
+        if L_PROGRESS in self.labels_for(issue):
             self.gh.remove_label(n, L_PROGRESS)
         if issue.get("state") != "closed":
             self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
@@ -3416,7 +4054,7 @@ class Tick:
                       version: str, tag: str) -> None:
         """Branch, bump commit and PR for an accepted request (design R3). Each step
         looks first, so a tick that stopped halfway creates nothing twice."""
-        n, names = issue["number"], label_names(issue)
+        n, names = issue["number"], self.labels_for(issue)
         branch = f"release/{tag}"
         vfile, pattern = rel["version_file"], rel["version_pattern"]
         if self.gh.ref(f"heads/{branch}") is None:
@@ -3462,13 +4100,13 @@ class Tick:
         n = self.own_ticket_issue(pr)
         if n is None:
             return
-        issue = self.gh.call("GET", self.gh.r(f"/issues/{n}"))
+        issue = self.issue(n)
         if issue.get("state") != "closed":
             self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
                          {"state": "closed", "state_reason": "completed"})
             self.say(f"issue #{n}: closed after PR #{pr['number']} merged")
         for lbl in (L_REVIEW, L_PROGRESS):
-            if lbl in label_names(issue):
+            if lbl in self.labels_for(issue):
                 self.gh.remove_label(n, lbl)
 
     # 4 ─ start QA when CI is green; CI failure goes straight back to the agent
@@ -3476,12 +4114,12 @@ class Tick:
         """Start QA on one ready PR. Returns True when this tick should stop: a run started,
         or a start failed after the run may have begun. Only one QA run at a time, whatever
         the cap, because all QA runs share QA_CLONE."""
-        if any(L_QA_RUNNING in label_names(p) and self._inflight_mine(p) for p in prs):
+        if any(L_QA_RUNNING in self.labels_for(p) and self._inflight_mine(p) for p in prs):
             return False
         if self.at_limit(issues, prs):
             return False
         for pr in prs:
-            names = label_names(pr)
+            names = self.labels_for(pr)
             if L_NEEDS_QA not in names or L_QA_RUNNING in names:
                 continue
             policy = self.pr_policy(pr)
@@ -3536,7 +4174,7 @@ class Tick:
         issue_n = self.own_ticket_issue(pr)
         if issue_n is None:
             return False
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
+        full = self.pull(pr["number"])
         sha = full["head"]["sha"]
         ci = self.gh.ci_state(sha)
         if ci == "pending":
@@ -3569,7 +4207,7 @@ class Tick:
                                            "crew": self.me, "skipped": True}))
             self.say(f"PR #{pr['number']}: approved without a review (policy)")
             return False
-        issue = self.gh.call("GET", self.gh.r(f"/issues/{issue_n}"))
+        issue = self.issue(issue_n)
         # A leftover verdict from an earlier run must not be read as this PR's.
         (QA_CLONE / ".qa" / "verdict.json").unlink(missing_ok=True)
         checkout_base(QA_CLONE, self.token, f"qa/pr-{pr['number']}", full["head"]["ref"])
@@ -3594,7 +4232,7 @@ class Tick:
         if self.at_limit(issues, prs):
             return False
         for pr in prs:
-            if L_CHANGES not in label_names(pr):
+            if L_CHANGES not in self.labels_for(pr):
                 continue
             issue_n = self.own_ticket_issue(pr)
             if issue_n is None:
@@ -3642,7 +4280,7 @@ class Tick:
         feedback = _MARKER_RE.sub("", (feedback_comment or {}).get("body") or "").strip()
         feedback_marker = latest_marker([feedback_comment], "feedback") if feedback_comment else None
         conflict = bool(feedback_marker and feedback_marker.get("source") == "conflict")
-        head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["ref"]
+        head = self.pull(pr["number"])["head"]["ref"]
         checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head,
                       merge_main=True, leave_conflicts=conflict)
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
@@ -3668,14 +4306,14 @@ class Tick:
         self.note_waiting(issues, prs)
         if self.at_limit(issues, prs):
             return False
-        closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
+        closed = {i["number"] for i in self.issue_snapshot("closed") if "pull_request" not in i}
 
         # A release request belongs to Tick.release, never to a Task Runner
         # run, even with an agent:<role> label (R2.7).
         release_on = release_config(self.cfg, REPO) is not None
 
         def mine(issue: dict) -> bool:
-            if release_on and L_RELEASE in label_names(issue):
+            if release_on and L_RELEASE in self.labels_for(issue):
                 return False
             policy = self.policy(issue)
             return self.takes(policy["harness"], policy)
@@ -3705,7 +4343,7 @@ class Tick:
         except RuntimeError as exc:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "
-                              "Needs a human.", label_names(issue))
+                              "Needs a human.", self.labels_for(issue))
             return False  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
         return True
@@ -3746,12 +4384,12 @@ class Tick:
             return
         waiting: list[tuple[int, str, dict]] = []
         for issue in issues:
-            names = label_names(issue)
+            names = self.labels_for(issue)
             if L_READY in names and not names & {L_PROGRESS, L_REVIEW, L_BLOCKED} and issue_role(issue):
                 policy = self.policy(issue)
                 waiting.append((issue["number"], policy["harness"], policy))
         for pr in prs or []:
-            names = label_names(pr)
+            names = self.labels_for(pr)
             if names & {L_NEEDS_QA, L_QA_PASSED} and L_QA_RUNNING not in names and L_BLOCKED not in names:
                 policy = self.pr_policy(pr)
                 waiting.append((pr["number"], self.approver(policy), policy))
@@ -3870,6 +4508,10 @@ def check_routing(cfg: Any) -> dict:
         per_project = harness.get("max_runs_per_project", 1)
         if not _count(per_project) or per_project < 1:
             raise ValueError(f"harnesses.{name}.max_runs_per_project must be a whole number of at least 1")
+        budget = harness.get("tick_budget_secs", TICK_BUDGET_SECS)
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < TICK_BUDGET_MIN_SECS:
+            raise ValueError(f"harnesses.{name}.tick_budget_secs must be a whole number of at least "
+                             f"{TICK_BUDGET_MIN_SECS} seconds")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():
@@ -4029,10 +4671,12 @@ def write_state(state: dict) -> None:
 
 
 def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: datetime | None,
-                   force: bool = False) -> dict:
+                   force: bool = False, summary: dict | None = None) -> dict:
     """Read every Crew's heartbeat from the status issue and refresh this Crew's.
     Returns {} (nothing known, so no fallback happens) when there is no status issue
-    or it can't be read."""
+    or it can't be read. `summary` is the tick summary saved in the Crew state file;
+    it is rendered into this Crew's heartbeat so the status issue shows how much of
+    the project list the last tick reached."""
     number = (cfg.get("control") or {}).get("status_issue")
     if not number:
         return {}
@@ -4045,7 +4689,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
     try:
         changed = mine is None or (mine.get("down_until") or None) != (down_until if down_until and down_until > now else None)
         if force or changed or now - mine["at"] >= HEARTBEAT_EVERY:
-            body = {"body": heartbeat_body(me, now, down_until)}
+            body = {"body": heartbeat_body(me, now, down_until, summary)}
             if mine and mine.get("comment_id"):
                 control.call("PATCH", control.r(f"/issues/comments/{mine['comment_id']}"), body)
             else:
@@ -4059,12 +4703,17 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
         return health
     health[me] = {"at": now, "down_until": down_until if down_until and down_until > now else None,
                   "comment_id": (mine or {}).get("comment_id"), "previous_at": previous}
+    if isinstance(summary, dict) and summary:
+        health[me]["tick"] = summary
     return health
 
 
 # ── Crew entry point ─────────────────────────────────────────────────────────
 
 def run(ctx: Any) -> None:
+    # The budget is measured from the start of the whole tick, including routing,
+    # the heartbeat and the first clone, not just from the first project.
+    started = _monotonic()
     global MAX_DEV_RUNS, MAX_RUNS_PER_PROJECT
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
@@ -4077,10 +4726,12 @@ def run(ctx: Any) -> None:
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")
     MAX_DEV_RUNS = int((cfg["harnesses"][me] or {}).get("max_runs", 1))
     MAX_RUNS_PER_PROJECT = int((cfg["harnesses"][me] or {}).get("max_runs_per_project", 1))
+    budget_secs = tick_budget_secs(cfg, me)
     state, now = read_state(), _now()
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
-    health = sync_heartbeat(control, cfg, me, now, down_until)
+    summary = state.get("tick") if isinstance(state.get("tick"), dict) else None
+    health = sync_heartbeat(control, cfg, me, now, down_until, summary=summary)
     waiting_a_tick = rejoining(health.get(me), now) and not standing_down
     if waiting_a_tick:
         # The other Crews may still be covering for this one. They see the new
@@ -4094,14 +4745,30 @@ def run(ctx: Any) -> None:
         budget["total"] = live_runs(Crew(ctx).runs())
     except Exception:  # noqa: BLE001 - the first project's Tick counts them instead
         pass
+    enabled = project_order(cfg["projects"], state.get("last_project"))
+    visited = 0
+    # One metadata store for every project in this tick. Each entry is keyed by
+    # repository and head SHA, so another Crew's file and rotation never decide
+    # what this Crew reads or starts.
+    dep_cache = DependabotCache(autosave=False)
     try:
-        for repo, project in cfg["projects"].items():
-            if project.get("enabled") is False:
-                continue
+        for repo, project in enabled:
+            if _monotonic() - started >= budget_secs:
+                # The project already inside Tick.run() is never interrupted; only
+                # the ones not reached wait for the next tick.
+                log.append(f"tick budget of {budget_secs}s spent after {visited} of "
+                           f"{len(enabled)} projects; the rest wait for the next tick")
+                break
             activate(repo, project)
+            # Remember it before Tick.run(): a crash in the project still counts as
+            # having started it, and the next tick continues with the next project.
+            state["last_project"] = repo
+            write_state(state)
+            visited += 1
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
-                        me=me, cfg=cfg, health=health,
-                        standing_down=standing_down or waiting_a_tick, crew_total=budget)
+                        me=me, repo=repo, cfg=cfg, health=health,
+                        standing_down=standing_down or waiting_a_tick, crew_total=budget,
+                        dep_cache=dep_cache)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -4109,9 +4776,16 @@ def run(ctx: Any) -> None:
             log += [f"{NAME}: {line}" for line in tick.log]
             if tick.stand_down and not standing_down:
                 standing_down, down_until = True, now + COOLDOWN
-                write_state({**state, "down_until": down_until.strftime("%Y-%m-%dT%H:%M:%SZ")})
-                health = sync_heartbeat(control, cfg, me, now, down_until, force=True)
+                state["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+                write_state(state)
+                health = sync_heartbeat(control, cfg, me, now, down_until, force=True,
+                                        summary=summary)
+        # Keep every key the tick did not touch (down_until, a future key): the
+        # state file is the Crew's memory, not just this tick's.
+        state["tick"] = tick_summary(visited, len(enabled), _monotonic() - started)
+        write_state(state)
     finally:
+        dep_cache.save()
         if log or failed:
             print("\n".join(log + [f"FAILED {f}" for f in failed]))
     if failed:

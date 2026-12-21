@@ -3,6 +3,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -2600,5 +2601,526 @@ class RunsPerProject(unittest.TestCase):
         self.assertEqual(d.project_runs({}, alpha), {})
 
 
+class TickBudget(unittest.TestCase):
+    """A tick spends a bounded time starting projects, then hands the ones it
+    did not reach to the next tick. The clock, the state file and Tick are faked."""
+
+    REPOS = ("devclef/alpha", "devclef/beta", "devclef/gamma")
+
+    def setUp(self):
+        import os
+        import shutil
+        from datetime import datetime, timezone
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        self.clock = [100.0]
+        self.state: dict = {}
+        self.written: list[dict] = []
+        self.heartbeats: list[dict] = []
+        self.activated: list[str] = []
+        self.tick_runs: list[str] = []
+        self.finished: list[str] = []
+        self.current = None
+        self.durations: dict[str, float] = {}
+        self.stand_down_repos: set[str] = set()
+        self.budget = 10
+        self.real_sync_heartbeat = d.sync_heartbeat
+        self.cfg = {
+            "harnesses": {"local": {"tick_budget_secs": self.budget}},
+            "defaults": {"harness": "local", "review": False},
+            "projects": {repo: {"name": repo.rsplit("/", 1)[-1]} for repo in self.REPOS},
+        }
+        outer = self
+
+        class FakeTick:
+            def __init__(self, gh, crew, token, **kwargs):
+                self.repo = outer.current
+                self.log = [f"ran {self.repo}"]
+                self.stand_down = self.repo in outer.stand_down_repos
+
+            def run(self):
+                outer.tick_runs.append(self.repo)
+                outer.clock[0] += outer.durations.get(self.repo, 0)
+                outer.finished.append(self.repo)
+
+        class FakeCrew:
+            def runs(self):
+                return {}
+
+        def read_state():
+            return json.loads(json.dumps(self.state))
+
+        def write_state(state):
+            saved = json.loads(json.dumps(state))
+            self.written.append(saved)
+            self.state = saved
+
+        def sync_heartbeat(control, cfg, me, now, down_until, force=False, summary=None):
+            self.heartbeats.append({"down_until": down_until, "force": force,
+                                    "summary": summary})
+            return {}
+
+        def activate(repo, project=None):
+            self.current = repo
+            self.activated.append(repo)
+
+        patches = [
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", lambda token, repo=None: object()),
+            mock.patch.object(d, "Crew", lambda ctx: FakeCrew()),
+            mock.patch.object(d, "Tick", FakeTick),
+            mock.patch.object(d, "activate", activate),
+            mock.patch.object(d, "load_routing", lambda *a: self.cfg),
+            mock.patch.object(d, "read_state", read_state),
+            mock.patch.object(d, "write_state", write_state),
+            mock.patch.object(d, "sync_heartbeat", sync_heartbeat),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+            mock.patch.object(d, "_now", lambda: self.now),
+            mock.patch.object(d, "_monotonic", lambda: self.clock[0]),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_tick(self):
+        from unittest import mock
+        with mock.patch("builtins.print"):
+            d.run(mock.Mock())
+
+    def test_budget_stops_before_the_next_project(self):
+        self.durations = {"devclef/alpha": 6, "devclef/beta": 6}
+        self.run_tick()
+        self.assertEqual(self.tick_runs, ["devclef/alpha", "devclef/beta"])
+        self.assertEqual(self.activated, ["devclef/alpha", "devclef/beta"])
+        # Each start is persisted before the next project is considered.
+        self.assertEqual([w.get("last_project") for w in self.written[:2]],
+                         ["devclef/alpha", "devclef/beta"])
+        self.assertEqual(self.state["last_project"], "devclef/beta")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 2, "enabled": 3, "elapsed": 12.0})
+
+    def test_project_already_inside_tick_run_is_allowed_to_finish(self):
+        self.durations = {"devclef/alpha": 25}
+        self.run_tick()
+        self.assertEqual(self.tick_runs, ["devclef/alpha"])
+        self.assertEqual(self.finished, ["devclef/alpha"])
+        self.assertEqual(self.state["tick"],
+                         {"visited": 1, "enabled": 3, "elapsed": 25.0})
+        # Gamma was never started: the budget was spent while alpha ran.
+        self.assertNotIn("devclef/gamma", self.activated)
+
+    def test_rotation_continues_after_the_last_project_started(self):
+        self.budget = 5
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.durations = {"devclef/alpha": 6}
+        self.run_tick()
+        self.assertEqual(self.activated, ["devclef/alpha"])
+        self.assertEqual(self.state["last_project"], "devclef/alpha")
+
+        # A fresh tick on the same Crew picks up where the last one stopped.
+        self.clock[0] = 100.0
+        self.activated, self.tick_runs, self.finished = [], [], []
+        self.durations = {}
+        self.budget = 10
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.run_tick()
+        self.assertEqual(self.activated,
+                         ["devclef/beta", "devclef/gamma", "devclef/alpha"])
+
+    def test_fresh_run_recovers_rotation_and_summary_from_state(self):
+        saved = {"visited": 1, "enabled": 3, "elapsed": 4.5}
+        self.state = {"last_project": "devclef/beta",
+                      "down_until": "2026-01-05T13:00:00Z", "tick": saved}
+        self.budget = 100
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.run_tick()
+        self.assertEqual(self.activated,
+                         ["devclef/gamma", "devclef/alpha", "devclef/beta"])
+        # The heartbeat at the start of the run carries the saved summary.
+        self.assertEqual(self.heartbeats[0]["summary"], saved)
+        # The completed tick merges into the existing state instead of replacing it.
+        self.assertEqual(self.state["down_until"], "2026-01-05T13:00:00Z")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 3, "enabled": 3, "elapsed": 0.0})
+
+    def test_stand_down_and_tick_summary_share_the_state_file(self):
+        self.stand_down_repos = {"devclef/alpha"}
+        self.durations = {"devclef/alpha": 2}
+        self.run_tick()
+        self.assertTrue(self.state["down_until"].startswith("2026-01-05T13:00:00Z"))
+        self.assertEqual(self.state["last_project"], "devclef/gamma")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 3, "enabled": 3, "elapsed": 2.0})
+
+    def test_heartbeat_renders_counts_and_duration(self):
+        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5}
+        body = d.heartbeat_body("local", self.now, None, summary)
+        self.assertIn("visited 2 of 3 projects in 12.5s", body)
+        health = d.parse_health([{"body": body, "_trusted": True, "id": 7}])
+        self.assertEqual(health["local"]["tick"], summary)
+
+        class Control:
+            def __init__(self):
+                self.posts = []
+
+            def comments(self, number):
+                return []
+
+            def r(self, path):
+                return path
+
+            def call(self, method, path, body=None):
+                self.posts.append((method, path, body))
+
+        control = Control()
+        cfg = {"control": {"status_issue": 1}}
+        from unittest import mock
+        with mock.patch.object(d, "sync_heartbeat", self.real_sync_heartbeat):
+            health = d.sync_heartbeat(control, cfg, "local", self.now, None, summary=summary)
+        self.assertEqual(health["local"]["tick"], summary)
+        posted = control.posts[0][2]["body"]
+        self.assertIn("visited 2 of 3 projects in 12.5s", posted)
+
+    def test_order_skips_disabled_projects_and_resumes_after_last(self):
+        projects = {"a/one": {}, "b/two": {"enabled": False}, "c/three": {}}
+        self.assertEqual([repo for repo, _ in d.project_order(projects, "b/two")],
+                         ["c/three", "a/one"])
+        self.assertEqual([repo for repo, _ in d.project_order(projects, "unknown/repo")],
+                         ["a/one", "c/three"])
+
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectSnapshots(unittest.TestCase):
+    """One Tick reads each project's issue states and open PRs once, then shares
+    the snapshots (and their labels) with every phase."""
+
+    REPOS = ("devclef/alpha", "devclef/beta")
+
+    class SnapshotGH(RecGH):
+        def __init__(self, issues=(), pulls=None, closed=()):
+            super().__init__(issues, pulls)
+            self.closed = list(closed)
+            self.issue_reads = []
+            self.pull_list_reads = 0
+
+        def issues(self, state="open"):
+            self.issue_reads.append(state)
+            return list(self.closed if state == "closed" else self.issue_list)
+
+        def list(self, path):
+            if path == "/pulls?state=open":
+                self.pull_list_reads += 1
+            return super().list(path)
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        for patch in (
+            mock.patch.object(d, "ensure_clone"),
+            mock.patch.object(d, "global_agents_warning", return_value=None),
+            mock.patch.object(d, "checkout_base"),
+            mock.patch.object(d, "dev_spec", lambda *a: "spec"),
+            mock.patch.object(d, "qa_spec", lambda *a: "spec"),
+            mock.patch.object(d, "git"),
+            mock.patch.object(d, "_now", lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_issue_and_pull_snapshots_are_lazy_and_shared(self):
+        gh = self.SnapshotGH([issue(1, ["status:ready", "agent:backend-dev"])],
+                             pulls={2}, closed=[issue(3, ["agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+
+        self.assertEqual(gh.issue_reads, [])
+        self.assertEqual(tick.issue_snapshot("open"), gh.issue_list)
+        self.assertEqual(tick.issue_snapshot("open"), gh.issue_list)
+        self.assertEqual(gh.issue_reads, ["open"])
+
+        self.assertEqual([p["number"] for p in tick.open_pull_snapshot()], [2])
+        tick.open_pull_snapshot()
+        self.assertEqual(gh.pull_list_reads, 1)
+        self.assertEqual(gh.issue_reads, ["open"])  # open pulls do not reread issues
+
+        # claim() is the first consumer of the closed snapshot, and repeated
+        # consumers (or a second claim) share it.
+        self.assertFalse(tick.claim([], []))
+        self.assertFalse(tick.claim([], []))
+        self.assertEqual(tick.issue_snapshot("closed"), gh.closed)
+        self.assertEqual(gh.issue_reads, ["open", "closed"])
+
+    def test_run_reads_each_projects_snapshots_once(self):
+        from unittest import mock
+        import os
+        import shutil
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.crew = FakeCrew()
+        roles = dict(zip(self.REPOS, ("backend-dev", "frontend-dev")))
+        self.ghs = {
+            repo: self.SnapshotGH([issue(1, ["status:ready", f"agent:{roles[repo]}"])])
+            for repo in self.REPOS
+        }
+        cfg = {
+            "harnesses": {"local": {"model": None, "max_runs": 2,
+                                    "max_runs_per_project": 1}},
+            "defaults": {"harness": "local", "review": False},
+            "projects": {
+                repo: {"home": str(self.tmp / repo.rsplit("/", 1)[1]),
+                       "role_names": ["backend-dev", "frontend-dev"]}
+                for repo in self.REPOS
+            },
+        }
+        ghs = self.ghs
+        patches = [
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", lambda token, repo=None: ghs.get(repo or d.REPO) or RecGH()),
+            mock.patch.object(d, "Crew", lambda ctx: self.crew),
+            mock.patch.object(d, "load_routing", lambda *a: cfg),
+            mock.patch.object(d, "read_state", lambda: {}),
+            mock.patch.object(d, "write_state", lambda state: None),
+            mock.patch.object(d, "sync_heartbeat", lambda *a, **k: {}),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch("builtins.print"):
+            d.run(mock.Mock())
+
+        # The same issue number in two projects must not share a cache entry.
+        for repo, gh in self.ghs.items():
+            self.assertEqual(gh.issue_reads, ["open", "closed"], repo)
+            self.assertEqual(gh.pull_list_reads, 1, repo)
+            self.assertIn(("status", 1, "status:in-progress", ("status:ready",)), gh.events)
+        self.assertEqual(len(self.crew.started), 2)
+
+    def test_pr_phases_keep_labels_from_the_issue_snapshot(self):
+        # /issues gives the PR its routing labels; /pulls gives the full PR data
+        # used for head/merge reads and has no labels of its own here.
+        pr = pr_item(11, "status:qa-passed", "agent:backend-dev")
+        pr["pull_request"] = {"url": "https://example.invalid/pulls/11"}
+        linked = issue(111, ["status:in-review", "agent:backend-dev"])
+        gh = self.SnapshotGH([linked, pr], pulls={11})
+        tick, _ = make_tick(gh)
+        tick.cfg = {"harnesses": {"local": {}},
+                    "defaults": {"harness": "local", "review": True}}
+        tick.crew.runs.return_value = {}
+
+        tick.run()
+
+        self.assertIn(("PUT", "/pulls/11/merge"), gh.events)
+        self.assertEqual(tick.labels_for(pr),
+                         {"status:qa-passed", "agent:backend-dev"})
+        self.assertEqual(tick.labels_for(linked),
+                         {"status:in-review", "agent:backend-dev"})
+        self.assertIn(11, tick.pulls)
+        self.assertIn(111, tick.issue_map)
+        self.assertEqual(gh.issue_reads, ["open", "closed"])
+        self.assertEqual(gh.pull_list_reads, 1)
+
+
+class DependabotCache(unittest.TestCase):
+    """Dependabot commit, file and check-run metadata is shared within a Tick
+    and reused across Ticks while the head SHA and PR labels stay the same."""
+
+    REPO = d.REPO
+    SHA = "a" * 40
+    SETTINGS = {"merge": "on", "fix": "on", "authors": ["dependabot[bot]"], "major": False}
+
+    class GH(d.GitHub):
+        """A GitHub double that records the metadata endpoints and answers them
+        from the supplied commits, files and check runs."""
+
+        def __init__(self, repo, sha, commits, files, checks):
+            super().__init__("tok", repo)
+            self.sha, self.commits = sha, commits
+            self.files, self.checks = list(files), checks
+            self.reads = []
+
+        def call(self, method, path, body=None):
+            self.reads.append((method, path))
+            parsed = urllib.parse.urlsplit(path)
+            route = parsed.path
+            if route == f"/repos/{self.repo}/pulls/7/commits":
+                return list(self.commits)
+            if route == f"/repos/{self.repo}/pulls/7/files":
+                return [{"filename": name} for name in self.files]
+            if route == f"/repos/{self.repo}/commits/{self.sha}/check-runs":
+                name = urllib.parse.parse_qs(parsed.query)["check_name"][0]
+                return {"check_runs": list(self.checks.get(name, []))}
+            if route == f"/repos/{self.repo}/pulls/7":
+                return {"number": 7, "head": {"sha": self.sha}}
+            if route == f"/repos/{self.repo}/issues/7/comments":
+                return []
+            if route == "/user":
+                return {"login": "bot"}
+            if route.startswith(f"/repos/{self.repo}/check-runs/"):
+                return []
+            if route == f"/repos/{self.repo}/actions/runs":
+                return {"workflow_runs": []}
+            raise AssertionError(f"unexpected GitHub read: {method} {path}")
+
+        def count(self, fragment):
+            return sum(fragment in path for _method, path in self.reads)
+
+        def check_names(self):
+            return [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["check_name"][0]
+                    for _method, path in self.reads if "/check-runs?" in path]
+
+    def setUp(self):
+        import shutil
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cache_file = self.tmp / "dependabot-cache.json"
+        for patch in (
+            mock.patch.object(d, "DEPENDABOT_CACHE_FILE", self.cache_file),
+            mock.patch.object(d, "REQUIRED_CHECKS", ("CI OK", "policy")),
+            mock.patch.object(d, "CI_CHECK", "CI OK"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def commit(self, sha="c" * 40, kind="patch"):
+        return {"sha": sha, "author": {"login": "dependabot[bot]"},
+                "commit": {"message": f"Bump lib\n\nupdate-type: version-update:semver-{kind}",
+                           "verification": {"verified": True}}}
+
+    def full(self, sha=None):
+        return {"number": 7, "user": {"login": "dependabot[bot]", "type": "Bot"},
+                "head": {"sha": sha or self.SHA, "ref": "dependabot/pip/lib-7",
+                         "repo": {"full_name": self.REPO}}}
+
+    def pr(self, *labels):
+        return {"number": 7, "labels": [{"name": label} for label in labels]}
+
+    def gh(self, sha=None, commits=None, files=("requirements.txt",), checks=None):
+        return self.GH(
+            self.REPO, sha or self.SHA,
+            [self.commit()] if commits is None else commits,
+            files,
+            checks if checks is not None else {
+                "CI OK": [{"id": 1, "status": "completed", "conclusion": "success",
+                           "started_at": "2026-01-01T00:00:00Z"}],
+                "policy": [{"id": 2, "status": "completed", "conclusion": "success",
+                            "started_at": "2026-01-01T00:00:00Z"}],
+            })
+
+    def tick(self, gh):
+        from unittest import mock
+        return d.Tick(gh, mock.Mock(), "tok", repo=self.REPO,
+                      cfg={"harnesses": {"local": {}}, "defaults": {"harness": "local"}},
+                      me="local")
+
+    def test_commits_files_and_check_runs_are_shared_within_one_tick(self):
+        gh = self.gh()
+        tick = self.tick(gh)
+        pr, full = self.pr("dependabot:auto"), self.full()
+
+        self.assertFalse(tick._dependabot_gate(pr, full, self.SETTINGS, merge=True))
+        self.assertEqual(tick._dep_commits(pr, full), gh.commits)
+        self.assertEqual(tick._dep_files(pr, full), ["requirements.txt"])
+        self.assertEqual(tick._dep_check_states(pr, full),
+                         {"CI OK": "success", "policy": "success"})
+        self.assertEqual(tick._dep_ci_state(pr, full), "success")
+        self.assertEqual(tick._dep_failed_checks(pr, full), [])
+        # A second pass through every phase uses the same Tick's snapshots.
+        tick._dependabot_gate(pr, full, self.SETTINGS, merge=True)
+        tick._dep_check_states(pr, full)
+        tick._dep_ci_state(pr, full)
+
+        self.assertEqual(gh.count("/pulls/7/commits"), 1)
+        self.assertEqual(gh.count("/pulls/7/files"), 1)
+        self.assertEqual(gh.check_names(), ["CI OK", "policy"])
+
+    def test_completed_metadata_is_reused_by_a_new_tick(self):
+        first = self.tick(self.gh())
+        pr, full = self.pr("dependabot:auto"), self.full()
+        first._dependabot_gate(pr, full, self.SETTINGS, merge=True)
+        self.assertEqual(first._dep_check_states(pr, full),
+                         {"CI OK": "success", "policy": "success"})
+        self.assertTrue(self.cache_file.is_file())
+
+        gh = self.gh()
+        second = self.tick(gh)
+        self.assertFalse(second._dependabot_gate(pr, full, self.SETTINGS, merge=True))
+        self.assertEqual(second._dep_check_states(pr, full),
+                         {"CI OK": "success", "policy": "success"})
+        self.assertEqual(second._dep_ci_state(pr, full), "success")
+        self.assertEqual(gh.count("/pulls/7/commits"), 0)
+        self.assertEqual(gh.count("/pulls/7/files"), 0)
+        self.assertEqual(gh.check_names(), [])
+
+    def test_label_change_invalidates_the_entry(self):
+        pr, full = self.pr("dependabot:auto"), self.full()
+        self.tick(self.gh())._dependabot_gate(pr, full, self.SETTINGS, merge=True)
+
+        gh = self.gh()
+        changed = self.tick(gh)
+        changed_pr = self.pr("dependabot:auto", "status:in-progress")
+        self.assertFalse(changed._dependabot_gate(changed_pr, full, self.SETTINGS, merge=True))
+        self.assertEqual(changed._dep_check_states(changed_pr, full),
+                         {"CI OK": "success", "policy": "success"})
+        self.assertEqual(gh.count("/pulls/7/commits"), 1)
+        self.assertEqual(gh.count("/pulls/7/files"), 1)
+        self.assertEqual(gh.check_names(), ["CI OK", "policy"])
+
+    def test_a_new_head_replaces_the_old_entry(self):
+        pr = self.pr("dependabot:auto")
+        self.tick(self.gh())._dependabot_gate(pr, self.full(), self.SETTINGS, merge=True)
+        new_sha = "b" * 40
+        gh = self.gh(sha=new_sha)
+        second = self.tick(gh)
+        self.assertFalse(second._dependabot_gate(pr, self.full(new_sha), self.SETTINGS, merge=True))
+        self.assertEqual(gh.count("/pulls/7/commits"), 1)
+
+        saved = json.loads(self.cache_file.read_text())
+        entries = saved["repos"][self.REPO]
+        self.assertEqual(set(entries), {new_sha})
+        self.assertEqual(entries[new_sha]["pr"], 7)
+
+    def test_pending_checks_are_refetched_but_completed_ones_are_not(self):
+        pending = {"id": 1, "status": "in_progress", "started_at": "2026-01-01T00:00:00Z"}
+        checks = {"CI OK": [pending],
+                  "policy": [{"id": 2, "status": "completed", "conclusion": "success",
+                              "started_at": "2026-01-01T00:00:00Z"}]}
+        pr, full = self.pr("dependabot:auto"), self.full()
+        first = self.tick(self.gh(checks=checks))
+        self.assertEqual(first._dep_check_states(pr, full),
+                         {"CI OK": "pending", "policy": "success"})
+
+        gh = self.gh()
+        second = self.tick(gh)
+        self.assertEqual(second._dep_check_states(pr, full),
+                         {"CI OK": "success", "policy": "success"})
+        # The pending check had no reusable result; the completed one did.
+        self.assertEqual(gh.check_names(), ["CI OK"])
+
+    def test_missing_or_corrupt_cache_is_a_cold_cache(self):
+        self.cache_file.write_text("{not json")
+        gh = self.gh()
+        tick = self.tick(gh)
+        self.assertEqual(tick._dep_commits(self.pr("dependabot:auto"), self.full()),
+                         gh.commits)
+        self.assertEqual(gh.count("/pulls/7/commits"), 1)
+        saved = json.loads(self.cache_file.read_text())
+        self.assertIn(self.SHA, saved["repos"][self.REPO])
+
+        self.cache_file.write_text(json.dumps({"repos": {self.REPO: {self.SHA: {"pr": "bad"}}}}))
+        gh = self.gh()
+        tick = self.tick(gh)
+        self.assertEqual(tick._dep_files(self.pr("dependabot:auto"), self.full()),
+                         ["requirements.txt"])
+        self.assertEqual(gh.count("/pulls/7/files"), 1)

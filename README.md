@@ -103,6 +103,33 @@ default 1) caps the dev, fix and QA runs that Crew has in flight for one project
 `harnesses.<name>.max_runs` (default 1) caps the Crew's total across all enabled
 projects. A run starts only when both allow it. `explain` prints both.
 
+### Runs that stop to ask
+
+A run whose Task Runner status is `paused` and whose `task_details` contain a step
+error starting exactly `Waiting on input:` has stopped to ask a question. Only the
+Crew named by that run's marker handles it. That Crew cancels the newest copy of
+the run and posts one `paused-input` marker comment quoting the first line of the
+question. The marker makes a later tick skip the comment; cancellation is also
+requested only once per tick.
+
+While Task Runner still reports such a run as `paused`, it does not hold a run
+slot. The dispatcher also ignores its old status label for the rest of that tick.
+Once Task Runner reports the run as `cancelling`, it counts against the run limits
+again until it disappears. A run paused by hand has no `Waiting on input:` error:
+it is left alone and keeps counting against the run limits.
+
+A stopped dev run is a failure, and its issue becomes `status:blocked`. A stopped
+fix run also keeps its fix attempt spent: no `dev-result` marker refunds it. A
+stopped QA review is retried once: the PR goes back to `needs-qa` for one
+replacement review. A second, distinct QA run stopped on input blocks the PR, with
+one `paused-input-block` owner comment saying that a human must answer.
+
+No replacement run starts until Task Runner no longer reports the cancelled run,
+so the same item cannot have two runs at once. If a label write failed, a later
+tick finishes the same stopped-run outcome before it starts a replacement. The
+`paused-input` and `paused-input-block` markers keep its comments and notices from
+being posted twice.
+
 Models in more detail: a harness may list the models it accepts in `models`
 (no list: any). Each accepted model gets its own agent, named
 `<project>-<role>--<model>`. An escalation step may set `model` to run a stronger

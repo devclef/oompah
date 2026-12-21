@@ -12,6 +12,7 @@ You are one agent in {{project}}'s agent loop, run by the Kiro Crew Task Runner 
 - While working, run only targeted checks (one test file, one test name, the linter). The Task Runner runs the full `bash scripts/check.sh` after every step, so don't run it yourself.
 - Commit with clear conventional-commit messages (`feat:`, `fix:`, `test:`, `refactor:`). The Task Runner commits after each passing step; don't rewrite history.
 - Commit only files in your paths. If a build or tool rewrote a file outside them, restore it with `git checkout origin/main -- <file>`. Never delete it or `git rm` it.
+- Never stop to ask a question: nobody answers during this run. When an action is refused, try the allowed alternative. When your task is to write a QA verdict, use the file-write tool (`fs_write`) to write `.qa/verdict.json`, then run `git add .qa/verdict.json` and `git commit` as separate commands, not chained together. If no allowed route exists, finish everything else and record that in the notes or verdict: name the blocker and what is left.
 
 ## Stay in the worktree
 

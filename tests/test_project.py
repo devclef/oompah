@@ -20,6 +20,19 @@ OWNERSHIP = {
     "max_changed_lines": 10,
 }
 README = Path(__file__).resolve().parents[1] / "README.md"
+PROMPTS = Path(__file__).resolve().parents[1] / "templates" / "prompts"
+NEVER_STOP_PHRASES = (
+    "Never stop to ask a question",
+    "When an action is refused",
+    "try the allowed alternative",
+    "file-write tool (`fs_write`)",
+    ".qa/verdict.json",
+    "`git add .qa/verdict.json`",
+    "`git commit` as separate commands",
+    "not chained together",
+    "no allowed route exists",
+    "record that in the notes or verdict",
+)
 
 
 def readme_agents_example():
@@ -120,6 +133,56 @@ class DependabotPolicy(unittest.TestCase):
         other = dict(DEPS, dependabot_authors=["renovate[bot]"])
         self.assertEqual(pr_policy.evaluate(bot_pr(login="renovate[bot]"), None, [f("Cargo.lock")], other, "me"), [])
         self.assertIn("Closes", pr_policy.evaluate(bot_pr(), None, [f("Cargo.lock")], other, "me")[0])
+
+
+class PromptTemplates(unittest.TestCase):
+    def test_every_prompt_template_has_the_never_stop_rule(self):
+        for name in ("common.md", "role.md", "qa.md"):
+            with self.subTest(template=name):
+                text = (PROMPTS / name).read_text()
+                for phrase in NEVER_STOP_PHRASES:
+                    self.assertIn(phrase, text)
+
+    def test_init_copies_the_rule_into_the_project_prompts(self):
+        root = Path(tempfile.mkdtemp())
+        with contextlib.redirect_stdout(io.StringIO()):
+            project.init(root, "demo", "GUIDE.md")
+        prompts = root / ".kiro" / "agents" / "prompts"
+        for name in ("common.md", "dev.md", "qa.md"):
+            with self.subTest(prompt=name):
+                text = (prompts / name).read_text()
+                for phrase in NEVER_STOP_PHRASES:
+                    self.assertIn(phrase, text)
+
+    def test_generated_agents_carry_the_rule(self):
+        root = Path(tempfile.mkdtemp())
+        with contextlib.redirect_stdout(io.StringIO()):
+            project.init(root, "demo", "GUIDE.md")
+        ownership = json.loads((root / ".github" / "agents.json").read_text())
+        for role in ("dev", "qa"):
+            with self.subTest(role=role):
+                prompt = project.build(root, role, ownership)["prompt"]
+                for phrase in NEVER_STOP_PHRASES:
+                    self.assertIn(phrase, prompt)
+
+
+class PausedRunDocs(unittest.TestCase):
+    def test_readme_documents_cancellation_slots_retry_and_attempts(self):
+        text = README.read_text().lower()
+        for phrase in (
+            "runs that stop to ask",
+            "waiting on input:",
+            "does not hold a run",
+            "reports the run as `cancelling`",
+            "counts against the run limits",
+            "again until it disappears",
+            "paused by hand",
+            "keeps its fix attempt spent",
+            "retried once",
+            "second, distinct qa run",
+            "no replacement run starts",
+        ):
+            self.assertIn(phrase, text)
 
 
 class Project(unittest.TestCase):

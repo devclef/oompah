@@ -230,6 +230,30 @@ class Specs(unittest.TestCase):
         self.assertIn("This is ONE step.", spec)
         self.assertNotIn("`bash scripts/check.sh`", spec)
 
+    def test_every_run_spec_has_the_never_stop_to_ask_rule(self):
+        pr = {"number": 7, "title": "Bump", "body": ""}
+        specs = {
+            "dev": d.dev_spec(issue(3, []), "backend-dev", paths=[]),
+            "qa": d.qa_spec({"number": 7, "title": "t"}, issue(3, []), paths=[]),
+            "spec-author": d.spec_author_spec(issue(3, []), "spec-author", paths=[]),
+            "dependabot": d.dependabot_spec(pr, "backend-dev", "- feedback", [], paths=[]),
+        }
+        for name, spec in specs.items():
+            with self.subTest(spec=name):
+                self.assertEqual(spec.count("Never stop to ask a question"), 1)
+                for phrase in (
+                    "When an action is refused",
+                    "try the allowed alternative",
+                    "file-write tool (`fs_write`)",
+                    ".qa/verdict.json",
+                    "`git add .qa/verdict.json`",
+                    "`git commit` as separate commands",
+                    "not chained together",
+                    "no allowed route exists",
+                    "record that in the notes or verdict",
+                ):
+                    self.assertIn(phrase, spec)
+
 
 class RunState(unittest.TestCase):
     def test_states(self):
@@ -238,6 +262,324 @@ class RunState(unittest.TestCase):
         self.assertEqual(d.run_state({"status": "completed", "failed": 0}), "passed")
         self.assertEqual(d.run_state({"status": "completed", "failed": 1}), "failed")
         self.assertEqual(d.run_state({"status": "cancelled"}), "failed")
+
+
+class PausedInput(unittest.TestCase):
+    @staticmethod
+    def make_run(status="paused", errors=()):
+        return {"status": status, "task_details": [
+            {"index": i, "error": error} for i, error in enumerate(errors, 1)
+        ]}
+
+    def test_matches_paused_run_with_waiting_step_error(self):
+        run = self.make_run(errors=["Waiting on input: Which database should I use?\n"
+                                    "Edit this step with your answer, then Resume."])
+        self.assertTrue(d.paused_on_input(run))
+        self.assertEqual(d.paused_input_question(run), "Which database should I use?")
+
+    def test_requires_paused_status(self):
+        run = self.make_run(status="running", errors=["Waiting on input: Which database?"])
+        self.assertFalse(d.paused_on_input(run))
+        self.assertIsNone(d.paused_input_question(run))
+
+    def test_requires_error_to_start_with_the_exact_prefix(self):
+        for error in ("Waiting on input Which database?",
+                      "Error: Waiting on input: Which database?",
+                      "waiting on input: Which database?",
+                      "Waiting on input: Which database?"):
+            with self.subTest(error=error):
+                run = self.make_run(errors=[error])
+                self.assertEqual(d.paused_on_input(run), error.startswith("Waiting on input:"))
+
+    def test_hand_paused_run_is_not_paused_on_input(self):
+        for run in (self.make_run(), self.make_run(errors=["Paused by the owner"]),
+                    self.make_run(errors=[""])):
+            with self.subTest(run=run):
+                self.assertFalse(d.paused_on_input(run))
+                self.assertIsNone(d.paused_input_question(run))
+
+    def test_only_step_errors_count(self):
+        run = {"status": "paused", "error": "Waiting on input: Which database?",
+               "task_details": [{"status": "pending", "error": ""}]}
+        self.assertFalse(d.paused_on_input(run))
+
+    def test_question_keeps_options_and_drops_the_answer_hint(self):
+        run = self.make_run(errors=[
+            "Waiting on input: Pick a store [postgres | sqlite]\n"
+            "Edit this step with your answer, then Resume."
+        ])
+        self.assertEqual(d.paused_input_question(run), "Pick a store [postgres | sqlite]")
+
+    def test_missing_or_malformed_runs_are_not_paused_on_input(self):
+        for run in (None, {}, {"status": "paused", "task_details": None},
+                    {"status": "paused", "task_details": [None, "Waiting on input: x"]}):
+            with self.subTest(run=run):
+                self.assertFalse(d.paused_on_input(run))
+                self.assertIsNone(d.paused_input_question(run))
+
+
+class CancelRun(unittest.TestCase):
+    def test_cancel_posts_the_task_id_to_the_gateway(self):
+        calls = []
+
+        class FakeContext:
+            def _post(self, path, payload):
+                calls.append((path, payload))
+                return {"ok": True}
+
+        crew = d.Crew(FakeContext())
+        self.assertEqual(crew.cancel("TASK_123"), {"ok": True})
+        self.assertEqual(calls, [("/api/taskrunner/cancel", {"task_id": "TASK_123"})])
+
+
+class PausedInputRuns(unittest.TestCase):
+    """A run paused on input is cancelled; while paused it holds no slot."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        for p in (mock.patch.object(d, "QA_CLONE", self.tmp),
+                  mock.patch.object(d, "checkout_base", lambda *a, **k: None),
+                  mock.patch.object(d, "dev_spec", lambda *a: "spec"),
+                  mock.patch.object(d, "qa_spec", lambda pr, i: "spec")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def paused(task_id="T1", question="Which database?"):
+        return {"task_id": task_id, "status": "paused",
+                "task_details": [{"error": f"Waiting on input: {question}\n"
+                                            "Answer in the Crew dashboard."}]}
+
+    @staticmethod
+    def hand_paused(task_id="T1"):
+        return {"task_id": task_id, "status": "paused",
+                "task_details": [{"error": "Paused by the owner"}]}
+
+    @staticmethod
+    def marker(kind, task_id, **extra):
+        return {"body": d.make_marker({"kind": kind, "task_id": task_id, **extra}),
+                "_trusted": True}
+
+    def dev_issue(self, n=105, fix=False, crew=None):
+        extra = {"role": "backend-dev"}
+        if fix:
+            extra["fix"] = True
+        if crew:
+            extra["crew"] = crew
+        return self.marker("dev", "T1", **extra)
+
+    def test_paused_dev_run_is_cancelled_commented_and_blocked(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        tick, notes = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.paused(question="Which database?")})
+        tick.crew.cancel.assert_called_once_with("T1")
+        self.assertIn(("status", 105, "status:blocked", ("status:in-progress",)), gh.events)
+        note = gh.has("comment", 105)[0][2]
+        self.assertIn("Which database?", note)
+        self.assertIn('"kind": "paused-input"', note)
+        self.assertTrue(notes)
+
+    def test_only_this_crews_paused_run_is_cancelled(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue(crew="claude")]
+        tick, _ = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.paused()})
+        tick.crew.cancel.assert_not_called()
+        self.assertEqual(gh.has("comment", 105), [])
+        self.assertEqual(gh.has("status", 105), [])
+
+    def test_paused_comment_is_marker_deduplicated_and_cancel_once(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        tick, _ = make_tick(gh)
+        runs = {"T1": self.paused()}
+        first = issue(105, ["status:in-progress", "agent:backend-dev"])
+        tick.finish_dev_runs([first], [], runs)
+        note = gh.has("comment", 105)[0][2]
+        gh.comments_by[105].append({"body": note, "_trusted": True})
+        # A fresh view of the issue still carries the old label, as a later tick
+        # would see if its label write had failed.
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])], [], runs)
+        self.assertEqual(len(gh.has("comment", 105)), 1)
+        tick.crew.cancel.assert_called_once_with("T1")
+
+    def test_stopped_fix_counts_as_an_attempt_without_refund(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue(fix=True)]
+        tick, _ = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.paused()})
+        note = gh.has("comment", 105)[0][2]
+        comments = gh.comments_by[105] + [{"body": note, "_trusted": True}]
+        self.assertEqual(d.fix_attempts(comments), 1)
+        self.assertNotIn("dev-result", note)
+
+    def test_paused_on_input_releases_run_slot_but_hand_pause_counts(self):
+        paused = {"T1": self.paused()}
+        hand = {"T1": self.hand_paused()}
+        self.assertTrue(d.run_in_flight(paused["T1"]))
+        self.assertTrue(d.any_run_in_flight(paused))
+        self.assertEqual(d.live_runs(paused), 0)
+        self.assertEqual(d.live_runs(hand), 1)
+        self.assertEqual(d.active_runs([], [], paused), 0)
+        self.assertEqual(d.active_runs([], [], hand), 1)
+
+    def test_cancelling_run_counts_again_until_it_disappears(self):
+        run = self.paused()
+        run["status"] = "cancelling"
+        self.assertTrue(d.run_in_flight(run))
+        self.assertFalse(d.paused_on_input(run))
+        self.assertEqual(d.live_runs({"T1": run}), 1)
+        self.assertEqual(d.active_runs([], [], {"T1": run}), 1)
+
+    def test_hand_paused_runs_are_left_alone(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5")]
+        tick, _ = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.hand_paused()})
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q1": self.hand_paused("Q1")})
+        tick.crew.cancel.assert_not_called()
+        self.assertEqual(gh.has("comment", 105), [])
+        self.assertEqual(gh.has("comment", 5), [])
+        self.assertEqual(gh.has("status", 105), [])
+        self.assertEqual(gh.has("status", 5), [])
+
+    def test_paused_labels_stop_counting_but_hand_paused_labels_count(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5")]
+        tick, _ = make_tick(gh)
+        dev = issue(105, ["status:in-progress", "agent:backend-dev"])
+        qa = pr_item(5, "status:qa-running")
+        tick.finish_dev_runs([dev], [], {"T1": self.paused()})
+        tick.finish_qa_runs([qa], {"Q1": self.paused("Q1")})
+        self.assertEqual(tick.active([dev], [qa]), 0)
+        self.assertFalse(tick.at_limit([dev], [qa]))
+
+        hand = make_tick(RecGH())[0]
+        hand_issue = issue(105, ["status:in-progress", "agent:backend-dev"])
+        hand_pr = pr_item(5, "status:qa-running")
+        self.assertEqual(hand.active([hand_issue], [hand_pr]), 2)
+        self.assertTrue(hand.at_limit([hand_issue], [hand_pr]))
+
+    def test_first_paused_qa_is_requeued_and_replacement_waits(self):
+        gh = RecGH()
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5")]
+        tick, _ = make_tick(gh)
+        run = self.paused("Q1", "Which environment?")
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q1": run})
+        tick.crew.cancel.assert_called_once_with("Q1")
+        self.assertIn(("status", 5, "needs-qa", ("status:qa-running",)), gh.events)
+        self.assertIn("Which environment?", gh.has("comment", 5)[0][2])
+
+        tick.runs = {"Q1": run}
+        self.assertFalse(tick.start_qa([pr_item(5, "needs-qa")], []))
+        tick.crew.start.assert_not_called()
+        tick.crew.cancel.assert_called_once_with("Q1")  # no second cancel this tick
+
+        tick.runs = {}  # cancellation observed
+        self.assertTrue(tick.start_qa([pr_item(5, "needs-qa")], []))
+        tick.crew.start.assert_called_once()
+
+    def test_second_distinct_paused_qa_blocks_with_owner_comment(self):
+        gh = RecGH()
+        first = (f"Run `Q1` stopped to ask a question instead of finishing:\n\n"
+                 f"> Which environment?\n\n"
+                 + d.make_marker({"kind": "paused-input", "task_id": "Q1", "crew": "kiro"}))
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5"),
+                             {"body": first, "_trusted": True},
+                             self.marker("qa", "Q2", sha="sha5")]
+        tick, _ = make_tick(gh)
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")],
+                            {"Q2": self.paused("Q2", "Which region?")})
+        tick.crew.cancel.assert_called_once_with("Q2")
+        self.assertIn("status:blocked", [e[2] for e in gh.has("status", 5)])
+        notes = [e[2] for e in gh.has("comment", 5)]
+        self.assertTrue(any("Needs a human" in note for note in notes))
+        self.assertTrue(any("Which region?" in note for note in notes))
+
+        # A retry after a failed label write does not post the owner comment twice.
+        gh.comments_by[5] += [{"body": note, "_trusted": True} for note in notes]
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")],
+                            {"Q2": self.paused("Q2", "Which region?")})
+        self.assertEqual(len(gh.has("comment", 5)), 2)
+
+    def test_same_paused_qa_task_is_not_a_second_stopped_review(self):
+        gh = RecGH()
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5")]
+        run = self.paused("Q1")
+        tick, _ = make_tick(gh)
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q1": run})
+        gh.comments_by[5].append({"body": gh.has("comment", 5)[0][2], "_trusted": True})
+        tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q1": run})
+        self.assertEqual(len(gh.has("comment", 5)), 1)
+        self.assertNotIn("status:blocked", [e[2] for e in gh.has("status", 5)])
+
+    def test_cancelled_run_after_failed_label_write_keeps_its_outcome(self):
+        # The label write after the stop failed, so the next tick still sees the
+        # old status. The run is no longer paused: finish the stop, do not treat
+        # it as a fresh failure or post the question twice.
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        tick, _ = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.paused()})
+        gh.comments_by[105].append({"body": gh.has("comment", 105)[0][2], "_trusted": True})
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": {"status": "cancelled"}})
+        self.assertEqual(len(gh.has("comment", 105)), 1)
+        self.assertEqual(gh.has("status", 105)[-1],
+                         ("status", 105, "status:blocked", ("status:in-progress",)))
+
+    def test_cancelling_run_waits_before_the_outcome_is_applied(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue()]
+        tick, _ = make_tick(gh)
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": self.paused()})
+        gh.comments_by[105].append({"body": gh.has("comment", 105)[0][2], "_trusted": True})
+        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                             [], {"T1": {"status": "cancelling"}})
+        self.assertEqual(len(gh.has("comment", 105)), 1)
+        self.assertEqual(len(gh.has("status", 105)), 1)  # only the first stop's block
+
+    def test_dev_replacement_waits_for_cancellation(self):
+        gh = RecGH()
+        gh.comments_by[79] = [self.dev_issue()]
+        tick, _ = make_tick(gh)
+        run = self.paused()
+        tick.runs = {"T1": run}
+        self.assertFalse(tick.claim([issue(79, ["status:ready", "agent:backend-dev"])], []))
+        tick.crew.start.assert_not_called()
+        tick.crew.cancel.assert_called_once_with("T1")
+        tick.runs = {}
+        self.assertTrue(tick.claim([issue(79, ["status:ready", "agent:backend-dev"])], []))
+        tick.crew.start.assert_called_once()
+
+    def test_fix_replacement_waits_for_cancellation(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue(fix=True)]
+        tick, _ = make_tick(gh)
+        run = self.paused()
+        prs = [pr_item(5, "status:changes-requested", "agent:backend-dev")]
+        issues = [issue(105, ["status:in-review", "agent:backend-dev"])]
+        tick.runs = {"T1": run}
+        self.assertFalse(tick.start_fixes(prs, issues))
+        tick.crew.start.assert_not_called()
+        tick.crew.cancel.assert_called_once_with("T1")
+        tick.runs = {}
+        self.assertTrue(tick.start_fixes(prs, issues))
+        tick.crew.start.assert_called_once()
 
 
 def fake_pr(n, role="backend-dev"):
@@ -271,6 +613,9 @@ class FakeGH:
 
     def comment(self, n, body):
         pass
+
+    def comments(self, n):
+        return []
 
     labelled: list
 
@@ -2419,6 +2764,304 @@ class FakeCrew:
         self.run_list[task_id] = {"task_id": task_id, "running": True, "status": "running",
                                   "work_dir": str(workspace)}
         return task_id
+
+
+class PausedFlowGH(RecGH):
+    """RecGH whose labels and comments persist across ticks, as GitHub's do."""
+
+    def __init__(self):
+        super().__init__()
+        self.states = {}
+        self.closed = set()
+
+    def add_issue(self, n, labels, body=""):
+        self.states[n] = {"labels": set(labels), "pr": False, "body": body}
+
+    def add_pr(self, n, labels, issue_n=None):
+        role = next((label.split(":", 1)[1] for label in labels
+                     if label.startswith("agent:")), "backend-dev")
+        self.states[n] = {"labels": set(labels), "pr": True,
+                          "issue": issue_n if issue_n is not None else n + 100,
+                          "role": role}
+
+    def item(self, n):
+        state = self.states[n]
+        if state["pr"]:
+            item = {**fake_pr(n, state["role"]), "pull_request": {}}
+            item["body"] = f"Closes #{state['issue']}"
+        else:
+            item = issue(n, sorted(state["labels"]), state["body"])
+        item["labels"] = [{"name": label} for label in sorted(state["labels"])]
+        return item
+
+    def sync(self):
+        self.issue_list = [self.item(n) for n in sorted(self.states)]
+        self.issue_labels = {n: sorted(s["labels"]) for n, s in self.states.items()}
+        self.pulls = {n: True for n, s in self.states.items() if s["pr"]}
+        self.issue_state = {n: "closed" if n in self.closed else "open"
+                            for n in self.states}
+
+    def issues(self, state="open"):
+        self.sync()
+        return [] if state == "closed" else list(self.issue_list)
+
+    def comments(self, n):
+        return list(self.comments_by.get(n, []))
+
+    def comment(self, n, body):
+        super().comment(n, body)
+        self.comments_by.setdefault(n, []).append(
+            {"body": body, "_trusted": True, "user": {"login": "bot"}})
+
+    def add_labels(self, n, *labels):
+        super().add_labels(n, *labels)
+        self.states.setdefault(n, {"labels": set(), "pr": False, "body": ""})
+        self.states[n]["labels"].update(labels)
+
+    def remove_label(self, n, label):
+        super().remove_label(n, label)
+        if n in self.states:
+            self.states[n]["labels"].discard(label)
+
+    def set_status(self, n, add, *remove):
+        super().set_status(n, add, *remove)
+        state = self.states.setdefault(n, {"labels": set(), "pr": False, "body": ""})
+        state["labels"].difference_update(remove)
+        state["labels"].add(add)
+
+
+class PausedFlowCrew(FakeCrew):
+    """FakeCrew whose cancellation moves to Task Runner's cancelling state."""
+
+    def __init__(self, runs=None):
+        super().__init__(runs)
+        self.cancelled = []
+
+    def cancel(self, task_id):
+        self.cancelled.append(task_id)
+        run = self.run_list.get(task_id)
+        if run is not None:
+            self.run_list[task_id] = {**run, "status": "cancelling", "running": False}
+        return {"ok": True}
+
+
+class PausedRunFlow(unittest.TestCase):
+    """End-to-end Tick.run coverage for runs that stop on a question."""
+
+    def setUp(self):
+        import shutil
+        from datetime import datetime, timezone
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+
+        def no_git(*args, **kwargs):
+            raise AssertionError(f"real git called: {args}")
+
+        for patch in (
+            mock.patch.object(d, "DEV_CLONE", self.tmp / "dev"),
+            mock.patch.object(d, "QA_CLONE", self.tmp / "qa"),
+            mock.patch.object(d, "ensure_clone"),
+            mock.patch.object(d, "global_agents_warning", return_value=None),
+            mock.patch.object(d, "checkout_base", lambda *a, **k: None),
+            mock.patch.object(d, "dev_spec", lambda *a, **k: "spec"),
+            mock.patch.object(d, "qa_spec", lambda *a, **k: "spec"),
+            mock.patch.object(d, "git", no_git),
+            mock.patch.object(d, "_now", lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def paused(task_id, question):
+        return {"task_id": task_id, "status": "paused", "running": False,
+                "task_details": [{"error": f"Waiting on input: {question}\n"
+                                            "Answer in the Crew dashboard."}]}
+
+    @staticmethod
+    def hand_paused(task_id):
+        return {"task_id": task_id, "status": "paused", "running": False,
+                "task_details": [{"error": "Paused by the owner"}]}
+
+    @staticmethod
+    def marker(kind, task_id, **extra):
+        return {"body": d.make_marker({"kind": kind, "task_id": task_id, **extra}),
+                "_trusted": True}
+
+    def run_tick(self, gh, crew):
+        tick, notes = make_tick(gh)
+        tick.crew = crew
+        tick.run()
+        return tick, notes
+
+    def test_paused_dev_is_cancelled_and_its_slot_goes_to_the_next_ticket(self):
+        gh = PausedFlowGH()
+        gh.add_issue(105, ["status:in-progress", "agent:backend-dev"])
+        gh.add_issue(107, ["status:ready", "agent:frontend-dev"])
+        gh.comments_by[105] = [self.marker(
+            "dev", "T1", role="backend-dev", crew="local")]
+        crew = PausedFlowCrew({"T1": self.paused("T1", "Which database?")})
+
+        tick, _ = self.run_tick(gh, crew)
+
+        self.assertEqual(crew.cancelled, ["T1"])
+        self.assertIn(d.L_BLOCKED, gh.states[105]["labels"])
+        self.assertNotIn(d.L_PROGRESS, gh.states[105]["labels"])
+        self.assertEqual([m["task_id"] for m in
+                          d.all_markers(gh.comments(105), "paused-input")], ["T1"])
+        self.assertEqual(tick.active([tick.issue_map[105]], []), 0)
+        self.assertEqual([name for name, _workspace in crew.started], ["issue-107"])
+
+    def test_hand_paused_dev_keeps_its_slot(self):
+        gh = PausedFlowGH()
+        gh.add_issue(105, ["status:in-progress", "agent:backend-dev"])
+        gh.add_issue(107, ["status:ready", "agent:frontend-dev"])
+        gh.comments_by[105] = [self.marker(
+            "dev", "T1", role="backend-dev", crew="local")]
+        crew = PausedFlowCrew({"T1": self.hand_paused("T1")})
+
+        tick, _ = self.run_tick(gh, crew)
+
+        self.assertEqual(crew.cancelled, [])
+        self.assertEqual(crew.started, [])
+        self.assertIn(d.L_PROGRESS, gh.states[105]["labels"])
+        self.assertEqual(tick.active([tick.issue_map[105]], []), 1)
+        self.assertTrue(tick.at_limit([tick.issue_map[105]], []))
+        self.assertEqual(gh.has("comment", 107), [])
+
+    def test_repeated_ticks_do_not_duplicate_dev_cancellation_or_comments(self):
+        gh = PausedFlowGH()
+        gh.add_issue(105, ["status:in-progress", "agent:backend-dev"])
+        gh.comments_by[105] = [self.marker(
+            "dev", "T1", role="backend-dev", crew="local")]
+        crew = PausedFlowCrew({"T1": self.paused("T1", "Which database?")})
+        self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["T1"])
+
+        # The label write did not stick, and Task Runner is winding the run down.
+        gh.states[105]["labels"] = {d.L_PROGRESS, "agent:backend-dev"}
+        gh.events.clear()
+        self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["T1"])
+        self.assertEqual(len(d.all_markers(gh.comments(105), "paused-input")), 1)
+
+        # Once the run is gone, the same stopped outcome finishes without another
+        # comment or cancellation.
+        del crew.run_list["T1"]
+        gh.events.clear()
+        self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["T1"])
+        self.assertIn(d.L_BLOCKED, gh.states[105]["labels"])
+        self.assertNotIn(d.L_PROGRESS, gh.states[105]["labels"])
+        self.assertEqual(len(d.all_markers(gh.comments(105), "paused-input")), 1)
+
+    def test_stopped_fix_spends_an_attempt_without_a_refund_or_replacement(self):
+        gh = PausedFlowGH()
+        gh.add_issue(105, [d.L_PROGRESS, "agent:backend-dev"])
+        gh.add_pr(5, [d.L_CHANGES, "agent:backend-dev"])
+        gh.comments_by[105] = [self.marker(
+            "dev", "T1", role="backend-dev", fix=True, crew="local", tier="local")]
+        crew = PausedFlowCrew({"T1": self.paused("T1", "Which fix?")})
+
+        self.run_tick(gh, crew)
+
+        self.assertEqual(crew.cancelled, ["T1"])
+        self.assertEqual(crew.started, [])
+        self.assertEqual(d.fix_attempts(gh.comments(105)), 1)
+        self.assertFalse(any(m.get("commits") is False for m in
+                             d.all_markers(gh.comments(105), "dev-result")))
+
+        # With the cancelled run gone, the blocked issue still refuses a fix start.
+        del crew.run_list["T1"]
+        gh.events.clear()
+        self.run_tick(gh, crew)
+        self.assertEqual(crew.started, [])
+        self.assertEqual(d.fix_attempts(gh.comments(105)), 1)
+
+    def test_qa_restarts_once_then_second_stop_blocks_without_duplicates(self):
+        gh = PausedFlowGH()
+        gh.add_issue(105, [d.L_REVIEW, "agent:backend-dev"])
+        gh.add_pr(5, [d.L_QA_RUNNING, "agent:backend-dev"])
+        gh.comments_by[5] = [self.marker(
+            "qa", "Q1", sha="sha5", crew="local")]
+        crew = PausedFlowCrew({"Q1": self.paused("Q1", "Which environment?")})
+
+        self.run_tick(gh, crew)
+
+        self.assertEqual(crew.cancelled, ["Q1"])
+        self.assertEqual(crew.started, [])
+        self.assertIn(d.L_NEEDS_QA, gh.states[5]["labels"])
+        self.assertNotIn(d.L_QA_RUNNING, gh.states[5]["labels"])
+        self.assertEqual(len(d.all_markers(gh.comments(5), "paused-input")), 1)
+
+        # The old run still winding down must not get a second cancel or let a
+        # replacement review start, even when the run limits leave room.
+        gh.events.clear()
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["Q1"])
+        self.assertEqual(crew.started, [])
+        self.assertEqual(len(d.all_markers(gh.comments(5), "paused-input")), 1)
+
+        # Once Task Runner no longer reports the cancelled run, one replacement
+        # review starts.
+        del crew.run_list["Q1"]
+        gh.events.clear()
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(len(crew.started), 1)
+        replacement = next(iter(crew.run_list))
+        self.assertIn(d.L_QA_RUNNING, gh.states[5]["labels"])
+
+        # The running replacement is not started a second time on a later tick.
+        gh.events.clear()
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(len(crew.started), 1)
+        self.assertEqual(crew.cancelled, ["Q1"])
+
+        # A second, distinct stopped review blocks instead of retrying again.
+        crew.run_list[replacement] = self.paused(replacement, "Which region?")
+        gh.events.clear()
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["Q1", replacement])
+        self.assertEqual(len(crew.started), 1)
+        self.assertIn(d.L_BLOCKED, gh.states[5]["labels"])
+        self.assertIn(d.L_BLOCKED, gh.states[105]["labels"])
+        self.assertEqual(len(d.all_markers(gh.comments(5), "paused-input")), 2)
+        blocks = d.all_markers(gh.comments(5), "paused-input-block")
+        self.assertEqual([m["task_id"] for m in blocks], [replacement])
+
+        # A failed label write may show qa-running again. Repeated ticks neither
+        # cancel again nor post another block comment.
+        gh.states[5]["labels"] = {d.L_QA_RUNNING, "agent:backend-dev"}
+        gh.events.clear()
+        comments = len(gh.comments(5))
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["Q1", replacement])
+        self.assertEqual(len(gh.comments(5)), comments)
+
+        del crew.run_list[replacement]
+        gh.events.clear()
+        with unittest.mock.patch.object(d, "MAX_DEV_RUNS", 2), \
+                unittest.mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2):
+            self.run_tick(gh, crew)
+        self.assertEqual(crew.cancelled, ["Q1", replacement])
+        self.assertIn(d.L_BLOCKED, gh.states[5]["labels"])
+        self.assertEqual(len(d.all_markers(gh.comments(5), "paused-input")), 2)
+        self.assertEqual(len(d.all_markers(gh.comments(5), "paused-input-block")), 1)
+        self.assertEqual(len(gh.comments(5)), comments)
+        self.assertEqual(len(crew.started), 1)
 
 
 class RunsPerProject(unittest.TestCase):

@@ -4310,3 +4310,129 @@ class AutoApproveRunFlow(unittest.TestCase):
             self.assertEqual(len(gh.comments(5)), 3)
             self.assertEqual(len(self.marks(gh, 5, "auto-approve-refused")), 1)
             self.assertEqual(len(self.marks(gh, 5, "paused-input")), 1)
+
+
+class ETagCacheTests(unittest.TestCase):
+    """The conditional-response cache is local, bounded and best-effort."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.now = [1_000_000.0]
+        self.cache = d.ETagCache(self.tmp, clock=lambda: self.now[0])
+        self.method = "GET"
+        self.url = "https://api.github.com/repos/acme/widgets/issues?state=open"
+        self.accept = "application/vnd.github+json"
+
+    def put(self, etag='W/"v1"', body=b'{"ok": true}', **kwargs):
+        return self.cache.put(self.method, self.url, self.accept, etag, body, **kwargs)
+
+    def test_round_trip_returns_etag_and_exact_body_bytes(self):
+        body = b'{"text": "caf\xc3\xa9", "binary": "\x00\xff"}'
+        key = self.put(body=body)
+        entry = self.cache.get(self.method, self.url, self.accept)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["etag"], 'W/"v1"')
+        self.assertEqual(entry["body"], body)
+        self.assertEqual(entry["last_used"], self.now[0])
+        self.assertEqual(self.cache.get(key)["etag"], 'W/"v1"')
+        self.assertTrue(self.cache.path_for(key).is_file())
+        self.assertEqual(self.cache.path_for(key).parent, self.tmp)
+
+    def test_key_separates_method_url_and_accept(self):
+        keys = {
+            self.cache.key(self.method, self.url, self.accept),
+            self.cache.key("POST", self.url, self.accept),
+            self.cache.key(self.method, self.url + "&page=2", self.accept),
+            self.cache.key(self.method, self.url, "application/vnd.github.raw"),
+        }
+        self.assertEqual(len(keys), 4)
+        self.assertTrue(all(len(key) == 64 for key in keys))
+
+    def test_atomic_replacement_leaves_only_the_new_complete_entry(self):
+        from unittest import mock
+        real_replace = d.os.replace
+        calls = []
+
+        def checked_replace(src, dst):
+            src, dst = Path(src), Path(dst)
+            self.assertEqual(src.parent, self.tmp)
+            self.assertEqual(dst.parent, self.tmp)
+            self.assertTrue(src.exists())
+            self.assertNotEqual(src.name, dst.name)
+            calls.append((src.name, dst.name))
+            return real_replace(src, dst)
+
+        with mock.patch.object(d.os, "replace", checked_replace):
+            key = self.put(body=b"old")
+            self.put(body=b"new")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({dst for _, dst in calls}, {key})
+        self.assertEqual(self.cache.get(key)["body"], b"new")
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [key])
+
+    def test_missing_unreadable_and_corrupt_entries_are_misses(self):
+        from unittest import mock
+        self.assertIsNone(self.cache.get("missing"))
+        key = self.put()
+        path = self.cache.path_for(key)
+        path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        path.write_text(json.dumps({"etag": "x", "body": "!!!!", "last_used": 1}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        path.write_text(json.dumps({"etag": "x", "body": "eA==", "last_used": True}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        with mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
+            self.assertIsNone(self.cache.get(key))
+
+    def test_cache_files_do_not_hold_the_token(self):
+        token = "fake-token-that-must-never-be-written"
+        url = self.url + "&fake_credential=" + token
+        self.cache.put(self.method, url, self.accept, 'W/"secret-etag"',
+                       b'{"private": "response"}')
+        for path in self.tmp.rglob("*"):
+            self.assertNotIn(token, path.name)
+            self.assertNotIn(token.encode(), path.read_bytes())
+
+    def test_prunes_entries_unused_for_24_hours(self):
+        old = self.cache.put(self.method, self.url + "&old", self.accept,
+                             'W/"old"', b"old")
+        self.now[0] += d.ETAG_MAX_AGE - 1
+        fresh = self.cache.put(self.method, self.url + "&fresh", self.accept,
+                               'W/"fresh"', b"fresh")
+        self.now[0] += 1
+        self.assertEqual(self.cache.prune(), 1)
+        self.assertFalse(self.cache.path_for(old).exists())
+        self.assertTrue(self.cache.path_for(fresh).exists())
+
+    def test_prune_enforces_size_cap_oldest_first(self):
+        first = self.cache.put(self.method, self.url + "&one", self.accept,
+                               'W/"1"', b"a" * 100)
+        self.now[0] += 1
+        second = self.cache.put(self.method, self.url + "&two", self.accept,
+                                'W/"2"', b"b" * 100)
+        self.now[0] += 1
+        third = self.cache.put(self.method, self.url + "&three", self.accept,
+                               'W/"3"', b"c" * 100)
+        sizes = [self.cache.path_for(key).stat().st_size for key in (first, second, third)]
+        self.cache.max_bytes = max(sizes)
+        removed = self.cache.prune()
+        self.assertGreaterEqual(removed, 2)
+        self.assertFalse(self.cache.path_for(first).exists())
+        self.assertFalse(self.cache.path_for(second).exists())
+        self.assertTrue(self.cache.path_for(third).exists())
+
+    def test_expired_entry_is_a_miss_on_get(self):
+        key = self.put()
+        self.now[0] += d.ETAG_MAX_AGE
+        self.assertIsNone(self.cache.get(key))
+        self.assertFalse(self.cache.path_for(key).exists())
+
+    def test_default_cache_directory_is_under_base(self):
+        from unittest import mock
+        with mock.patch.object(d, "BASE", self.tmp / "state"):
+            self.assertEqual(d.etag_cache_path(), self.tmp / "state" / "etags")
+            cache = d.ETagCache()
+            self.assertEqual(cache.directory, self.tmp / "state" / "etags")

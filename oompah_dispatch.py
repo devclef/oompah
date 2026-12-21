@@ -29,13 +29,16 @@ lost tick never loses work, and a different Crew can pick an item up.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +68,18 @@ DEPENDABOT_CACHE = DEPENDABOT_CACHE_FILE
 _DEFAULT_STATE_FILE = STATE_FILE
 _DEFAULT_DEPENDABOT_CACHE_FILE = DEPENDABOT_CACHE_FILE
 _DEFAULT_DEPENDABOT_CACHE = DEPENDABOT_CACHE
+# GitHub's conditional-request cache is one file per response, under the Crew's
+# own state directory. Entries never hold the token: sharing one is a matter of
+# sharing files, and a leaked token would be valid for every repository it can
+# reach.
+ETAG_CACHE_DIR = BASE / "etags"
+ETAG_DIR = ETAG_CACHE_DIR
+ETAG_CACHE = ETAG_CACHE_DIR
+ETAG_MAX_AGE = 24 * 60 * 60
+ETAG_MAX_BYTES = 50 * 1024 * 1024
+_DEFAULT_ETAG_CACHE_DIR = ETAG_CACHE_DIR
+_DEFAULT_ETAG_DIR = ETAG_DIR
+_DEFAULT_ETAG_CACHE = ETAG_CACHE
 # Markers written before routing existed carry no crew; they belong to this one.
 LEGACY_CREW = "local"
 # How to run this script's commands on a Crew. The loader sets it to itself.
@@ -139,6 +154,324 @@ def _monotonic() -> float:
     """The tick's elapsed-time clock; replaced in tests. Seconds since an
     arbitrary point, so only differences mean anything."""
     return time.monotonic()
+
+
+# ── Conditional-request cache ────────────────────────────────────────────────
+#
+# GitHub does not charge a conditional GET that answers 304 against the rate
+# limit. The response bodies that make those answers useful are kept here, one
+# file per request. The cache is deliberately simple: losing it costs requests,
+# never correctness, so every failure is a miss.
+
+
+def etag_cache_path() -> Path:
+    """This Crew's ETag directory. Tests can move BASE or any ETAG_* name."""
+    if ETAG_CACHE_DIR != _DEFAULT_ETAG_CACHE_DIR:
+        return Path(ETAG_CACHE_DIR)
+    if ETAG_DIR != _DEFAULT_ETAG_DIR:
+        return Path(ETAG_DIR)
+    if ETAG_CACHE != _DEFAULT_ETAG_CACHE:
+        return Path(ETAG_CACHE)
+    return Path(BASE) / "etags"
+
+
+def etag_cache_key(method: str, url: str, accept: str) -> str:
+    """The on-disk name for one request, without credentials.
+
+    JSON keeps the three parts unambiguous. The token and the other request
+    headers are not part of the key, so a caller cannot accidentally persist
+    them by choosing a cache path.
+    """
+    material = json.dumps(
+        [str(method).upper(), str(url), str(accept)],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+class ETagCache:
+    """A bounded, best-effort disk cache for conditional GitHub GETs.
+
+    `clock` is seconds since the epoch and is injectable for tests. Entry files
+    contain the ETag, base64-encoded response bytes and last-used time. Writes
+    go to a unique temporary file in the cache directory and are renamed, so a
+    reader sees either the old complete entry or the new one.
+    """
+
+    def __init__(self, directory: str | Path | None = None, clock: Callable[[], float] | None = None,
+                 *, root: str | Path | None = None, now: Callable[[], float] | None = None,
+                 cache_dir: str | Path | None = None,
+                 max_age: int | float | None = None,
+                 max_age_seconds: int | float | None = None,
+                 max_bytes: int | None = None):
+        chosen = directory if directory is not None else root
+        if cache_dir is not None:
+            chosen = cache_dir
+        self.directory = Path(chosen) if chosen is not None else etag_cache_path()
+        self.root = self.directory
+        self.dir = self.directory
+        self.cache_dir = self.directory
+        if now is not None:
+            clock = now
+        if clock is not None and not callable(clock):
+            clock_time = getattr(clock, "time", None)
+            if callable(clock_time):
+                clock = clock_time
+            else:
+                fixed = float(clock)
+                clock = lambda: fixed
+        # None means read time.time at call time, so tests can patch it.
+        self.clock = clock
+        if max_age_seconds is not None:
+            max_age = max_age_seconds
+        self.max_age = ETAG_MAX_AGE if max_age is None else max_age
+        self.max_bytes = ETAG_MAX_BYTES if max_bytes is None else max_bytes
+
+    def _now(self) -> float:
+        try:
+            if self.clock is None:
+                return time.time()
+            value = self.clock()
+            if isinstance(value, datetime):
+                return value.timestamp()
+            value = float(value)
+        except (TypeError, ValueError, OSError):
+            return time.time()
+        return value if math.isfinite(value) else time.time()
+
+    def key(self, method: str, url: str, accept: str) -> str:
+        return etag_cache_key(method, url, accept)
+
+    key_for = key
+    _key = key
+
+    def path_for(self, key: str) -> Path:
+        name = str(key)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            name = hashlib.sha256(name.encode()).hexdigest()
+        return self.directory / name
+
+    def path(self, method: str, url: str | None = None, accept: str | None = None) -> Path:
+        """`path(key)` or `path(method, url, accept)`."""
+        key = method if url is None and accept is None else self.key(method, url or "", accept or "")
+        return self.path_for(key)
+
+    _path = path
+    entry_path = path_for
+    path_for_key = path_for
+
+    @staticmethod
+    def _repo(url: Any) -> str | None:
+        if not isinstance(url, str):
+            return None
+        parts = urllib.parse.urlsplit(url).path.split("/")
+        if len(parts) >= 4 and parts[1] == "repos" and parts[2] and parts[3]:
+            return f"{parts[2]}/{parts[3]}"
+        return None
+
+    def _read(self, path: Path) -> dict | None:
+        """Decode one entry, returning None for missing, unreadable or corrupt files."""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        etag, body, used = raw.get("etag"), raw.get("body"), raw.get("last_used")
+        if not isinstance(etag, str) or not etag or not isinstance(body, str):
+            return None
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            return None
+        if not math.isfinite(used):
+            return None
+        try:
+            decoded = base64.b64decode(body.encode("ascii"), validate=True)
+        except (UnicodeError, binascii.Error, ValueError):
+            return None
+        return {
+            "etag": etag,
+            "body": decoded,
+            "last_used": float(used),
+            "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
+        }
+
+    def _write(self, path: Path, entry: dict) -> bool:
+        """Write one complete entry atomically; cache trouble is non-fatal."""
+        tmp_name = None
+        fd = None
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                            dir=self.directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                json.dump(entry, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            Path(tmp_name).replace(path)
+            tmp_name = None
+            return True
+        except (OSError, TypeError, ValueError):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return False
+
+    @staticmethod
+    def _stored(etag: str, body: bytes, used: float, repo: str | None) -> dict:
+        # `repo` is metadata for invalidating one repository's entries after a
+        # write. The full URL is deliberately not stored: a caller could put a
+        # credential in its query string, and the key already covers it.
+        return {
+            "etag": etag,
+            "body": base64.b64encode(body).decode("ascii"),
+            "last_used": used,
+            "repo": repo,
+        }
+
+    def get(self, method: str | None = None, url: str | None = None,
+            accept: str | None = None, *, key: str | None = None) -> dict | None:
+        """Return a live entry and mark it used, or None on any cache miss.
+
+        Accepts either a key (`get(key)` or `get(key=key)`) or the request parts
+        (`get(method, url, accept)`). A hit returns raw response `body` bytes.
+        """
+        if key is None:
+            key = method if url is None and accept is None else self.key(method or "", url or "", accept or "")
+        path = self.path_for(key)
+        entry = self._read(path)
+        if entry is None:
+            return None
+        now = self._now()
+        if now - entry["last_used"] >= self.max_age:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        entry["last_used"] = now
+        stored = self._stored(entry["etag"], entry["body"], now, entry.get("repo"))
+        self._write(path, stored)
+        # `repo` is invalidation metadata, not part of the response a caller
+        # asked for. Keep the public entry to the cached HTTP data.
+        return {key: entry[key] for key in ("etag", "body", "last_used")}
+
+    def put(self, method: str | None = None, url: str | None = None,
+            accept: str | None = None, etag: str | None = None,
+            body: bytes | None = None, *, key: str | None = None) -> str:
+        """Store one GET response and enforce the age and size bounds.
+
+        The usual form is `put(method, url, accept, etag, body)`. For callers
+        that already computed a key, `put(key, etag, body)` is equivalent, and
+        the entry carries no URL metadata.
+        """
+        if key is not None:
+            key = str(key)
+            repo = None
+        elif url is None and accept is None:
+            key = str(method)
+            repo = None
+        elif etag is None and body is None:
+            # `put(key, etag, body)` maps the three positional arguments here.
+            key, etag, body = str(method), str(url), accept
+            repo = None
+        else:
+            key = self.key(method or "", url or "", accept or "")
+            repo = self._repo(url)
+        if not isinstance(etag, str):
+            raise TypeError("etag must be a string")
+        if isinstance(body, str):
+            body = body.encode()
+        if not isinstance(body, (bytes, bytearray, memoryview)):
+            raise TypeError("body must be bytes")
+        now = self._now()
+        entry = self._stored(etag, bytes(body), now, repo)
+        path = self.path_for(key)
+        self._write(path, entry)
+        self.prune()
+        return key
+
+    # Aliases used by callers that treat the cache as a small key/value store.
+    set = put
+    store = put
+    load = get
+    fetch = get
+    read = get
+
+    def prune(self, now: int | float | None = None) -> int:
+        """Drop entries unused for `max_age`, then oldest entries over the cap.
+
+        Returns the number of files removed. Bad or unreadable entries cannot
+        be used, so they are removed rather than allowed to consume the cap.
+        """
+        try:
+            paths = [p for p in self.directory.iterdir() if p.is_file()]
+        except OSError:
+            return 0
+        now = self._now() if now is None else float(now)
+        kept: list[tuple[float, str, int]] = []
+        removed = 0
+        total = 0
+        for path in paths:
+            if path.name.endswith(".tmp"):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            entry = self._read(path)
+            if entry is None or now - entry["last_used"] >= self.max_age:
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            kept.append((entry["last_used"], path.name, size))
+            total += size
+        kept.sort()
+        while kept and total > self.max_bytes:
+            _, name, size = kept.pop(0)
+            try:
+                (self.directory / name).unlink()
+                removed += 1
+                total -= size
+            except OSError:
+                # Try newer entries too: the oldest is not allowed to pin the
+                # cache over its cap just because it cannot be removed.
+                continue
+        return removed
+
+    _prune = prune
+    cleanup = prune
+
+    def invalidate(self, method: str, url: str | None = None,
+                   accept: str | None = None) -> bool:
+        key = method if url is None and accept is None else self.key(method, url or "", accept or "")
+        try:
+            self.path_for(key).unlink()
+            return True
+        except OSError:
+            return False
+
+    delete = invalidate
+
+
+ETAGCache = ETagCache
+EtagCache = ETagCache
+DiskETagCache = ETagCache
 
 L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")

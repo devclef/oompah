@@ -288,10 +288,12 @@ Each Crew writes a heartbeat comment to the status issue (`control.status_issue`
 every few minutes. The comment carries the last completed tick's counts and
 duration: how many of the enabled projects the tick started and how many seconds
 it took, so a tick that stopped at its `tick_budget_secs` budget shows which
-projects it left for the next tick. A harness counts as down when its Crew has
-been silent for longer than `fallback.after_minutes`, or when a run of its failed
-with an out-of-credits or rate-limit error; that Crew then stands down for an
-hour, and the run does not count as an attempt.
+projects it left for the next tick. It also carries the tick's GitHub read counts:
+how many GETs returned 200 and how many returned 304 (not modified), so the
+conditional-request cache's savings are visible. A harness counts as down when
+its Crew has been silent for longer than `fallback.after_minutes`, or when a run
+of its failed with an out-of-credits or rate-limit error; that Crew then stands
+down for an hour, and the run does not count as an attempt.
 
 ## Set up a Crew
 

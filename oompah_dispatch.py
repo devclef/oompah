@@ -173,6 +173,14 @@ DEFAULT_RELEASE_REPO = "devclef/oompah"
 
 _MARKER_RE = re.compile("")
 NOTES_START = NOTES_END = WORKTREE_RULE = ""
+NEVER_STOP_TO_ASK_RULE = (
+    "Never stop to ask a question: nobody answers during this run. When an action "
+    "is refused, try the allowed alternative. When your task is to write a QA "
+    "verdict, use the file-write tool (`fs_write`) to write `.qa/verdict.json`, "
+    "then run `git add .qa/verdict.json` and `git commit` as separate commands, "
+    "not chained together. If no allowed route exists, finish everything else "
+    "and record that in the notes or verdict: name the blocker and what is left."
+)
 
 
 def activate(repo: str, project: dict | None = None) -> None:
@@ -993,6 +1001,7 @@ def dev_spec(issue: dict, role: str, feedback: str | None = None,
         "- Do only what the ticket below asks, inside its Scope paths.",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
         WORKTREE_RULE,
+        f"- {NEVER_STOP_TO_ASK_RULE}",
         *(["- `git merge --no-edit origin/main` has stopped on conflicts in this worktree. "
            "Resolve every conflict while keeping both sides' intent. Run targeted checks, "
            "then commit the merge."] if conflict else []),
@@ -1081,6 +1090,7 @@ def dependabot_spec(pr: dict, role: str, feedback: str, commits: list[dict],
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
         WORKTREE_RULE,
+        f"- {NEVER_STOP_TO_ASK_RULE}",
         f"- The Task Runner runs `{CHECK_COMMAND}` after every step and it must "
         "pass. While working, run only targeted checks"
         + (f" ({TARGETED_CHECKS})." if TARGETED_CHECKS else "."),
@@ -1128,6 +1138,7 @@ def spec_author_spec(issue: dict, role: str, feedback: str | None = None,
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
         WORKTREE_RULE,
+        f"- {NEVER_STOP_TO_ASK_RULE}",
         "- Every task in `tasks.md` uses the task format of the existing specs, names "
         "exactly one agent role, lists the paths it may change and has acceptance "
         "criteria a test can check. Keep each task small: one concern, one role.",
@@ -1177,6 +1188,7 @@ def qa_spec(pr: dict, issue: dict, paths: list[str] | None = None) -> str:
         "## Requirements",
         "- Change no files except `.qa/verdict.json`.",
         WORKTREE_RULE,
+        f"- {NEVER_STOP_TO_ASK_RULE}",
         "- Write the verdict in exactly the JSON shape given in qa.md and commit it.",
         "- File ownership and size are enforced by the `policy` CI check, which has "
         "already passed. Don't raise path-ownership findings.",

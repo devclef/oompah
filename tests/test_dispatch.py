@@ -230,6 +230,30 @@ class Specs(unittest.TestCase):
         self.assertIn("This is ONE step.", spec)
         self.assertNotIn("`bash scripts/check.sh`", spec)
 
+    def test_every_run_spec_has_the_never_stop_to_ask_rule(self):
+        pr = {"number": 7, "title": "Bump", "body": ""}
+        specs = {
+            "dev": d.dev_spec(issue(3, []), "backend-dev", paths=[]),
+            "qa": d.qa_spec({"number": 7, "title": "t"}, issue(3, []), paths=[]),
+            "spec-author": d.spec_author_spec(issue(3, []), "spec-author", paths=[]),
+            "dependabot": d.dependabot_spec(pr, "backend-dev", "- feedback", [], paths=[]),
+        }
+        for name, spec in specs.items():
+            with self.subTest(spec=name):
+                self.assertEqual(spec.count("Never stop to ask a question"), 1)
+                for phrase in (
+                    "When an action is refused",
+                    "try the allowed alternative",
+                    "file-write tool (`fs_write`)",
+                    ".qa/verdict.json",
+                    "`git add .qa/verdict.json`",
+                    "`git commit` as separate commands",
+                    "not chained together",
+                    "no allowed route exists",
+                    "record that in the notes or verdict",
+                ):
+                    self.assertIn(phrase, spec)
+
 
 class RunState(unittest.TestCase):
     def test_states(self):

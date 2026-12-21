@@ -500,49 +500,26 @@ DependabotCacheStore = DependabotCache
 
 
 def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
-                mine: Callable[[dict], bool] | None = None,
-                ignore: frozenset[int] = frozenset()) -> int:
+                mine: Callable[[dict], bool] | None = None) -> int:
     """Task Runner runs in flight, across dev, fix and QA. Returns the larger of two counts.
 
     Labels: a dev or fix run holds its issue in status:in-progress, and a QA run holds
     its PR in status:qa-running. A fix run on a PR holds status:in-progress there too.
     Labels can be missing (a run started but its label write failed) or changed by hand.
-    Runs: what Task Runner reports as still going, except a run paused on input, which
-    the dispatcher cancels and which holds no slot. `ignore` holds item numbers whose
-    labels were just changed for such a run, so this tick does not count the old label.
-    A run paused by hand still counts."""
+    Runs: what Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
     mine = mine or (lambda _item: True)  # items another Crew is running don't hold this one
-    by_label = (sum(L_PROGRESS in label_names(i) and mine(i) and i["number"] not in ignore
-                    for i in issues)
-                + sum(L_QA_RUNNING in label_names(p) and mine(p) and p["number"] not in ignore
-                      for p in prs)
-                + sum(L_PROGRESS in label_names(p) and mine(p) and p["number"] not in ignore
-                      for p in prs))
+    by_label = (sum(L_PROGRESS in label_names(i) and mine(i) for i in issues)
+                + sum(L_QA_RUNNING in label_names(p) and mine(p) for p in prs)
+                + sum(L_PROGRESS in label_names(p) and mine(p) for p in prs))
     return max(by_label, live_runs(runs))
 
 
-def run_in_flight(run: dict | None) -> bool:
-    """True while Task Runner still holds a run: running, paused, or being cancelled."""
-    if not isinstance(run, dict):
-        return False
-    return (run_state(run) == "running"
-            or str(run.get("status", "")).lower() in ("cancelling", "pausing"))
-
-
-def any_run_in_flight(runs: dict[str, dict]) -> bool:
-    """True when any run is still held by Task Runner, including a paused-on-input
-    one whose cancellation the dispatcher has not observed yet."""
-    return any(run_in_flight(r) for r in runs.values())
-
-
 def live_runs(runs: dict[str, dict]) -> int:
-    """Runs that hold a slot: still going in Task Runner, and not paused on input.
-
-    A run paused on input is cancelled by finish_dev_runs/finish_qa_runs and holds
-    no slot. A run paused by hand keeps its slot, and a run being cancelled or
-    paused by Task Runner still counts until it is gone."""
+    """Runs Task Runner reports as still going, including a run being cancelled or
+    paused, which still holds the gateway."""
     return sum(1 for r in runs.values()
-               if run_in_flight(r) and not paused_on_input(r))
+               if run_state(r) == "running" or str(r.get("status", "")).lower() in ("cancelling", "pausing"))
 
 
 def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
@@ -2517,12 +2494,6 @@ class Tick:
     standing_down: bool = False  # this harness is out of credits: start no runs
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
-    # Items whose run paused on input this tick: their old status labels no longer
-    # count against the run limit, and a replacement waits for the run to be gone.
-    paused_items: set[int] = field(default_factory=set)
-    # Runs whose cancellation was requested this tick, so finish and start do not
-    # send the same cancellation twice.
-    cancel_requested: set[str] = field(default_factory=set)
     issue_map: dict[int, dict] = field(default_factory=dict)
     # Lazy GitHub list snapshots for this Tick's project: {"issues:open": [...], ...}.
     # One Tick is one project; the key keeps that true if one is ever reused.
@@ -2914,79 +2885,7 @@ class Tick:
         return self.owned.get(item["number"], self.me) == self.me
 
     def active(self, issues: list[dict], prs: list[dict]) -> int:
-        return active_runs(issues, prs, self.runs, self._inflight_mine, self.paused_items)
-
-    def _cache_status(self, number: int, add: str, *remove: str) -> None:
-        """Mirror a status write into the snapshot's label cache for this tick.
-
-        The normal set_status deliberately leaves the snapshot alone. A paused-on-input
-        run is different: its slot is released now, so the label count must not keep
-        seeing the old status for the rest of the tick."""
-        if number in self.label_map:
-            self.label_map[number] = (set(self.label_map[number]) - set(remove)) | {add}
-
-    def _cancel_task(self, runs: dict, task_id: str) -> None:
-        """Cancel the newest copy of one of this Crew's runs, once per tick.
-
-        Task Runner may report a resumed copy as ``<id>~2``; the cancellation API
-        needs that copy's id. A failure is logged: the item stays guarded, so a
-        later tick tries the cancellation again before any replacement starts."""
-        base = base_task_id(task_id)
-        if base in self.cancel_requested:
-            return
-        run, _ = resolve_run(runs, task_id)
-        if run is None:
-            return
-        run_id = next((rid for rid, candidate in runs.items() if candidate is run), task_id)
-        try:
-            self.crew.cancel(run_id)
-        except RuntimeError as exc:
-            self.say(f"run {run_id}: cancel failed: {http_reason(exc)}")
-            return
-        self.cancel_requested.add(base)
-
-    @staticmethod
-    def _paused_input_seen(comments: list[dict], task_id: str) -> bool:
-        return any(m.get("task_id") == task_id
-                   for m in all_markers(comments, "paused-input"))
-
-    def _note_paused_input(self, number: int, task_id: str, question: str) -> bool:
-        """Post the one paused-input comment for a task, quoting its question.
-
-        Returns True when this call posted it, False when the task's marker was
-        already there."""
-        if self._paused_input_seen(self.gh.comments(number), task_id):
-            return False
-        shown = question.strip() or "(no question text)"
-        self.gh.comment(number, f"Run `{task_id}` stopped to ask a question instead of finishing:\n\n"
-                                f"> {shown}\n\n"
-                                "The run is being cancelled. Answer the question and re-queue "
-                                "the item if it still needs work.\n\n"
-                                + make_marker({"kind": "paused-input", "task_id": task_id,
-                                               "crew": self.me}))
-        return True
-
-    def _previous_run_in_flight(self, kind: str, number: int,
-                                comments: list[dict] | None = None) -> bool:
-        """True when the item's latest run marker still names a run Task Runner holds.
-
-        This is the replacement guard: after a paused-on-input run is cancelled and
-        its item requeued, a new run waits until the old one is no longer reported.
-        A paused-on-input run seen here is cancelled again (once per tick); another
-        Crew's run is never cancelled."""
-        if not self.runs:
-            return False  # Task Runner reports no run, so there is nothing to wait for
-        if comments is None:
-            comments = self.gh.comments(number)
-        marker = latest_marker(comments, kind)
-        if not marker or not marker.get("task_id"):
-            return False
-        run, _ = resolve_run(self.runs, marker["task_id"])
-        if not run_in_flight(run):
-            return False
-        if paused_on_input(run) and self.is_mine(marker):
-            self._cancel_task(self.runs, marker["task_id"])
-        return True
+        return active_runs(issues, prs, self.runs, self._inflight_mine)
 
     def at_limit(self, issues: list[dict], prs: list[dict]) -> bool:
         """True when no run may start: this project has MAX_RUNS_PER_PROJECT in flight,
@@ -3097,7 +2996,7 @@ class Tick:
         after a failed label write never posts it twice; a QA notice is tied to
         the head commit it recovered.
         """
-        if any_run_in_flight(self.runs):
+        if live_runs(self.runs):
             return
         for issue in issues:
             if "pull_request" in issue or L_PROGRESS not in self.labels_for(issue):
@@ -3145,8 +3044,7 @@ class Tick:
         for issue in issues:
             if L_PROGRESS not in self.labels_for(issue):
                 continue
-            comments = self.gh.comments(issue["number"])
-            marker = latest_marker(comments, "dev")
+            marker = latest_marker(self.gh.comments(issue["number"]), "dev")
             if not marker:
                 continue
             self.owned[issue["number"]] = marker.get("crew") or LEGACY_CREW
@@ -3155,14 +3053,6 @@ class Tick:
                     self.note_stranded(issue["number"], self.owned[issue["number"]], self.policy(issue))
                 continue  # another Crew's run; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
-            if paused_on_input(run):
-                self._stop_dev_run(issue, marker, run, runs)
-                continue
-            if self._paused_input_seen(comments, marker["task_id"]):
-                if run_in_flight(run):
-                    continue  # cancellation is under way; finish it before re-queueing
-                self._stop_dev_run(issue, marker, run or {}, runs)
-                continue
             state = run_state(run)
             if state == "running":
                 continue
@@ -3424,69 +3314,12 @@ class Tick:
             self.block_pr(pr, "The fix run made no commits in response to QA feedback twice on "
                               "the same commit, so the same review would come back. Needs a human.")
 
-    def _stop_dev_run(self, issue: dict, marker: dict, run: dict, runs: dict) -> None:
-        """A dev/fix run stopped to ask a question: cancel it and treat it as failed.
-
-        The issue is blocked for a human, as it is for any other failed run. A fix
-        run keeps its fix attempt: no `dev-result` marker is written, so the count is
-        not refunded."""
-        n, role = issue["number"], marker["role"]
-        question = paused_input_question(run) or ""
-        self._cancel_task(runs, marker["task_id"])
-        posted = self._note_paused_input(n, marker["task_id"], question)
-        self.paused_items.add(n)
-        self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
-        self._cache_status(n, L_BLOCKED, L_PROGRESS)
-        if posted:
-            self.notify(f"{NAME} #{n} blocked: `{role}` run stopped to ask a question")
-        self.say(f"#{n}: `{role}` run stopped on input; cancelled")
-
-    def _stop_qa_run(self, pr: dict, marker: dict, run: dict, runs: dict) -> None:
-        """A QA run stopped to ask a question: cancel it, then retry the review once.
-
-        The first stopped review goes back to `needs-qa`. A second, distinct stopped
-        review blocks the PR and asks the owner, because the same question would only
-        stop the next review too."""
-        n, task_id = pr["number"], marker["task_id"]
-        question = paused_input_question(run) or ""
-        comments = self.gh.comments(n)
-        self._cancel_task(runs, task_id)
-        self._note_paused_input(n, task_id, question)
-        self.paused_items.add(n)
-        stopped = {m.get("task_id") for m in all_markers(comments, "paused-input")
-                   if m.get("task_id")}
-        stopped.add(task_id)
-        if len(stopped) >= 2:
-            current = self.labels_for(pr) & STATUS_LABELS
-            shown = question.strip() or "(no question text)"
-            if any(m.get("task_id") == task_id
-                   for m in all_markers(comments, "paused-input-block")):
-                # The owner comment is already there; only the label write is retried.
-                self.gh.set_status(n, L_BLOCKED, *current)
-                issue_n = self.own_ticket_issue(pr)
-                if issue_n is not None:
-                    self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
-            else:
-                self.block_pr(pr, f"The QA run `{task_id}` stopped to ask: \"{shown}\". "
-                                  "An earlier review run also stopped on input, so another "
-                                  "review would stop the same way. Needs a human to answer "
-                                  "the question before this PR can be reviewed.\n\n"
-                                  + make_marker({"kind": "paused-input-block",
-                                                 "task_id": task_id, "crew": self.me}))
-            self._cache_status(n, L_BLOCKED, *current)
-            self.say(f"PR #{n}: second QA run stopped on input; blocked")
-            return
-        self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
-        self._cache_status(n, L_NEEDS_QA, L_QA_RUNNING)
-        self.say(f"PR #{n}: QA run stopped on input; review queued again")
-
     # 2 ─ QA runs finished → verdict
     def finish_qa_runs(self, prs: list[dict], runs: dict) -> None:
         for pr in prs:
             if L_QA_RUNNING not in self.labels_for(pr):
                 continue
-            comments = self.gh.comments(pr["number"])
-            marker = latest_marker(comments, "qa")
+            marker = latest_marker(self.gh.comments(pr["number"]), "qa")
             if not marker:
                 continue
             self.owned[pr["number"]] = marker.get("crew") or LEGACY_CREW
@@ -3495,14 +3328,6 @@ class Tick:
                     self.note_stranded(pr["number"], self.owned[pr["number"]], self.pr_policy(pr))
                 continue  # another Crew's review; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
-            if paused_on_input(run):
-                self._stop_qa_run(pr, marker, run, runs)
-                continue
-            if self._paused_input_seen(comments, marker["task_id"]):
-                if run_in_flight(run):
-                    continue  # cancellation is under way; finish it before re-queueing
-                self._stop_qa_run(pr, marker, run or {}, runs)
-                continue
             state = run_state(run)
             if state == "running":
                 continue
@@ -4328,8 +4153,7 @@ class Tick:
         """Start QA on one ready PR. Returns True when this tick should stop: a run started,
         or a start failed after the run may have begun. Only one QA run at a time, whatever
         the cap, because all QA runs share QA_CLONE."""
-        if any(L_QA_RUNNING in self.labels_for(p) and self._inflight_mine(p)
-               and p["number"] not in self.paused_items for p in prs):
+        if any(L_QA_RUNNING in self.labels_for(p) and self._inflight_mine(p) for p in prs):
             return False
         if self.at_limit(issues, prs):
             return False
@@ -4341,8 +4165,6 @@ class Tick:
             if not self.takes(self.approver(policy), policy):
                 continue
             try:
-                if self._previous_run_in_flight("qa", pr["number"]):
-                    continue  # the cancelled review is still winding down
                 if self._start_qa_one(pr, policy):
                     return True
             except RuntimeError as exc:
@@ -4473,8 +4295,6 @@ class Tick:
                                                   "Needs a human.")
                     self.notify(f"{NAME} #{issue_n} blocked after {attempts} fix attempts")
                     continue
-                if self._previous_run_in_flight("dev", issue_n, comments):
-                    continue  # the cancelled fix is still winding down
                 if tier and not any(m.get("to") == harness for m in
                                     all_markers(self.gh.comments(pr["number"]), "escalated")):
                     before = tiers(policy)[tier - 1][0]
@@ -4543,8 +4363,6 @@ class Tick:
         n, role = issue["number"], issue_role(issue)
         assert role
         try:
-            if self._previous_run_in_flight("dev", n):
-                return False  # the cancelled run is still winding down
             # Start the run first: if the checkout or the start fails, the
             # issue is untouched.
             checkout_base(DEV_CLONE, self.token, f"base/issue-{n}", "main")

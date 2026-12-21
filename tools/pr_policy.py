@@ -14,6 +14,15 @@ Rules for agent PRs:
   - changed lines (minus exclude_from_size) stay under max_changed_lines
 
 PRs labelled "owner" and opened by the owner or a collaborator are exempt.
+
+Dependabot PRs (author in agents.json `dependabot_authors`, default
+dependabot[bot], with account type Bot, from a branch in the same repository)
+need no linked issue:
+  - with one agent:* label on the PR (the dispatcher adds it with the first fix
+    run), the usual rules for that role apply;
+  - with none, every changed file must be owned by exactly one role (shared
+    paths don't count) and none may be owner-only; the size limit is not
+    applied, since a lockfile diff is not code to review.
 """
 from __future__ import annotations
 
@@ -58,12 +67,51 @@ def owner_only(ownership: dict) -> list[str]:
     return OWNER_ONLY + list(ownership.get("owner_only") or [])
 
 
+DEPENDABOT_AUTHORS = ["dependabot[bot]"]
+
+
+def is_dependabot_pr(pr: dict, authors: list[str]) -> bool:
+    """A listed bot account's PR from a branch in the base repository itself.
+    PR text, labels and branch names play no part; missing keys give False."""
+    try:
+        user, head_repo, base_repo = pr["user"], pr["head"]["repo"], pr["base"]["repo"]
+    except (KeyError, TypeError):
+        return False
+    if not all(isinstance(x, dict) for x in (user, head_repo, base_repo)):
+        return False
+    return (user.get("login") in authors and user.get("type") == "Bot"
+            and bool(head_repo.get("full_name")) and head_repo.get("full_name") == base_repo.get("full_name"))
+
+
+def sole_owner(files: list[dict], ownership: dict) -> str | None:
+    """The one role whose own paths (not shared ones) hold every file, else None."""
+    names = [f["filename"] for f in files]
+    found = [r for r, paths in ownership["roles"].items() if names and all(matches(n, paths) for n in names)]
+    return found[0] if len(found) == 1 else None
+
+
+def evaluate_dependabot(pr: dict, files: list[dict], ownership: dict) -> list[str]:
+    roles = [l["name"][6:] for l in pr.get("labels", []) if l["name"].startswith("agent:")]
+    if roles:
+        if len(roles) != 1 or roles[0] not in ownership["roles"]:
+            return [f"Dependabot PR must have at most one known agent:* label (found {roles})."]
+        return check_files(roles[0], files, ownership)
+    hidden = [f["filename"] for f in files if matches(f["filename"], owner_only(ownership))]
+    if hidden:
+        return [f"`{n}` is owner-only." for n in hidden]
+    if sole_owner(files, ownership) is None:
+        return ["No single role owns every file this Dependabot PR changes."]
+    return []
+
+
 def evaluate(pr: dict, issue: dict | None, files: list[dict], ownership: dict, owner: str) -> list[str]:
     labels = {l["name"] for l in pr.get("labels", [])}
     trusted_author = (pr.get("user") or {}).get("login") == owner or pr.get("author_association") in (
         "OWNER", "MEMBER", "COLLABORATOR")
     if "owner" in labels and trusted_author:
         return []
+    if is_dependabot_pr(pr, list(ownership.get("dependabot_authors") or DEPENDABOT_AUTHORS)):
+        return evaluate_dependabot(pr, files, ownership)
     if issue is None:
         return ["PR body must link its issue with `Closes #<n>`."]
     roles = [l["name"][6:] for l in issue.get("labels", []) if l["name"].startswith("agent:")]

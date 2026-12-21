@@ -227,11 +227,11 @@ policy and acts only when the answer is its own name.
 
 An older release wrote the status label before the run marker, so a tick that
 died in between left an item in progress with no marker; a deleted marker comment
-does the same. When no run of the project is live, the Crew that routing gives
-such an item to recovers it: a `status:in-progress` issue with no dev marker goes
-back to `status:ready`, and a dispatcher PR in `status:qa-running` with no QA
-marker for its head goes back to `needs-qa`. The recovery notice carries its own
-marker, so a retry does not post it twice; the QA marker includes the head SHA.
+does the same. When no run of the project is live, only the Crew that routing
+gives such an item to recovers it, returning a `status:in-progress` issue with no
+dev marker to `status:ready` or a dispatcher PR in `status:qa-running` with no QA
+marker for its head to `needs-qa`, and the recovery notice carries its own marker
+(with the head SHA for QA), so a retry does not post it twice.
 
 Each Crew writes a heartbeat comment to the status issue (`control.status_issue`)
 every few minutes. A harness counts as down when its Crew has been silent for

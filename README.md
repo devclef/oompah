@@ -197,16 +197,14 @@ empty fix runs block only their own head commit.
 These need changes no role may make (`tools/pr_policy.py`, `.github/**` and
 `oompah_loader.py` are owner-only):
 
-1. **Let the policy check pass Dependabot PRs.** `tools/pr_policy.py` fails
-   every PR without `Closes #n`, so `policy` is never green on a Dependabot PR
-   and the dispatcher never merges one. Add a rule that accepts a PR whose
-   `user.login` is `dependabot[bot]` with `user.type` `"Bot"` and whose head is
-   in the same repo, with no `Closes #n`. Its files must still pass
-   `check_files` for the role in the PR's single `agent:<role>` label when it
-   has one (the dispatcher adds it with the first fix run), and otherwise must
-   be dependency files you list (for example a new `dependabot_paths` key in
-   `.github/agents.json`). Until then, the dispatcher asks you about each such
-   PR.
+1. **The policy check passes Dependabot PRs.** `tools/pr_policy.py` needs no
+   `Closes #n` from a PR whose author is in `dependabot_authors` in
+   `.github/agents.json` (default `dependabot[bot]`), with account type `Bot`
+   and its branch in the same repository. Before a fix run, every changed file
+   must be owned by exactly one role (shared paths don't count) and none may be
+   owner-only; the size limit is not applied. Once the dispatcher adds the
+   `agent:<role>` label with the first fix run, the usual rules for that role
+   apply.
 2. **Add the project's `.github/dependabot.yml`.** Only you can add it. To opt
    PRs in one by one, its `labels:` can add `dependabot:auto`.
 3. **Make CI work on Dependabot PRs.** GitHub runs `pull_request` workflows for

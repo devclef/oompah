@@ -68,6 +68,60 @@ class Policy(unittest.TestCase):
         self.assertTrue(pr_policy.evaluate(stranger, None, [f(".github/x")], OWNERSHIP, "me"))
 
 
+def bot_pr(labels=(), login="dependabot[bot]", kind="Bot", head="me/app", base="me/app"):
+    return {"labels": [{"name": n} for n in labels], "user": {"login": login, "type": kind},
+            "head": {"repo": {"full_name": head}}, "base": {"repo": {"full_name": base}}}
+
+
+DEPS = {
+    "shared": ["README.md"],
+    "roles": {"backend-dev": ["src/**", "Cargo.toml", "Cargo.lock"],
+              "frontend-dev": ["web/**", "web/package.json", "web/yarn.lock"]},
+    "owner_only": [],
+    "max_changed_lines": 10,
+}
+
+
+class DependabotPolicy(unittest.TestCase):
+    def test_bump_owned_by_one_role_passes_without_an_issue(self):
+        self.assertEqual(pr_policy.evaluate(bot_pr(), None, [f("Cargo.toml"), f("Cargo.lock")], DEPS, "me"), [])
+        self.assertEqual(pr_policy.evaluate(bot_pr(), None, [f("web/yarn.lock")], DEPS, "me"), [])
+
+    def test_lockfile_size_is_not_limited_before_a_fix_run(self):
+        self.assertEqual(pr_policy.evaluate(bot_pr(), None, [f("Cargo.lock", 900, 900)], DEPS, "me"), [])
+
+    def test_files_of_two_roles_fail(self):
+        errors = pr_policy.evaluate(bot_pr(), None, [f("Cargo.lock"), f("web/yarn.lock")], DEPS, "me")
+        self.assertIn("No single role", errors[0])
+
+    def test_shared_paths_do_not_count(self):
+        self.assertTrue(pr_policy.evaluate(bot_pr(), None, [f("Cargo.lock"), f("README.md")], DEPS, "me"))
+
+    def test_owner_only_paths_fail(self):
+        errors = pr_policy.evaluate(bot_pr(), None, [f(".github/workflows/ci.yml")], DEPS, "me")
+        self.assertIn("owner-only", errors[0])
+
+    def test_after_a_fix_run_the_role_label_rules_apply(self):
+        pr = bot_pr(["agent:backend-dev"])
+        self.assertEqual(pr_policy.evaluate(pr, None, [f("Cargo.lock"), f("src/main.rs")], DEPS, "me"), [])
+        self.assertIn("outside", pr_policy.evaluate(pr, None, [f("web/a.ts")], DEPS, "me")[0])
+        self.assertIn("over the 10-line limit",
+                      pr_policy.evaluate(pr, None, [f("src/main.rs", 20)], DEPS, "me")[0])
+        two = bot_pr(["agent:backend-dev", "agent:frontend-dev"])
+        self.assertIn("at most one", pr_policy.evaluate(two, None, [f("Cargo.lock")], DEPS, "me")[0])
+
+    def test_only_a_listed_bot_from_the_same_repo_counts(self):
+        for pr in (bot_pr(login="mallory"), bot_pr(kind="User"), bot_pr(head="fork/app"),
+                   {"labels": [], "user": {"login": "dependabot[bot]", "type": "Bot"}}):
+            with self.subTest(pr=pr):
+                self.assertIn("Closes", pr_policy.evaluate(pr, None, [f("Cargo.lock")], DEPS, "me")[0])
+
+    def test_authors_come_from_agents_json(self):
+        other = dict(DEPS, dependabot_authors=["renovate[bot]"])
+        self.assertEqual(pr_policy.evaluate(bot_pr(login="renovate[bot]"), None, [f("Cargo.lock")], other, "me"), [])
+        self.assertIn("Closes", pr_policy.evaluate(bot_pr(), None, [f("Cargo.lock")], other, "me")[0])
+
+
 class Project(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())

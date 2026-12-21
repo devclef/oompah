@@ -2285,6 +2285,7 @@ class Tick:
         prs = [i for i in open_items if "pull_request" in i]
         self.issue_map = {i["number"]: i for i in issues}
         self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
+        self.recover(issues, prs)
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
         self.finish_dependabot_runs(prs, runs)
@@ -2305,6 +2306,61 @@ class Tick:
             return
         # Bump fixes go last, so they never take a slot a ticket could use this tick.
         self.start_dependabot_fix(prs, issues)
+
+    # 0 ─ recover items a dead tick left without their run marker
+    def recover(self, issues: list[dict], prs: list[dict]) -> None:
+        """Return items whose run marker is missing to the queue.
+
+        An old release wrote status:in-progress before its run marker, and a
+        deleted comment can do the same to any item. No finish step can pick
+        such an item up, so the Crew that routing sends it to puts it back. A
+        live run anywhere in this project means the item may still be starting,
+        so the pass waits. The notice carries a marker of its own, so a retry
+        after a failed label write never posts it twice; a QA notice is tied to
+        the head commit it recovered.
+        """
+        if live_runs(self.runs):
+            return
+        for issue in issues:
+            if "pull_request" in issue or L_PROGRESS not in label_names(issue):
+                continue
+            policy = self.policy(issue)
+            if not self.takes(policy["harness"], policy):
+                continue
+            n = issue["number"]
+            comments = self.gh.comments(n)
+            if latest_marker(comments, "dev"):
+                continue
+            if latest_marker(comments, "recovery") is None:
+                self.gh.comment(n, "This ticket was `status:in-progress` but had no run marker, "
+                                   "so it was left over from an interrupted dispatcher tick. "
+                                   "Returned it to `status:ready`.\n\n"
+                                   + make_marker({"kind": "recovery", "crew": self.me}))
+                self.say(f"#{n}: recovered a ticket with no run marker")
+            self.gh.set_status(n, L_READY, L_PROGRESS)
+        for pr in prs:
+            if L_QA_RUNNING not in label_names(pr):
+                continue
+            if self.own_ticket_issue(pr) is None:
+                continue
+            policy = self.pr_policy(pr)
+            if not self.takes(self.approver(policy), policy):
+                continue
+            sha = (self.pull(pr["number"]).get("head") or {}).get("sha")
+            if not sha:
+                continue
+            n = pr["number"]
+            comments = self.gh.comments(n)
+            if any(m.get("sha") == sha for m in all_markers(comments, "qa")):
+                continue  # a QA run covers this head; finishing it is not recovery
+            if not any(m.get("sha") == sha for m in all_markers(comments, "recovery")):
+                self.gh.comment(n, f"This PR was `status:qa-running` but had no QA run marker for "
+                                   f"`{sha[:7]}`, so it was left over from an interrupted dispatcher "
+                                   "tick. Returned it to `needs-qa`.\n\n"
+                                   + make_marker({"kind": "recovery", "sha": sha,
+                                                  "crew": self.me}))
+                self.say(f"PR #{n}: recovered a review with no run marker")
+            self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
 
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:

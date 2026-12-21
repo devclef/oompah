@@ -1240,6 +1240,81 @@ class OneRunAtATime(unittest.TestCase):
 
 
 
+class MarkerRecovery(unittest.TestCase):
+    """A label left without its run marker is returned to the queue, not stuck."""
+
+    def setUp(self):
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+
+    def marker(self, body, kind):
+        found = d.latest_marker([{"body": body}], kind)
+        self.assertIsNotNone(found, body)
+        return found
+
+    def test_issue_without_a_run_marker_is_returned_to_ready(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+        tick.recover(gh.issue_list, [])
+        comments = gh.has("comment", 7)
+        self.assertEqual(len(comments), 1, gh.events)
+        self.assertIn("no run marker", comments[0][2])
+        self.assertEqual(self.marker(comments[0][2], "recovery")["crew"], "local")
+        self.assertEqual(gh.has("status", 7),
+                         [("status", 7, "status:ready", ("status:in-progress",))])
+        self.assertLess(gh.events.index(comments[0]), gh.events.index(gh.has("status", 7)[0]))
+
+    def test_pr_without_a_qa_marker_is_returned_to_needs_qa(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+        tick.recover([], [pr_item(1, "status:qa-running", "agent:backend-dev")])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1, gh.events)
+        self.assertEqual(self.marker(comments[0][2], "recovery")["sha"], "sha1")
+        self.assertEqual(gh.has("status", 1),
+                         [("status", 1, "needs-qa", ("status:qa-running",))])
+
+    def test_an_old_sha_qa_marker_does_not_block_recovery(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        gh.comments_by[1] = [{"body": d.make_marker(
+            {"kind": "qa", "task_id": "q1", "sha": "old", "crew": "local"}), "_trusted": True}]
+        tick, _ = make_tick(gh)
+        tick.recover([], [pr_item(1, "status:qa-running", "agent:backend-dev")])
+        self.assertEqual(self.marker(gh.has("comment", 1)[0][2], "recovery")["sha"], "sha1")
+        self.assertEqual(gh.has("status", 1),
+                         [("status", 1, "needs-qa", ("status:qa-running",))])
+
+    def test_a_qa_marker_for_the_current_head_is_not_recovered(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        gh.comments_by[1] = [{"body": d.make_marker(
+            {"kind": "qa", "task_id": "q1", "sha": "sha1", "crew": "local"}), "_trusted": True}]
+        tick, _ = make_tick(gh)
+        tick.recover([], [pr_item(1, "status:qa-running", "agent:backend-dev")])
+        self.assertFalse(gh.has("comment", 1))
+        self.assertFalse(gh.has("status", 1))
+
+    def test_a_retry_does_not_post_the_notice_twice(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+        tick.recover(gh.issue_list, [])
+        gh.comments_by[7] = [{"body": gh.has("comment", 7)[0][2], "_trusted": True}]
+        gh.events.clear()
+        tick.recover(gh.issue_list, [])
+        self.assertFalse(gh.has("comment", 7))
+        # The status write is retried even though the notice is not repeated.
+        self.assertEqual(gh.has("status", 7),
+                         [("status", 7, "status:ready", ("status:in-progress",))])
+
+    def test_nothing_is_recovered_while_a_run_is_live(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"]),
+                    issue(101, ["status:in-review", "agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+        tick.runs = {"T1": {"running": True, "status": "running"}}
+        tick.recover(gh.issue_list, [pr_item(1, "status:qa-running", "agent:backend-dev")])
+        self.assertFalse(gh.has("comment"))
+        self.assertFalse(gh.has("status"))
+
+
 class LogTail(unittest.TestCase):
     def test_strips_prefix_timestamps_and_colour_and_keeps_errors(self):
         raw = "\n".join([

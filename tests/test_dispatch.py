@@ -3633,6 +3633,8 @@ class TickBudget(unittest.TestCase):
         self.current = None
         self.durations: dict[str, float] = {}
         self.stand_down_repos: set[str] = set()
+        self.count_reads: dict[str, dict[str, int]] = {}
+        self.github_clients: list[object] = []
         self.budget = 10
         self.real_sync_heartbeat = d.sync_heartbeat
         self.cfg = {
@@ -3642,14 +3644,27 @@ class TickBudget(unittest.TestCase):
         }
         outer = self
 
+        class FakeGitHub:
+            def __init__(self):
+                self.request_counts = None
+
+        def github(token, repo=None):
+            client = FakeGitHub()
+            outer.github_clients.append(client)
+            return client
+
         class FakeTick:
             def __init__(self, gh, crew, token, **kwargs):
+                self.gh = gh
                 self.repo = outer.current
                 self.log = [f"ran {self.repo}"]
                 self.stand_down = self.repo in outer.stand_down_repos
 
             def run(self):
                 outer.tick_runs.append(self.repo)
+                # Report reads through the project client, as GitHub does.
+                for key, amount in outer.count_reads.get(self.repo, {}).items():
+                    self.gh.request_counts[key] += amount
                 outer.clock[0] += outer.durations.get(self.repo, 0)
                 outer.finished.append(self.repo)
 
@@ -3677,7 +3692,7 @@ class TickBudget(unittest.TestCase):
         patches = [
             mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
                                          "OOMPAH_CONTROL_REPO": "devclef/control"}),
-            mock.patch.object(d, "GitHub", lambda token, repo=None: object()),
+            mock.patch.object(d, "GitHub", github),
             mock.patch.object(d, "Crew", lambda ctx: FakeCrew()),
             mock.patch.object(d, "Tick", FakeTick),
             mock.patch.object(d, "activate", activate),
@@ -3698,6 +3713,25 @@ class TickBudget(unittest.TestCase):
         with mock.patch("builtins.print"):
             d.run(mock.Mock())
 
+    def test_tick_counters_are_shared_by_control_and_project_clients(self):
+        self.count_reads = {
+            "devclef/alpha": {"get_200": 2, "get_304": 1},
+            "devclef/beta": {"get_200": 1},
+            "devclef/gamma": {"get_304": 3},
+        }
+        self.run_tick()
+        self.assertEqual(self.state["tick"], {
+            "visited": 3, "enabled": 3, "elapsed": 0.0,
+            "get_200": 3, "get_304": 4,
+        })
+        # The control client and every project client report into one object,
+        # so the summary includes reads made before any project Tick.
+        self.assertEqual(len(self.github_clients), 4)
+        shared = self.github_clients[0].request_counts
+        self.assertIsNotNone(shared)
+        for client in self.github_clients:
+            self.assertIs(client.request_counts, shared)
+
     def test_budget_stops_before_the_next_project(self):
         self.durations = {"devclef/alpha": 6, "devclef/beta": 6}
         self.run_tick()
@@ -3708,7 +3742,8 @@ class TickBudget(unittest.TestCase):
                          ["devclef/alpha", "devclef/beta"])
         self.assertEqual(self.state["last_project"], "devclef/beta")
         self.assertEqual(self.state["tick"],
-                         {"visited": 2, "enabled": 3, "elapsed": 12.0})
+                         {"visited": 2, "enabled": 3, "elapsed": 12.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_project_already_inside_tick_run_is_allowed_to_finish(self):
         self.durations = {"devclef/alpha": 25}
@@ -3716,7 +3751,8 @@ class TickBudget(unittest.TestCase):
         self.assertEqual(self.tick_runs, ["devclef/alpha"])
         self.assertEqual(self.finished, ["devclef/alpha"])
         self.assertEqual(self.state["tick"],
-                         {"visited": 1, "enabled": 3, "elapsed": 25.0})
+                         {"visited": 1, "enabled": 3, "elapsed": 25.0,
+                          "get_200": 0, "get_304": 0})
         # Gamma was never started: the budget was spent while alpha ran.
         self.assertNotIn("devclef/gamma", self.activated)
 
@@ -3752,7 +3788,8 @@ class TickBudget(unittest.TestCase):
         # The completed tick merges into the existing state instead of replacing it.
         self.assertEqual(self.state["down_until"], "2026-01-05T13:00:00Z")
         self.assertEqual(self.state["tick"],
-                         {"visited": 3, "enabled": 3, "elapsed": 0.0})
+                         {"visited": 3, "enabled": 3, "elapsed": 0.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_stand_down_and_tick_summary_share_the_state_file(self):
         self.stand_down_repos = {"devclef/alpha"}
@@ -3761,12 +3798,15 @@ class TickBudget(unittest.TestCase):
         self.assertTrue(self.state["down_until"].startswith("2026-01-05T13:00:00Z"))
         self.assertEqual(self.state["last_project"], "devclef/gamma")
         self.assertEqual(self.state["tick"],
-                         {"visited": 3, "enabled": 3, "elapsed": 2.0})
+                         {"visited": 3, "enabled": 3, "elapsed": 2.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_heartbeat_renders_counts_and_duration(self):
-        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5}
+        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5,
+                   "get_200": 7, "get_304": 4}
         body = d.heartbeat_body("local", self.now, None, summary)
         self.assertIn("visited 2 of 3 projects in 12.5s", body)
+        self.assertIn("GitHub reads: 7 GET 200, 4 GET 304.", body)
         health = d.parse_health([{"body": body, "_trusted": True, "id": 7}])
         self.assertEqual(health["local"]["tick"], summary)
 
@@ -4670,3 +4710,61 @@ class ConditionalGitHub(unittest.TestCase):
             (1, 'W/"page-1"'),
             (2, 'W/"page-2"'),
         ])
+    def test_writes_bypass_cache_and_invalidate_the_repository(self):
+        from unittest import mock
+        for method in ("POST", "PATCH", "PUT", "DELETE"):
+            with self.subTest(method=method):
+                # Every one of these reads must go stale after the write, not
+                # only the issue path: the collection reads changed too.
+                paths = [f"/repos/o/r/issues/1?case={method}",
+                         f"/repos/o/r/issues?state=open&case={method}",
+                         f"/repos/o/r/pulls/2?case={method}",
+                         f"/repos/o/r/pulls?state=open&case={method}"]
+                for path in paths:
+                    self.cache.put("GET", "https://api.github.com" + path,
+                                   self.JSON, 'W/"get"', b'{"old": true}')
+                other = f"https://api.github.com/repos/other/repo/issues?case={method}"
+                self.cache.put("GET", other, self.JSON, 'W/"other"', b'{}')
+                target = "https://api.github.com" + paths[0]
+                # A same-method entry proves the write neither sends its ETag
+                # nor overwrites it with the write response.
+                self.cache.put(method, target, self.JSON, 'W/"write"', b'{"old": true}')
+                calls = []
+
+                def fake(req, timeout=30):
+                    calls.append(req)
+                    return self.Resp(b'{"ok": true}', 'W/"write-response"')
+
+                with mock.patch.object(d.urllib.request, "urlopen", fake):
+                    self.gh.call(method, paths[0], {"x": 1} if method != "DELETE" else None)
+
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(calls[0].get_header("If-none-match"))
+                for path in paths:
+                    self.assertIsNone(self.cache.get(
+                        "GET", "https://api.github.com" + path, self.JSON))
+                self.assertEqual(self.cache.get(method, target, self.JSON)["etag"],
+                                 'W/"write"')
+                self.assertIsNotNone(self.cache.get("GET", other, self.JSON))
+
+    def test_get_counts_are_shared_across_github_clients(self):
+        from unittest import mock
+        shared = {}
+        first = d.GitHub("tok", "o/r", cache=self.cache, counts=shared)
+        second = d.GitHub("tok", "o/r", cache=self.cache, request_counts=shared)
+        self.assertIs(first.request_counts, shared)
+        self.assertIs(second.stats, shared)
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            if len(calls) == 2:
+                raise self.not_modified(req)
+            return self.Resp(b'{"value": 1}', 'W/"v1"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(first.call("GET", "/repos/o/r/issues/1"), {"value": 1})
+            self.assertEqual(second.call("GET", "/repos/o/r/issues/1"), {"value": 1})
+            self.assertEqual(first.call("GET", "/repos/o/r/pulls/1"), {"value": 1})
+
+        self.assertEqual(shared, {"get_200": 2, "get_304": 1})

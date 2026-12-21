@@ -547,10 +547,12 @@ def live_runs(runs: dict[str, dict]) -> int:
     """Runs that hold a slot: still going in Task Runner, and not paused on input.
 
     A run paused on input is cancelled by finish_dev_runs/finish_qa_runs and holds
-    no slot. A run paused by hand keeps its slot, and a run being cancelled or
-    paused by Task Runner still counts until it is gone."""
+    no slot. A refused run held at a requires_approval gate is also waiting for
+    somebody who is not there, so it holds no slot either. A run paused by hand
+    keeps its slot, and a run being cancelled or paused by Task Runner still
+    counts until it is gone."""
     return sum(1 for r in runs.values()
-               if run_in_flight(r) and not paused_on_input(r))
+               if run_in_flight(r) and not paused_on_input(r) and not approval_waiting(r))
 
 
 def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
@@ -1316,6 +1318,51 @@ def paused_input_question(run: dict | None) -> str | None:
     if error is None:
         return None
     return error[len(PAUSED_INPUT_PREFIX):].split("\n", 1)[0].strip()
+
+
+def auto_approve_refused(run: dict | None) -> bool:
+    """True when Task Runner reports this run with auto-approve explicitly off.
+
+    The dispatcher asks for ``auto_approve: true`` on every start. The gateway
+    may refuse that request (its provenance gate only trusts a dashboard
+    launch), and the run record then says ``false``. A missing key is an older
+    record and says nothing, so only the literal ``False`` counts."""
+    return isinstance(run, dict) and run.get("auto_approve") is False
+
+
+def approval_waiting(run: dict | None) -> bool:
+    """True for a refused run held at its current ``requires_approval`` step.
+
+    A run started with auto-approve refused can still be given a plan with a
+    step marked ``requires_approval``. While that gate is the current
+    in-progress step the run waits for an approval nobody will give; after a
+    refusal Task Runner leaves the same step pending on a paused run. Future
+    approval steps do not count, and neither does a run paused by hand: its
+    current step is still in progress."""
+    if not auto_approve_refused(run):
+        return False
+    steps = run.get("task_details")
+    if not isinstance(steps, list):
+        return False
+    status = str(run.get("status", "")).lower()
+    if status == "paused":
+        # Approval denial puts the gate back to pending; a hand pause leaves
+        # the step that was running in progress. Only the first unfinished
+        # step is the current gate, so a later approval step does not count.
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            state = str(step.get("status", "")).lower()
+            if state in ("passed", "skipped", "cancelled"):
+                continue
+            return state == "pending" and step.get("requires_approval") is True
+        return False
+    if status == "running" or run.get("running") is True:
+        return any(isinstance(step, dict)
+                   and str(step.get("status", "")).lower() == "in_progress"
+                   and step.get("requires_approval") is True
+                   for step in steps)
+    return False
 
 
 # Crew resumes a run after a gateway restart as a new run named "<id>~2", "<id>~3", and so on.
@@ -2492,6 +2539,7 @@ class Crew:
         res = self.ctx._post("/api/taskrunner", {
             "spec": "__inline__:" + spec, "agent": agent, "name": name,
             "workspace_dir": str(workspace), "source": "spec",
+            "auto_approve": True,
         })
         task_id = res.get("task_id") if isinstance(res, dict) else None
         if not task_id:

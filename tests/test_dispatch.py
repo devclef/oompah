@@ -318,6 +318,136 @@ class PausedInput(unittest.TestCase):
                 self.assertIsNone(d.paused_input_question(run))
 
 
+class AutoApproveStart(unittest.TestCase):
+    def test_payload_asks_for_auto_approve_and_keeps_source(self):
+        calls = []
+
+        class FakeContext:
+            def _post(self, path, payload):
+                calls.append((path, payload))
+                return {"task_id": "T1"}
+
+        crew = d.Crew(FakeContext())
+        self.assertEqual(
+            crew.start("do it", agent="backend-dev", workspace=Path("/w"), name="issue-1"),
+            "T1")
+        self.assertEqual(calls, [("/api/taskrunner", {
+            "spec": "__inline__:do it",
+            "agent": "backend-dev",
+            "name": "issue-1",
+            "workspace_dir": "/w",
+            "source": "spec",
+            "auto_approve": True,
+        })])
+
+
+class AutoApproveRefused(unittest.TestCase):
+    def test_only_literal_false_is_a_refusal(self):
+        for run, expected in (
+            ({"auto_approve": False}, True),
+            ({"auto_approve": True}, False),
+            ({}, False),
+            ({"auto_approve": None}, False),
+            ({"auto_approve": 0}, False),
+            ({"auto_approve": "false"}, False),
+        ):
+            with self.subTest(run=run):
+                self.assertEqual(d.auto_approve_refused(run), expected)
+
+    def test_non_run_values_are_not_refusals(self):
+        for run in (None, "auto_approve", [], 0):
+            with self.subTest(run=run):
+                self.assertFalse(d.auto_approve_refused(run))
+
+
+class ApprovalWaiting(unittest.TestCase):
+    @staticmethod
+    def make(status="running", auto_approve=False, steps=()):
+        run = {"status": status, "task_details": [dict(s) for s in steps]}
+        if auto_approve is not ...:
+            run["auto_approve"] = auto_approve
+        return run
+
+    def test_current_in_progress_gate_waits(self):
+        run = self.make(steps=[
+            {"status": "passed"},
+            {"status": "in_progress", "requires_approval": True},
+            {"status": "pending", "requires_approval": True},
+        ])
+        self.assertTrue(d.approval_waiting(run))
+
+    def test_future_approval_step_does_not_wait(self):
+        run = self.make(steps=[
+            {"status": "in_progress"},
+            {"status": "pending", "requires_approval": True},
+        ])
+        self.assertFalse(d.approval_waiting(run))
+
+    def test_pending_gate_on_paused_run_waits(self):
+        run = self.make(status="paused", steps=[
+            {"status": "passed"},
+            {"status": "pending", "requires_approval": True},
+            {"status": "pending", "requires_approval": True},
+        ])
+        self.assertTrue(d.approval_waiting(run))
+
+    def test_future_gate_on_paused_run_does_not_wait(self):
+        run = self.make(status="paused", steps=[
+            {"status": "passed"},
+            {"status": "pending"},
+            {"status": "pending", "requires_approval": True},
+        ])
+        self.assertFalse(d.approval_waiting(run))
+
+    def test_hand_paused_run_does_not_wait(self):
+        run = self.make(status="paused", steps=[
+            {"status": "in_progress", "requires_approval": True},
+            {"status": "pending", "requires_approval": True},
+        ])
+        self.assertFalse(d.approval_waiting(run))
+
+    def test_only_a_refused_run_waits(self):
+        for auto_approve in (True, None, ...):
+            run = self.make(auto_approve=auto_approve, steps=[
+                {"status": "in_progress", "requires_approval": True},
+            ])
+            with self.subTest(auto_approve=auto_approve):
+                self.assertFalse(d.approval_waiting(run))
+
+    def test_non_run_values_do_not_wait(self):
+        for run in (None, {}, {"auto_approve": False}, {"auto_approve": False, "task_details": None}):
+            with self.subTest(run=run):
+                self.assertFalse(d.approval_waiting(run))
+
+
+class ApprovalWaitingSlots(unittest.TestCase):
+    @staticmethod
+    def waiting(task_id="T1"):
+        return {"task_id": task_id, "status": "running", "auto_approve": False,
+                "task_details": [{"status": "in_progress", "requires_approval": True}]}
+
+    @staticmethod
+    def ordinary(task_id="T2"):
+        return {"task_id": task_id, "status": "running", "auto_approve": False,
+                "task_details": [{"status": "in_progress"}]}
+
+    @staticmethod
+    def hand_paused(task_id="T3"):
+        return {"task_id": task_id, "status": "paused", "auto_approve": False,
+                "task_details": [{"status": "in_progress", "requires_approval": True}]}
+
+    def test_live_runs_releases_only_approval_waiting_runs(self):
+        self.assertEqual(d.live_runs({"T1": self.waiting()}), 0)
+        self.assertEqual(d.live_runs({"T2": self.ordinary()}), 1)
+        self.assertEqual(d.live_runs({"T3": self.hand_paused()}), 1)
+        runs = {"T1": self.waiting(), "T2": self.ordinary(), "T3": self.hand_paused()}
+        self.assertEqual(d.live_runs(runs), 2)
+        self.assertEqual(d.active_runs([], [], runs), 2)
+
+    def test_approval_waiting_run_does_not_hold_a_project_slot(self):
+        self.assertEqual(d.active_runs([], [], {"T1": self.waiting()}), 0)
+
+
 class CancelRun(unittest.TestCase):
     def test_cancel_posts_the_task_id_to_the_gateway(self):
         calls = []

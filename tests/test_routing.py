@@ -352,6 +352,48 @@ class Races(Base):
         self.assertFalse(d.rejoining({"previous_at": NOW - timedelta(minutes=4)}, NOW))
 
 
+class StartMarkerOrder(Base):
+    """A start writes its run marker before any label names the run."""
+
+    def assert_marker_first(self, gh, kind, n, expected_writes):
+        markers = [e for e in gh.events if e[0] == "comment" and e[1] == n
+                   and d.latest_marker([{"body": e[2]}], kind)]
+        self.assertEqual(len(markers), 1, gh.events)
+        writes = [e for e in gh.events
+                  if e[0] in ("status", "label+", "label-")
+                  or (e[0] == "POST" and e[1].endswith("/assignees"))]
+        self.assertEqual(writes, expected_writes, gh.events)
+        marker_at = gh.events.index(markers[0])
+        for write in writes:
+            self.assertLess(marker_at, gh.events.index(write), gh.events)
+
+    def test_claim_marker_precedes_the_assignee_and_status(self):
+        gh = RecGH([issue(1, ["status:ready", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        self.assertTrue(tick.claim(gh.issue_list, []))
+        self.assert_marker_first(gh, "dev", 1, [
+            ("POST", "/issues/1/assignees"),
+            ("status", 1, "status:in-progress", ("status:ready",)),
+        ])
+
+    def test_fix_marker_precedes_both_status_changes(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        prs = [pr_item(1, "status:changes-requested", "agent:backend-dev")]
+        self.assertTrue(tick.start_fixes(prs, gh.issue_list))
+        self.assert_marker_first(gh, "dev", 101, [
+            ("label-", 1, "status:changes-requested"),
+            ("status", 101, "status:in-progress", ("status:in-review",)),
+        ])
+
+    def test_qa_marker_precedes_the_qa_running_label(self):
+        gh = RecGH()
+        tick = self.tick(gh, "local")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "QA_CLONE", Path(tmp)):
+            self.assertTrue(tick.start_qa([pr_item(1, "needs-qa", "agent:backend-dev")], []))
+        self.assert_marker_first(gh, "qa", 1, [("label+", 1, ("status:qa-running",))])
+
+
 class FinishRuns(Base):
     def test_a_crew_leaves_another_crews_dev_run_alone(self):
         gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])

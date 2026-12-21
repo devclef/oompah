@@ -3522,12 +3522,12 @@ class Tick:
         model = self.model_of(policy or self.pr_policy(pr))
         task_id = self.start_run(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
-        self.gh.add_labels(pr["number"], L_QA_RUNNING)
         data = {"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}
         if model:
             data["model"] = model
         self.gh.comment(pr["number"], f"QA review started on `{self.me}` (run `{task_id}`).\n\n"
                         + make_marker(data))
+        self.gh.add_labels(pr["number"], L_QA_RUNNING)
         self.say(f"PR #{pr['number']}: QA started")
         return True
 
@@ -3598,12 +3598,12 @@ class Tick:
             spec = dev_spec(issue, role, feedback)
         task_id = self.start_run(spec, agent=self.agent_for(role, model),
                                  workspace=DEV_CLONE, name=f"fix-{issue_n}")
-        self.gh.remove_label(pr["number"], L_CHANGES)
-        self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"
                         + make_marker({"kind": "dev", "task_id": task_id, "role": role, "fix": True,
                                        "crew": self.me, "tier": tier or self.me,
                                        **({"model": model} if model else {})}))
+        self.gh.remove_label(pr["number"], L_CHANGES)
+        self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
@@ -3638,14 +3638,14 @@ class Tick:
             model = self.model_of(self.policy(issue))
             task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
-            self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
-            self.gh.set_status(n, L_PROGRESS, L_READY)
             routed = self.policy(issue)["harness"]
             took_over = "" if routed == self.me else f" (`{routed}` is unavailable)"
             self.gh.comment(n, f"Claimed by `{role}` on `{self.me}`{took_over}. "
                                f"Task Runner run `{task_id}` started.\n\n"
                             + make_marker({"kind": "dev", "task_id": task_id, "role": role,
                                            "crew": self.me, **({"model": model} if model else {})}))
+            self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
+            self.gh.set_status(n, L_PROGRESS, L_READY)
         except RuntimeError as exc:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "

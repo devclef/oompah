@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # ── This Crew ────────────────────────────────────────────────────────────────
 

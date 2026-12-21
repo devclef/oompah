@@ -582,6 +582,9 @@ class FakeGH:
     def comment(self, n, body):
         pass
 
+    def comments(self, n):
+        return []
+
     labelled: list
 
 

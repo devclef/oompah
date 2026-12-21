@@ -172,7 +172,10 @@ class PausedRunDocs(unittest.TestCase):
         for phrase in (
             "runs that stop to ask",
             "waiting on input:",
-            "does not hold a run slot",
+            "does not hold a run",
+            "reports the run as `cancelling`",
+            "counts against the run limits",
+            "again until it disappears",
             "paused by hand",
             "keeps its fix attempt spent",
             "retried once",

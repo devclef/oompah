@@ -333,7 +333,7 @@ class CancelRun(unittest.TestCase):
 
 
 class PausedInputRuns(unittest.TestCase):
-    """A run paused on input is cancelled and stopped without holding a slot."""
+    """A run paused on input is cancelled; while paused it holds no slot."""
 
     def setUp(self):
         import tempfile
@@ -431,6 +431,14 @@ class PausedInputRuns(unittest.TestCase):
         self.assertEqual(d.live_runs(hand), 1)
         self.assertEqual(d.active_runs([], [], paused), 0)
         self.assertEqual(d.active_runs([], [], hand), 1)
+
+    def test_cancelling_run_counts_again_until_it_disappears(self):
+        run = self.paused()
+        run["status"] = "cancelling"
+        self.assertTrue(d.run_in_flight(run))
+        self.assertFalse(d.paused_on_input(run))
+        self.assertEqual(d.live_runs({"T1": run}), 1)
+        self.assertEqual(d.active_runs([], [], {"T1": run}), 1)
 
     def test_hand_paused_runs_are_left_alone(self):
         gh = RecGH()

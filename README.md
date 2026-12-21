@@ -112,10 +112,11 @@ the run and posts one `paused-input` marker comment quoting the first line of th
 question. The marker makes a later tick skip the comment; cancellation is also
 requested only once per tick.
 
-Such a run does not hold a run slot, even while its cancellation is still winding
-down. The dispatcher also ignores its old status label for the rest of that tick.
-A run paused by hand has no `Waiting on input:` error: it is left alone and keeps
-counting against the run limits.
+While Task Runner still reports such a run as `paused`, it does not hold a run
+slot. The dispatcher also ignores its old status label for the rest of that tick.
+Once Task Runner reports the run as `cancelling`, it counts against the run limits
+again until it disappears. A run paused by hand has no `Waiting on input:` error:
+it is left alone and keeps counting against the run limits.
 
 A stopped dev run is a failure, and its issue becomes `status:blocked`. A stopped
 fix run also keeps its fix attempt spent: no `dev-result` marker refunds it. A

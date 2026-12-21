@@ -282,6 +282,11 @@ class ETagCache:
             return None
         if isinstance(used, bool) or not isinstance(used, (int, float)):
             return None
+        try:
+            used = float(used)
+        except (OverflowError, TypeError, ValueError):
+            # A huge JSON integer is corrupt, not a reason to stop a tick.
+            return None
         if not math.isfinite(used):
             return None
         try:
@@ -291,7 +296,7 @@ class ETagCache:
         return {
             "etag": etag,
             "body": decoded,
-            "last_used": float(used),
+            "last_used": used,
             "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
         }
 

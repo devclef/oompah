@@ -4387,6 +4387,15 @@ class ETagCacheTests(unittest.TestCase):
         with mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
             self.assertIsNone(self.cache.get(key))
 
+    def test_huge_last_used_is_a_miss_and_prunable(self):
+        key = self.put()
+        path = self.cache.path_for(key)
+        path.write_text(json.dumps({"etag": "x", "body": "eA==", "last_used": 10 ** 1000}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        self.assertEqual(self.cache.prune(), 1)
+        self.assertFalse(path.exists())
+
     def test_cache_files_do_not_hold_the_token(self):
         token = "fake-token-that-must-never-be-written"
         url = self.url + "&fake_credential=" + token

@@ -105,24 +105,39 @@ projects. A run starts only when both allow it. `explain` prints both.
 
 ### Runs that stop to ask
 
+Every start asks Task Runner for `auto_approve: true`. When the run record says
+`auto_approve: false`, the dispatcher posts one `auto-approve-refused` marker
+comment on the issue (dev and fix runs) or PR (QA runs). The run may continue:
+it is only refused the approval prompt, and it may have no step that needs one.
+If it reaches its current `requires_approval` step, the dispatcher treats it as
+stopped and cancels it. Auto-approval does not widen a role's permissions. The
+role rules in `.github/agents.json` still limit the run: path ownership, `shell`
+and `role_shell` commands, and MCP `deny` entries. The policy check still rejects
+a PR that changes a path outside the role.
+
 A run whose Task Runner status is `paused` and whose `task_details` contain a step
 error starting exactly `Waiting on input:` has stopped to ask a question. Only the
 Crew named by that run's marker handles it. That Crew cancels the newest copy of
 the run and posts one `paused-input` marker comment quoting the first line of the
 question. The marker makes a later tick skip the comment; cancellation is also
-requested only once per tick.
+requested only once per tick. A run stopped at an approval gate is handled the
+same way, and its one comment describes both the refusal and the gate: it carries
+the `paused-input` marker and, when no earlier refusal comment exists, the
+`auto-approve-refused` marker too.
 
 While Task Runner still reports such a run as `paused`, it does not hold a run
 slot. The dispatcher also ignores its old status label for the rest of that tick.
 Once Task Runner reports the run as `cancelling`, it counts against the run limits
 again until it disappears. A run paused by hand has no `Waiting on input:` error:
-it is left alone and keeps counting against the run limits.
+it is left alone and keeps counting against the run limits. An approval-waiting
+run holds no slot either, because the dispatcher is cancelling it.
 
 A stopped dev run is a failure, and its issue becomes `status:blocked`. A stopped
 fix run also keeps its fix attempt spent: no `dev-result` marker refunds it. A
 stopped QA review is retried once: the PR goes back to `needs-qa` for one
-replacement review. A second, distinct QA run stopped on input blocks the PR, with
-one `paused-input-block` owner comment saying that a human must answer.
+replacement review. A second, distinct QA run stopped on input or at an approval
+gate blocks the PR, with one `paused-input-block` owner comment saying that a
+human must answer.
 
 No replacement run starts until Task Runner no longer reports the cancelled run,
 so the same item cannot have two runs at once. If a label write failed, a later

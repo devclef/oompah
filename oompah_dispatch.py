@@ -3218,7 +3218,7 @@ class Tick:
             if dependabot_empty_runs(self.gh.comments(n), sha) >= 2:
                 self.ask_dependabot(pr, sha, "empty", "Two fix runs on this commit made no commits.")
             return
-        fresh = self.pull(n)
+        fresh = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
         ref = str((fresh.get("head") or {}).get("ref") or "")
         bot = dependabot_settings(self.cfg, REPO) or DEPENDABOT_DEFAULT
         if (not ref or ref == "main" or ref.startswith("agent/")

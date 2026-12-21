@@ -141,6 +141,14 @@ Two labels choose per pull request:
 
 With a mode `"off"`, neither label does anything for it.
 
+Each Crew keeps a Dependabot metadata cache in its own state directory. An
+entry is keyed by repository and head SHA with a fingerprint of the PR's
+labels. Commit lists, changed files and completed check-run results are reused
+across ticks while the head and labels are unchanged. A new head replaces the
+old entry, and a label change makes the dispatcher read the metadata again.
+Pending checks are always read again. The cache is per Crew, so it never
+directs another Crew's work.
+
 Example, matching `routing.example.json`:
 
 ```json

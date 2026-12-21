@@ -58,6 +58,13 @@ CREW_FILE = BASE / "crew"  # one line: this Crew's harness name
 CONTROL_FILE = BASE / "control"
 ROUTING_CACHE = BASE / "routing.cache.json"
 STATE_FILE = BASE / "state.json"
+# Dependabot metadata is reusable across ticks, so it lives beside the Crew state
+# rather than in state.json (which also carries the heartbeat summary and rotation).
+DEPENDABOT_CACHE_FILE = BASE / "dependabot-cache.json"
+DEPENDABOT_CACHE = DEPENDABOT_CACHE_FILE
+_DEFAULT_STATE_FILE = STATE_FILE
+_DEFAULT_DEPENDABOT_CACHE_FILE = DEPENDABOT_CACHE_FILE
+_DEFAULT_DEPENDABOT_CACHE = DEPENDABOT_CACHE
 # Markers written before routing existed carry no crew; they belong to this one.
 LEGACY_CREW = "local"
 # How to run this script's commands on a Crew. The loader sets it to itself.
@@ -243,6 +250,253 @@ def is_major_bump(commits: list[dict], authors: list[str]) -> bool:
 
 def label_names(item: dict) -> set[str]:
     return {lbl["name"] if isinstance(lbl, dict) else lbl for lbl in item.get("labels", [])}
+
+
+# ── Dependabot metadata cache ────────────────────────────────────────────────
+#
+# A Dependabot PR changes only when its head moves, and its routing changes only
+# when its labels change. Commits, changed files and completed check runs are
+# therefore reusable across ticks. They live in their own file under the Crew
+# state directory, keyed by repository and head SHA, so another Crew's rotation
+# and cache never decide this Crew's work.
+
+def dependabot_cache_path() -> Path:
+    """The cache file for this Crew. Tests may point BASE, STATE_FILE or a
+    DEPENDABOT_CACHE_* name at a temporary directory; production uses BASE."""
+    if DEPENDABOT_CACHE_FILE != _DEFAULT_DEPENDABOT_CACHE_FILE:
+        return Path(DEPENDABOT_CACHE_FILE)
+    if DEPENDABOT_CACHE != _DEFAULT_DEPENDABOT_CACHE:
+        return Path(DEPENDABOT_CACHE)
+    if STATE_FILE != _DEFAULT_STATE_FILE:
+        return Path(STATE_FILE).parent / "dependabot-cache.json"
+    return Path(BASE) / "dependabot-cache.json"
+
+
+def label_fingerprint(labels: Any) -> str:
+    """A stable fingerprint of a PR's labels; order and duplicate labels do not
+    matter. A changed label set must not reuse metadata cached for another."""
+    if isinstance(labels, str):
+        labels = [labels]
+    elif isinstance(labels, dict):
+        labels = [labels]
+    names = []
+    for label in labels or []:
+        if isinstance(label, dict):
+            label = label.get("name")
+        if isinstance(label, str):
+            names.append(label)
+    joined = "\n".join(sorted(set(names)))
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _cache_check_run(run: Any) -> dict | None:
+    """The parts of a check run the dispatcher reads, as JSON-safe data."""
+    if not isinstance(run, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool):
+        out["id"] = run["id"]
+    for key in ("status", "conclusion", "started_at", "completed_at"):
+        if isinstance(run.get(key), str):
+            out[key] = run[key]
+    output = run.get("output")
+    if isinstance(output, dict) and isinstance(output.get("title"), str):
+        out["output"] = {"title": output["title"]}
+    return out
+
+
+def _completed_check_runs(runs: Any) -> list[dict]:
+    """The reusable part of one check-runs response: only when the newest run
+    has completed, and only completed runs. A pending or absent result is never
+    reused across ticks, so a running check is read again."""
+    if not isinstance(runs, list) or not runs:
+        return []
+    usable = [cached for cached in (_cache_check_run(r) for r in runs) if cached]
+    if not usable:
+        return []
+    latest = max(usable, key=lambda c: c.get("started_at") or "")
+    if latest.get("status") != "completed":
+        return []
+    return [run for run in usable if run.get("status") == "completed"]
+
+
+def _cache_commit(commit: Any) -> dict | None:
+    """The commit fields the Dependabot gate and fix spec read. Corrupt cache
+    entries are reduced to a safe shape rather than trusted."""
+    if not isinstance(commit, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(commit.get("sha"), str):
+        out["sha"] = commit["sha"]
+    author = commit.get("author")
+    if isinstance(author, dict) and isinstance(author.get("login"), str):
+        out["author"] = {"login": author["login"]}
+    body = commit.get("commit")
+    if isinstance(body, dict):
+        inner: dict[str, Any] = {}
+        if isinstance(body.get("message"), str):
+            inner["message"] = body["message"]
+        verification = body.get("verification")
+        if isinstance(verification, dict) and isinstance(verification.get("verified"), bool):
+            inner["verification"] = {"verified": verification["verified"]}
+        if inner:
+            out["commit"] = inner
+    return out
+
+
+def _empty_dependabot_cache() -> dict:
+    return {"version": 1, "repos": {}}
+
+
+def _safe_failed_detail(item: Any) -> dict | None:
+    """The fields ci_failure_comment reads from a failed-check entry."""
+    if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+        return None
+    out = {"name": item["name"],
+           "annotations": item["annotations"] if isinstance(item.get("annotations"), str) else ""}
+    if isinstance(item.get("logs"), str):
+        out["logs"] = item["logs"]
+    return out
+
+
+def _normalise_dependabot_cache(raw: Any) -> dict:
+    """A safe cache: bad JSON, wrong types and half-written entries are dropped
+    instead of reaching the tick. An unreadable cache is simply a cold one."""
+    out = _empty_dependabot_cache()
+    if not isinstance(raw, dict) or not isinstance(raw.get("repos"), dict):
+        return out
+    for repo, entries in raw["repos"].items():
+        if not isinstance(repo, str) or not isinstance(entries, dict):
+            continue
+        kept: dict[str, dict] = {}
+        for sha, entry in entries.items():
+            if not isinstance(sha, str) or not sha or not isinstance(entry, dict):
+                continue
+            number, fingerprint = entry.get("pr"), entry.get("label_fingerprint")
+            if (not isinstance(number, int) or isinstance(number, bool)
+                    or not isinstance(fingerprint, str) or not fingerprint):
+                continue
+            clean: dict[str, Any] = {"pr": number, "label_fingerprint": fingerprint}
+            labels = entry.get("labels")
+            if isinstance(labels, list) and all(isinstance(x, str) for x in labels):
+                clean["labels"] = sorted(set(labels))
+            commits = entry.get("commits")
+            if isinstance(commits, list):
+                safe_commits = [_cache_commit(c) for c in commits]
+                if all(c is not None for c in safe_commits):
+                    clean["commits"] = safe_commits
+            files = entry.get("files")
+            if isinstance(files, list) and all(isinstance(f, str) for f in files):
+                clean["files"] = list(files)
+            check_runs = entry.get("check_runs")
+            if isinstance(check_runs, dict):
+                safe_runs = {}
+                for name, runs in check_runs.items():
+                    completed = _completed_check_runs(runs)
+                    if isinstance(name, str) and completed:
+                        safe_runs[name] = completed
+                if safe_runs:
+                    clean["check_runs"] = safe_runs
+            states = entry.get("check_states")
+            if isinstance(states, dict):
+                safe_states = {name: state for name, state in states.items()
+                               if isinstance(name, str) and state in ("success", "failure")}
+                if safe_states:
+                    clean["check_states"] = safe_states
+            if entry.get("ci_state") in ("success", "failure"):
+                clean["ci_state"] = entry["ci_state"]
+            failed = entry.get("failed_checks")
+            if isinstance(failed, list):
+                safe_failed = [_safe_failed_detail(f) for f in failed]
+                if all(f is not None for f in safe_failed):
+                    clean["failed_checks"] = safe_failed
+            by_check = entry.get("failed_by_check")
+            if isinstance(by_check, dict):
+                safe_by_check = {}
+                for name, item in by_check.items():
+                    if not isinstance(name, str) or not isinstance(item, dict):
+                        continue
+                    detail = _safe_failed_detail(item.get("check"))
+                    if isinstance(item.get("id"), int) and detail is not None:
+                        safe_by_check[name] = {"id": item["id"], "check": detail}
+                if safe_by_check:
+                    clean["failed_by_check"] = safe_by_check
+            kept[sha] = clean
+        if kept:
+            out["repos"][repo] = kept
+    return out
+
+
+def read_dependabot_cache(path: Path | None = None) -> dict:
+    """The saved Dependabot metadata, or an empty cache when it is missing or
+    corrupt. Cache trouble must never stop the tick."""
+    try:
+        raw = json.loads(Path(path or dependabot_cache_path()).read_text())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return _empty_dependabot_cache()
+    return _normalise_dependabot_cache(raw)
+
+
+def write_dependabot_cache(cache: dict, path: Path | None = None) -> None:
+    """Write the cache atomically. A read-only state directory only costs a
+    refetch on the next tick."""
+    try:
+        target = Path(path or dependabot_cache_path())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(json.dumps(cache) + "\n")
+        tmp.replace(target)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+load_dependabot_cache = read_dependabot_cache
+save_dependabot_cache = write_dependabot_cache
+
+
+class DependabotCache:
+    """In-memory view of the Dependabot metadata file. One instance is shared
+    by every project Tick in a dispatcher run, then saved once."""
+    def __init__(self, path: Path | None = None, data: dict | None = None,
+                 autosave: bool = True):
+        self.path = Path(path) if path is not None else dependabot_cache_path()
+        self.data = _normalise_dependabot_cache(data) if data is not None \
+            else read_dependabot_cache(self.path)
+        self.dirty = False
+        # A directly constructed Tick saves each change so a new Tick sees it.
+        # run() shares one store and saves once at the end of the tick.
+        self.autosave = autosave
+
+    def entry(self, repo: str, sha: str, number: int, fingerprint: str,
+              labels: set[str] | list[str]) -> dict:
+        """The current entry for `repo`/`sha`, empty when it is new or its labels
+        changed. Entries for the same PR at an older head SHA are dropped."""
+        repos = self.data.setdefault("repos", {})
+        entries = repos.setdefault(repo, {})
+        for old_sha, old in list(entries.items()):
+            if isinstance(old, dict) and old.get("pr") == number and old_sha != sha:
+                del entries[old_sha]
+                self.dirty = True
+        entry = entries.get(sha)
+        if (not isinstance(entry, dict) or entry.get("pr") != number
+                or entry.get("label_fingerprint") != fingerprint):
+            entry = {"pr": number, "label_fingerprint": fingerprint,
+                     "labels": sorted({x for x in (labels or []) if isinstance(x, str)})}
+            entries[sha] = entry
+            self.dirty = True
+        return entry
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        # Transient per-tick keys and pending check runs stay in memory; only
+        # reusable metadata reaches the file.
+        write_dependabot_cache(_normalise_dependabot_cache(self.data), self.path)
+        self.dirty = False
+
+
+# A descriptive alias for callers that do not need the storage details.
+DependabotCacheStore = DependabotCache
 
 
 def active_runs(issues: list[dict], prs: list[dict], runs: dict[str, dict],
@@ -2214,6 +2468,14 @@ class Tick:
     # project sees a slot taken earlier in the same tick.
     crew_total: dict = field(default_factory=dict)
     pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
+    # Dependabot metadata. `dep_cache` is one store for the whole dispatcher
+    # tick; a directly constructed Tick with a repo lazily uses its own file.
+    dep_cache: Any = None
+    cache: Any = None  # accepted alias, for callers that prefer it
+    cache_file: Path | None = None
+    dep_entries: dict[tuple[str, int], dict] = field(default_factory=dict)
+    _dep_store: Any = None
+    _dep_store_loaded: bool = False
 
     def _snapshot_project(self) -> str:
         return self.repo or REPO
@@ -2292,6 +2554,222 @@ class Tick:
                     self.pulls[n] = pr
                     self._remember_labels(pr)
         return snapshots[key]
+
+    # Dependabot metadata ─ one entry per repository and head SHA, shared by
+    # the merge gate, the fix start and the fix spec.
+    def _dependabot_store(self) -> Any:
+        """The persistent cache for this Tick, or None when no repository is
+        active (unit tests call Tick methods directly). run() passes one store
+        to every project's Tick; a direct Tick with a repo loads its own."""
+        store = self.dep_cache if self.dep_cache is not None else self.cache
+        if store is not None:
+            if isinstance(store, dict):
+                store = DependabotCache(self.cache_file, data=store)
+                self.dep_cache = store
+            return store
+        if not self.repo:
+            return None
+        if not self._dep_store_loaded:
+            self._dep_store = DependabotCache(self.cache_file)
+            self._dep_store_loaded = True
+        return self._dep_store
+
+    def _dep_changed(self) -> None:
+        """Mark the store dirty and save it when this Tick owns the store."""
+        store = self._dependabot_store()
+        if store is None:
+            return
+        store.dirty = True
+        if getattr(store, "autosave", True):
+            store.save()
+
+    def _dep_entry(self, pr: dict, full: dict | None = None) -> dict:
+        """This PR's metadata entry for the current head SHA and label set.
+
+        The per-Tick map makes all phases share one entry. The persistent store
+        keys it by repository and head SHA and drops the entry when either the
+        head or the labels change.
+        """
+        n = pr.get("number") if isinstance(pr, dict) else None
+        if not isinstance(n, int):
+            return {}
+        if full is None:
+            full = pr if "head" in pr else self.pull(n)
+        sha = ((full.get("head") or {}).get("sha")) or ""
+        repo = self._snapshot_project()
+        labels = self.labels_for(pr)
+        if not labels and isinstance(full.get("labels"), list):
+            labels = label_names(full)
+        fingerprint = label_fingerprint(labels)
+        key = (repo, n)
+        entry = self.dep_entries.get(key)
+        if (entry is not None and entry.get("_sha") == sha
+                and entry.get("label_fingerprint") == fingerprint):
+            return entry
+        store = self._dependabot_store()
+        if store is not None and repo and sha:
+            entry = store.entry(repo, sha, n, fingerprint, labels)
+            entry["_sha"] = sha
+            # Persist a head replacement before the API reads: if they fail,
+            # the old head is still gone rather than coming back next tick.
+            if store.dirty and getattr(store, "autosave", True):
+                store.save()
+        else:
+            entry = {"pr": n, "_sha": sha, "label_fingerprint": fingerprint,
+                     "labels": sorted({x for x in labels if isinstance(x, str)})}
+        self.dep_entries[key] = entry
+        return entry
+
+    def _dep_commits(self, pr: dict, full: dict | None = None) -> list[dict]:
+        """PR commits, fetched at most once per Tick and reused across ticks
+        while the head SHA and labels are unchanged."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("commits")
+        if isinstance(cached, list):
+            return cached
+        commits = self.gh.pr_commits(entry["pr"])
+        entry["commits"] = [c for c in commits if isinstance(c, dict)] \
+            if isinstance(commits, list) else []
+        self._dep_changed()
+        return entry["commits"]
+
+    def _dep_files(self, pr: dict, full: dict | None = None) -> list[str]:
+        """Changed file names, shared by the workflow gate and fix-role choice."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("files")
+        if isinstance(cached, list):
+            return cached
+        files = self.gh.pr_files(entry["pr"])
+        entry["files"] = [f for f in files if isinstance(f, str)] \
+            if isinstance(files, list) else []
+        self._dep_changed()
+        return entry["files"]
+
+    def _native_github(self, method: str) -> bool:
+        """True when `method` is GitHub's own implementation. Tests often replace
+        the high-level method with a fake; those fakes keep working and are
+        cached at their own level."""
+        return getattr(type(self.gh), method, None) is getattr(GitHub, method, None)
+
+    def _dep_check_runs(self, entry: dict, name: str) -> list[dict]:
+        """One check-name's runs for this head. The per-Tick entry keeps pending
+        results too; the saved form drops them."""
+        sha = entry.get("_sha") or ""
+        by_name = entry.setdefault("check_runs", {})
+        if name in by_name:
+            return by_name[name]
+        if not sha:
+            return []
+        data = self.gh.call("GET", self.gh.r(check_runs_path(sha, name)))
+        runs = data.get("check_runs", []) if isinstance(data, dict) else []
+        by_name[name] = runs if isinstance(runs, list) else []
+        self._dep_changed()
+        return by_name[name]
+
+    def _dep_check_states(self, pr: dict, full: dict | None = None,
+                          names: list[str] | tuple[str, ...] | None = None) -> dict[str, str]:
+        """State of each required check, sharing check-run reads with the merge
+        gate and the failure-feedback path."""
+        entry = self._dep_entry(pr, full)
+        wanted = tuple(REQUIRED_CHECKS if names is None else names)
+        cache = entry.setdefault("_check_states_cache", {})
+        if wanted in cache:
+            return dict(cache[wanted])
+        if self._native_github("check_states"):
+            states = {name: check_state(self._dep_check_runs(entry, name)) for name in wanted}
+        else:
+            saved = entry.get("check_states")
+            if (isinstance(saved, dict)
+                    and all(saved.get(name) in ("success", "failure") for name in wanted)):
+                states = {name: saved[name] for name in wanted}
+            else:
+                got = self.gh.check_states(entry.get("_sha") or "")
+                states = dict(got) if isinstance(got, dict) else {}
+                entry["check_states"] = dict(states)
+                self._dep_changed()
+        cache[wanted] = dict(states)
+        return states
+
+    def _dep_ci_state(self, pr: dict, full: dict | None = None,
+                      names: list[str] | tuple[str, ...] | None = None) -> str:
+        """success / failure / pending across `names` for this PR head."""
+        if self._native_github("ci_state"):
+            states = self._dep_check_states(pr, full, names)
+            if "failure" in states.values():
+                return "failure"
+            return "pending" if "pending" in states.values() else "success"
+        entry = self._dep_entry(pr, full)
+        key = tuple(names) if names is not None else ()
+        cache = entry.setdefault("_ci_state_cache", {})
+        if key in cache:
+            return cache[key]
+        if not key and entry.get("ci_state") in ("success", "failure"):
+            cache[key] = entry["ci_state"]
+            return cache[key]
+        state = self.gh.ci_state(entry.get("_sha") or "") if names is None \
+            else self.gh.ci_state(entry.get("_sha") or "", list(names))
+        cache[key] = state
+        if not key and state in ("success", "failure"):
+            entry["ci_state"] = state
+            self._dep_changed()
+        return state
+
+    def _dep_failed_checks(self, pr: dict, full: dict | None = None) -> list[dict]:
+        """Failed required checks, including annotations/logs. Completed results
+        are reusable; pending checks are never saved as failures."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("_failed_checks_cache")
+        if cached is not None:
+            return list(cached)
+        if not self._native_github("failed_checks"):
+            saved = entry.get("failed_checks")
+            if isinstance(saved, list):
+                entry["_failed_checks_cache"] = list(saved)
+                return list(saved)
+            failed = self.gh.failed_checks(entry.get("_sha") or "")
+            failed = list(failed) if isinstance(failed, list) else []
+            entry["failed_checks"] = failed
+            entry["_failed_checks_cache"] = list(failed)
+            self._dep_changed()
+            return failed
+        by_check = entry.setdefault("failed_by_check", {})
+        failed = []
+        changed = False
+        for name in REQUIRED_CHECKS:
+            runs = self._dep_check_runs(entry, name)
+            if check_state(runs) != "failure":
+                continue
+            latest = max((r for r in runs if isinstance(r, dict)),
+                         key=lambda c: c.get("started_at") or "", default=None)
+            if latest is None:
+                continue
+            check_id = latest.get("id")
+            saved = by_check.get(name)
+            if isinstance(check_id, int) and isinstance(saved, dict) and saved.get("id") == check_id:
+                detail = saved.get("check")
+            else:
+                annotations = []
+                if isinstance(check_id, int):
+                    annotations = self.gh.call(
+                        "GET", self.gh.r(f"/check-runs/{check_id}/annotations")) or []
+                fallback = (latest.get("output") or {}).get("title") or ""
+                detail = {"name": name,
+                          "annotations": format_annotations(annotations, fallback)}
+                if name == CI_CHECK:
+                    try:
+                        detail["logs"] = self.gh.ci_failure_logs(entry.get("_sha") or "")
+                    except RuntimeError as exc:
+                        detail["logs"] = ("(the failing job logs could not be read: "
+                                          f"{http_reason(exc)})")
+                if isinstance(check_id, int):
+                    by_check[name] = {"id": check_id, "check": detail}
+                    changed = True
+            if isinstance(detail, dict):
+                failed.append(detail)
+        entry["_failed_checks_cache"] = list(failed)
+        if changed:
+            self._dep_changed()
+        return failed
 
     def issue(self, n: int) -> dict:
         """Issue `n`: from a snapshot already read, else one GET (cached)."""
@@ -2974,7 +3452,7 @@ class Tick:
         sha = full["head"]["sha"]
         if self._dependabot_gate(pr, full, bot, merge=True):
             return
-        if self.gh.ci_state(sha) != "success":
+        if self._dep_ci_state(pr, full) != "success":
             return  # pending or red: the fix path or a later tick handles it
         try:
             self.gh.call("PUT", self.gh.r(f"/pulls/{n}/merge"), {"merge_method": "squash", "sha": sha})
@@ -3011,7 +3489,7 @@ class Tick:
         n = pr["number"]
         sha = full["head"]["sha"]
         comments = self.gh.comments(n)
-        commits = self.gh.pr_commits(n)
+        commits = self._dep_commits(pr, full)
         bad = untrusted_commits(commits, settings["authors"], trusted_fix_shas(comments))
         if bad:
             named = ", ".join(str(s)[:7] for s in bad[:5])
@@ -3026,7 +3504,7 @@ class Tick:
                 self.notify(f"{NAME} Dependabot PR #{n} is a major update; left to you")
                 self.say(f"PR #{n}: major Dependabot update, left to a human")
             return True
-        if merge and any(p.startswith(".github/") for p in self.gh.pr_files(n)):
+        if merge and any(p.startswith(".github/") for p in self._dep_files(pr, full)):
             self.ask_dependabot(pr, sha, "workflows",
                                 "This Dependabot PR changes `.github/`. The dispatcher's token cannot "
                                 "merge workflow changes; merge it yourself.")
@@ -3073,14 +3551,14 @@ class Tick:
         sha, ref = full["head"]["sha"], full["head"]["ref"]
         if self._dependabot_gate(pr, full, settings, merge=False):
             return False
-        states = self.gh.check_states(sha)
+        states = self._dep_check_states(pr, full)
         if states.get(CI_CHECK) != "failure":
             others = [s for name, s in states.items() if name != "policy"]
             if states.get("policy") == "failure" and all(s == "success" for s in others):
                 self.ask_dependabot(pr, sha, "policy",
                                     "The `policy` check failed on this Dependabot PR; a fix run cannot change that.")
             return False
-        files = self.gh.pr_files(n)
+        files = self._dep_files(pr, full)
         role, why = fix_role_for(files, read_agents_json())
         if not role:
             listed = ", ".join(f"`{f}`" for f in files[:20])
@@ -3101,7 +3579,7 @@ class Tick:
             self.ask_dependabot(pr, sha, "used-up", f"Fix runs used up (tried {tried}).")
             return False
         if not marker_comments(comments, "feedback", sha):
-            failed = self.gh.failed_checks(sha)
+            failed = self._dep_failed_checks(pr, full)
             if not failed:
                 return False  # a newer run started in between; look again next tick
             self.gh.comment(n, ci_failure_comment(failed, sha) + "\n\n"
@@ -3129,7 +3607,7 @@ class Tick:
         if self.taken(n, L_PROGRESS, L_BLOCKED):
             return True
         model = self.model_of(policy)
-        spec = dependabot_spec(full, role, feedback, self.gh.pr_commits(n), owned_paths(role))
+        spec = dependabot_spec(full, role, feedback, self._dep_commits(pr, full), owned_paths(role))
         task_id = self.start_run(spec, agent=self.agent_for(role, model), workspace=DEV_CLONE,
                                  name=f"dependabot-{n}")
         new = [L_PROGRESS] + ([] if any(x.startswith("agent:") for x in labels) else [f"agent:{role}"])
@@ -4269,6 +4747,10 @@ def run(ctx: Any) -> None:
         pass
     enabled = project_order(cfg["projects"], state.get("last_project"))
     visited = 0
+    # One metadata store for every project in this tick. Each entry is keyed by
+    # repository and head SHA, so another Crew's file and rotation never decide
+    # what this Crew reads or starts.
+    dep_cache = DependabotCache(autosave=False)
     try:
         for repo, project in enabled:
             if _monotonic() - started >= budget_secs:
@@ -4285,7 +4767,8 @@ def run(ctx: Any) -> None:
             visited += 1
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, repo=repo, cfg=cfg, health=health,
-                        standing_down=standing_down or waiting_a_tick, crew_total=budget)
+                        standing_down=standing_down or waiting_a_tick, crew_total=budget,
+                        dep_cache=dep_cache)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -4302,6 +4785,7 @@ def run(ctx: Any) -> None:
         state["tick"] = tick_summary(visited, len(enabled), _monotonic() - started)
         write_state(state)
     finally:
+        dep_cache.save()
         if log or failed:
             print("\n".join(log + [f"FAILED {f}" for f in failed]))
     if failed:

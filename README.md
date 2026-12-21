@@ -267,6 +267,14 @@ requests RW on the deployment repository (see
    ```
 
    The script's own limit is `--timeout` (30 seconds when omitted), `--timeout-secs` must cover it plus 5 seconds, and an existing cron must be removed and added again to change `--timeout`, which requires its secret grant to be approved again.
+
+   A tick spends at most `harnesses.<crew>.tick_budget_secs` seconds starting
+   project runs. The default is 20 seconds, and `check` refuses anything that is
+   not a whole number of at least 5 seconds. Projects take turns: a tick starts
+   with the project after the last one the previous tick started, and when the
+   budget runs out the projects not reached wait for the next tick. Keep the
+   budget below the cron's `--timeout`, because a project a tick has already
+   started is always allowed to finish.
 4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
    request for the `oompah` job mapping `OOMPAH_GITHUB_TOKEN` to it, and
    approve it under **Schedule → oompah → Secrets**. Only a change to the

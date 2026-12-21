@@ -84,6 +84,11 @@ GUIDE = "CLAUDE.md"
 MAX_DEV_RUNS = 1
 # Task Runner runs this Crew may have in flight on any one project.
 MAX_RUNS_PER_PROJECT = 1
+# Seconds of a tick a Crew may spend starting project runs before the projects it
+# has not reached wait for the next tick.
+TICK_BUDGET_SECS = 20
+# The lowest budget routing.json may set: below this a tick would barely start.
+TICK_BUDGET_MIN_SECS = 5
 # Kill switch for tests and emergencies; the per-item policy decides otherwise.
 AUTO_MERGE = True
 MAX_FIX_ATTEMPTS = 3  # the built-in default for a policy's fix_runs
@@ -1571,6 +1576,17 @@ def dependabot_settings(cfg: dict | None, repo: str) -> dict | None:
                 value = layer[key]
                 out[key] = list(value) if key == "authors" and isinstance(value, list) else value
     return out
+
+
+def tick_budget_secs(cfg: dict | None, crew: str) -> int:
+    """The seconds of a tick `crew` may spend starting project runs:
+    `harnesses.<crew>.tick_budget_secs`, or TICK_BUDGET_SECS when routing.json
+    does not set it. check_routing refuses any other value."""
+    harnesses = (cfg or {}).get("harnesses") if isinstance(cfg, dict) else None
+    harness = harnesses.get(crew) if isinstance(harnesses, dict) else None
+    if not isinstance(harness, dict):
+        return TICK_BUDGET_SECS
+    return harness.get("tick_budget_secs", TICK_BUDGET_SECS)
 
 
 def tiers(policy: dict) -> list[tuple[str, int]]:
@@ -3870,6 +3886,10 @@ def check_routing(cfg: Any) -> dict:
         per_project = harness.get("max_runs_per_project", 1)
         if not _count(per_project) or per_project < 1:
             raise ValueError(f"harnesses.{name}.max_runs_per_project must be a whole number of at least 1")
+        budget = harness.get("tick_budget_secs", TICK_BUDGET_SECS)
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < TICK_BUDGET_MIN_SECS:
+            raise ValueError(f"harnesses.{name}.tick_budget_secs must be a whole number of at least "
+                             f"{TICK_BUDGET_MIN_SECS} seconds")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():

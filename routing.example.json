@@ -13,6 +13,7 @@
       "model": null,
       "max_runs": 1,
       "max_runs_per_project": 1,
+      "tick_budget_secs": 20,
       "models": []
     },
     "kiro": {
@@ -23,7 +24,8 @@
         "claude-opus-5.5"
       ],
       "max_runs": 1,
-      "max_runs_per_project": 1
+      "max_runs_per_project": 1,
+      "tick_budget_secs": 20
     },
     "claude": {
       "about": "Claude Code",
@@ -33,7 +35,8 @@
         "opus"
       ],
       "max_runs": 1,
-      "max_runs_per_project": 1
+      "max_runs_per_project": 1,
+      "tick_budget_secs": 20
     }
   },
   "defaults": {

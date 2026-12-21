@@ -265,8 +265,10 @@ requests RW on the deployment repository (see
    ```bash
    python3 oompah_loader.py install
    kirocrew cron add oompah "agent loop dispatcher" \
-     --script ~/.kiro/crew/crons/oompah_loader.py:run --every 60 --timeout-secs 120
+     --script ~/.kiro/crew/crons/oompah_loader.py:run --every 60 --timeout 120 --timeout-secs 130
    ```
+
+   The script's own limit is `--timeout` (30 seconds when omitted), `--timeout-secs` must cover it plus 5 seconds, and an existing cron must be removed and added again to change `--timeout`, which requires its secret grant to be approved again.
 4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
    request for the `oompah` job mapping `OOMPAH_GITHUB_TOKEN` to it, and
    approve it under **Schedule → oompah → Secrets**. Only a change to the

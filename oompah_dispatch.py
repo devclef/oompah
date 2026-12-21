@@ -2470,9 +2470,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, token: str, repo: str | None = None):
+    def __init__(self, token: str, repo: str | None = None, cache: ETagCache | None = None):
         self.token, self.repo = token, repo or REPO
         self._login: str | None = None
+        self.etag_cache = cache if cache is not None else ETagCache()
 
     def call(self, method: str, path: str, body: Any = None) -> Any:
         """One GitHub API call. Safe requests (reads, deletes, label adds) are retried on
@@ -2491,12 +2492,32 @@ class GitHub:
               accept: str = "application/vnd.github+json") -> bytes:
         url = path if path.startswith("https://") else f"https://api.github.com{path}"
         delays = list(RETRY_DELAYS) if safe else []
+        # Only reads are conditional. A write never sends If-None-Match and
+        # never populates the cache; its fresh response is not a cached read.
+        cache = self.etag_cache if method == "GET" else None
+        entry = cache.get(method, url, accept) if cache is not None else None
         while True:
-            req = urllib.request.Request(url, data=data, method=method, headers=self._headers(accept))
+            headers = self._headers(accept)
+            if entry is not None:
+                headers["If-None-Match"] = entry["etag"]
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    return resp.read()
+                    body = resp.read()
+                    if cache is not None:
+                        resp_headers = getattr(resp, "headers", None)
+                        etag = resp_headers.get("ETag") if resp_headers is not None else None
+                        if etag:
+                            cache.put(method, url, accept, etag, body)
+                        elif entry is not None:
+                            # A 200 without an ETag makes the old validator stale.
+                            cache.invalidate(method, url, accept)
+                    return body
             except urllib.error.HTTPError as exc:
+                if exc.code == 304 and entry is not None:
+                    # The cached response is still current; a 304 costs no
+                    # rate-limit request and carries no body.
+                    return entry["body"]
                 detail = exc.read().decode(errors="replace")[:300]
                 msg = f"GitHub {method} {path} -> {exc.code}: {detail}"
                 if exc.code < 500 and exc.code != 429:

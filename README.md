@@ -107,8 +107,9 @@ projects. A run starts only when both allow it. `explain` prints both.
 
 Every start asks Task Runner for `auto_approve: true`. When the run record says
 `auto_approve: false`, the dispatcher posts one `auto-approve-refused` marker
-comment on the issue (dev and fix runs) or PR (QA runs). The run may continue:
-it is only refused the approval prompt, and it may have no step that needs one.
+comment on the issue (dev and fix runs) or PR (QA and Dependabot fix runs).
+The run may continue: it is only refused the approval prompt, and it may have
+no step that needs one.
 If it reaches its current `requires_approval` step, the dispatcher treats it as
 stopped and cancels it. Auto-approval does not widen a role's permissions. The
 role rules in `.github/agents.json` still limit the run: path ownership, `shell`
@@ -223,6 +224,8 @@ The dispatcher adds `status:blocked` to a Dependabot PR (and removes
 - every fix tier has used its `fix_runs`;
 - a fix run failed or resumed as another agent, or two fix runs on the same
   head commit made no commits;
+- a fix run stopped at an approval gate because Task Runner refused
+  auto-approval;
 - the fix commits could not go to the PR's own Dependabot branch;
 - the merge, or the start of a fix run, failed with an error.
 

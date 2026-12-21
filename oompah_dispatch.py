@@ -3865,7 +3865,8 @@ class Tick:
             return False
         if self.at_limit(issues, prs):
             return False
-        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p) for p in prs):
+        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p)
+               and p["number"] not in self.paused_items for p in prs):
             return False  # one Dependabot fix run in flight per project per Crew (R10.3)
         for pr in sorted(prs, key=lambda p: p["number"]):
             labels = self.labels_for(pr)
@@ -3911,6 +3912,11 @@ class Tick:
             self.ask_dependabot(pr, sha, why, f"No fix run for this Dependabot PR: {reason}. Files: {listed}.")
             return False
         comments = self.gh.comments(n)
+        if self._previous_run_in_flight("dependabot-fix", n, comments):
+            # The cancelled run may still be reported; a replacement waits for
+            # Task Runner to drop it, so the same PR never has two fix runs.
+            self.say(f"PR #{n}: previous Dependabot fix run is still winding down")
+            return False
         if dependabot_empty_runs(comments, sha) >= 2:
             return False  # two runs made no commits on this SHA; already asked
         labels = self.labels_for(pr)
@@ -4002,13 +4008,30 @@ class Tick:
         branch with a lease on the SHA the run started from (R9), or record why not."""
         n, task_id, sha = pr["number"], marker["task_id"], str(marker.get("sha") or "")
         run, resumed = resolve_run(runs, task_id)
-        state = run_state(run)
-        if state == "running":
-            return
         comments = self.gh.comments(n)
         if any(m.get("task_id") == task_id for m in all_markers(comments, "dependabot-fix-result")):
             # Already recorded on an earlier tick whose label change failed: finish that only.
             self.gh.remove_label(n, L_PROGRESS)
+            return
+        if auto_approve_refused(run):
+            self._note_auto_approve_refused(n, task_id)
+        if approval_waiting(run):
+            # A refused run at its current requires_approval step is waiting for
+            # somebody who is not there. Cancel it, record the attempt and ask
+            # the owner once; no replacement starts until the run is gone.
+            self._cancel_task(runs, task_id)
+            self.paused_items.add(n)
+            self._dependabot_result(n, marker, False)
+            self.ask_dependabot(
+                pr, sha, "run-failed",
+                f"The Dependabot fix run `{task_id}` stopped at a step that requires "
+                "approval. Task Runner refused the dispatcher's request for "
+                "auto-approval, so this step cannot be approved here.")
+            self._cache_status(n, L_BLOCKED, L_PROGRESS)
+            self.say(f"PR #{n}: Dependabot fix run stopped at an approval gate; cancelled")
+            return
+        state = run_state(run)
+        if state == "running":
             return
         role = marker.get("role") or ""
         problem = resumed_agent_problem(run, resumed, self.agent_for(role, marker.get("model")))

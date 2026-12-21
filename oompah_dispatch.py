@@ -29,13 +29,16 @@ lost tick never loses work, and a different Crew can pick an item up.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +68,18 @@ DEPENDABOT_CACHE = DEPENDABOT_CACHE_FILE
 _DEFAULT_STATE_FILE = STATE_FILE
 _DEFAULT_DEPENDABOT_CACHE_FILE = DEPENDABOT_CACHE_FILE
 _DEFAULT_DEPENDABOT_CACHE = DEPENDABOT_CACHE
+# GitHub's conditional-request cache is one file per response, under the Crew's
+# own state directory. Entries never hold the token: sharing one is a matter of
+# sharing files, and a leaked token would be valid for every repository it can
+# reach.
+ETAG_CACHE_DIR = BASE / "etags"
+ETAG_DIR = ETAG_CACHE_DIR
+ETAG_CACHE = ETAG_CACHE_DIR
+ETAG_MAX_AGE = 24 * 60 * 60
+ETAG_MAX_BYTES = 50 * 1024 * 1024
+_DEFAULT_ETAG_CACHE_DIR = ETAG_CACHE_DIR
+_DEFAULT_ETAG_DIR = ETAG_DIR
+_DEFAULT_ETAG_CACHE = ETAG_CACHE
 # Markers written before routing existed carry no crew; they belong to this one.
 LEGACY_CREW = "local"
 # How to run this script's commands on a Crew. The loader sets it to itself.
@@ -139,6 +154,404 @@ def _monotonic() -> float:
     """The tick's elapsed-time clock; replaced in tests. Seconds since an
     arbitrary point, so only differences mean anything."""
     return time.monotonic()
+
+
+def new_request_counts() -> dict[str, int]:
+    """The GET response counters one dispatcher tick shares across its clients."""
+    return {"get_200": 0, "get_304": 0}
+
+
+def prepare_request_counts(counts: dict[str, int] | None) -> dict[str, int]:
+    """Use `counts` as the shared counter object, filling any missing counters."""
+    if not isinstance(counts, dict):
+        return new_request_counts()
+    for key in ("get_200", "get_304"):
+        value = counts.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            counts[key] = 0
+    return counts
+
+
+def share_request_counts(client: Any, counts: dict[str, int]) -> Any:
+    """Point a GitHub client (or a test double) at one tick's counters."""
+    try:
+        client.request_counts = counts
+        client.counts = counts
+        client.stats = counts
+    except (AttributeError, TypeError):
+        pass
+    return client
+
+
+# ── Conditional-request cache ────────────────────────────────────────────────
+#
+# GitHub does not charge a conditional GET that answers 304 against the rate
+# limit. The response bodies that make those answers useful are kept here, one
+# file per request. The cache is deliberately simple: losing it costs requests,
+# never correctness, so every failure is a miss.
+
+
+def etag_cache_path() -> Path:
+    """This Crew's ETag directory. Tests can move BASE or any ETAG_* name."""
+    if ETAG_CACHE_DIR != _DEFAULT_ETAG_CACHE_DIR:
+        return Path(ETAG_CACHE_DIR)
+    if ETAG_DIR != _DEFAULT_ETAG_DIR:
+        return Path(ETAG_DIR)
+    if ETAG_CACHE != _DEFAULT_ETAG_CACHE:
+        return Path(ETAG_CACHE)
+    return Path(BASE) / "etags"
+
+
+def etag_cache_key(method: str, url: str, accept: str) -> str:
+    """The on-disk name for one request, without credentials.
+
+    JSON keeps the three parts unambiguous. The token and the other request
+    headers are not part of the key, so a caller cannot accidentally persist
+    them by choosing a cache path.
+    """
+    material = json.dumps(
+        [str(method).upper(), str(url), str(accept)],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+class ETagCache:
+    """A bounded, best-effort disk cache for conditional GitHub GETs.
+
+    `clock` is seconds since the epoch and is injectable for tests. Entry files
+    contain the ETag, base64-encoded response bytes and last-used time. Writes
+    go to a unique temporary file in the cache directory and are renamed, so a
+    reader sees either the old complete entry or the new one.
+    """
+
+    def __init__(self, directory: str | Path | None = None, clock: Callable[[], float] | None = None,
+                 *, root: str | Path | None = None, now: Callable[[], float] | None = None,
+                 cache_dir: str | Path | None = None,
+                 max_age: int | float | None = None,
+                 max_age_seconds: int | float | None = None,
+                 max_bytes: int | None = None):
+        chosen = directory if directory is not None else root
+        if cache_dir is not None:
+            chosen = cache_dir
+        self.directory = Path(chosen) if chosen is not None else etag_cache_path()
+        self.root = self.directory
+        self.dir = self.directory
+        self.cache_dir = self.directory
+        if now is not None:
+            clock = now
+        if clock is not None and not callable(clock):
+            clock_time = getattr(clock, "time", None)
+            if callable(clock_time):
+                clock = clock_time
+            else:
+                fixed = float(clock)
+                clock = lambda: fixed
+        # None means read time.time at call time, so tests can patch it.
+        self.clock = clock
+        if max_age_seconds is not None:
+            max_age = max_age_seconds
+        self.max_age = ETAG_MAX_AGE if max_age is None else max_age
+        self.max_bytes = ETAG_MAX_BYTES if max_bytes is None else max_bytes
+
+    def _now(self) -> float:
+        try:
+            if self.clock is None:
+                return time.time()
+            value = self.clock()
+            if isinstance(value, datetime):
+                return value.timestamp()
+            value = float(value)
+        except (TypeError, ValueError, OSError):
+            return time.time()
+        return value if math.isfinite(value) else time.time()
+
+    def key(self, method: str, url: str, accept: str) -> str:
+        return etag_cache_key(method, url, accept)
+
+    key_for = key
+    _key = key
+
+    def path_for(self, key: str) -> Path:
+        name = str(key)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            name = hashlib.sha256(name.encode()).hexdigest()
+        return self.directory / name
+
+    def path(self, method: str, url: str | None = None, accept: str | None = None) -> Path:
+        """`path(key)` or `path(method, url, accept)`."""
+        key = method if url is None and accept is None else self.key(method, url or "", accept or "")
+        return self.path_for(key)
+
+    _path = path
+    entry_path = path_for
+    path_for_key = path_for
+
+    @staticmethod
+    def _repo(url: Any) -> str | None:
+        if not isinstance(url, str):
+            return None
+        parts = urllib.parse.urlsplit(url).path.split("/")
+        if len(parts) >= 4 and parts[1] == "repos" and parts[2] and parts[3]:
+            return f"{parts[2]}/{parts[3]}"
+        return None
+
+    repo_for_url = _repo
+
+    def _read(self, path: Path) -> dict | None:
+        """Decode one entry, returning None for missing, unreadable or corrupt files."""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        etag, body, used = raw.get("etag"), raw.get("body"), raw.get("last_used")
+        if not isinstance(etag, str) or not etag or not isinstance(body, str):
+            return None
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            return None
+        try:
+            used = float(used)
+        except (OverflowError, TypeError, ValueError):
+            # A huge JSON integer is corrupt, not a reason to stop a tick.
+            return None
+        if not math.isfinite(used):
+            return None
+        try:
+            decoded = base64.b64decode(body.encode("ascii"), validate=True)
+        except (UnicodeError, binascii.Error, ValueError):
+            return None
+        return {
+            "etag": etag,
+            "body": decoded,
+            "last_used": used,
+            "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
+            "method": raw.get("method") if isinstance(raw.get("method"), str) else None,
+        }
+
+    def _write(self, path: Path, entry: dict) -> bool:
+        """Write one complete entry atomically; cache trouble is non-fatal."""
+        tmp_name = None
+        fd = None
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                            dir=self.directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                json.dump(entry, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            Path(tmp_name).replace(path)
+            tmp_name = None
+            return True
+        except (OSError, TypeError, ValueError):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return False
+
+    @staticmethod
+    def _stored(etag: str, body: bytes, used: float, repo: str | None,
+                method: str | None = None) -> dict:
+        # `repo` is metadata for invalidating one repository's entries after a
+        # write. The full URL is deliberately not stored: a caller could put a
+        # credential in its query string, and the key already covers it.
+        return {
+            "etag": etag,
+            "body": base64.b64encode(body).decode("ascii"),
+            "last_used": used,
+            "repo": repo,
+            "method": method,
+        }
+
+    def get(self, method: str | None = None, url: str | None = None,
+            accept: str | None = None, *, key: str | None = None) -> dict | None:
+        """Return a live entry and mark it used, or None on any cache miss.
+
+        Accepts either a key (`get(key)` or `get(key=key)`) or the request parts
+        (`get(method, url, accept)`). A hit returns raw response `body` bytes.
+        """
+        if key is None:
+            key = method if url is None and accept is None else self.key(method or "", url or "", accept or "")
+        path = self.path_for(key)
+        entry = self._read(path)
+        if entry is None:
+            return None
+        now = self._now()
+        if now - entry["last_used"] >= self.max_age:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        entry["last_used"] = now
+        stored = self._stored(entry["etag"], entry["body"], now, entry.get("repo"),
+                              entry.get("method"))
+        self._write(path, stored)
+        # `repo` is invalidation metadata, not part of the response a caller
+        # asked for. Keep the public entry to the cached HTTP data.
+        return {key: entry[key] for key in ("etag", "body", "last_used")}
+
+    def put(self, method: str | None = None, url: str | None = None,
+            accept: str | None = None, etag: str | None = None,
+            body: bytes | None = None, *, key: str | None = None) -> str:
+        """Store one GET response and enforce the age and size bounds.
+
+        The usual form is `put(method, url, accept, etag, body)`. For callers
+        that already computed a key, `put(key, etag, body)` is equivalent, and
+        the entry carries no URL metadata.
+        """
+        if key is not None:
+            key = str(key)
+            repo = None
+            entry_method = None
+        elif url is None and accept is None:
+            key = str(method)
+            repo = None
+            entry_method = None
+        elif etag is None and body is None:
+            # `put(key, etag, body)` maps the three positional arguments here.
+            key, etag, body = str(method), str(url), accept
+            repo = None
+            entry_method = None
+        else:
+            key = self.key(method or "", url or "", accept or "")
+            repo = self._repo(url)
+            entry_method = str(method).upper() if method else None
+        if not isinstance(etag, str):
+            raise TypeError("etag must be a string")
+        if isinstance(body, str):
+            body = body.encode()
+        if not isinstance(body, (bytes, bytearray, memoryview)):
+            raise TypeError("body must be bytes")
+        now = self._now()
+        entry = self._stored(etag, bytes(body), now, repo, entry_method)
+        path = self.path_for(key)
+        self._write(path, entry)
+        self.prune()
+        return key
+
+    # Aliases used by callers that treat the cache as a small key/value store.
+    set = put
+    store = put
+    load = get
+    fetch = get
+    read = get
+
+    def prune(self, now: int | float | None = None) -> int:
+        """Drop entries unused for `max_age`, then oldest entries over the cap.
+
+        Returns the number of files removed. Bad or unreadable entries cannot
+        be used, so they are removed rather than allowed to consume the cap.
+        """
+        try:
+            paths = [p for p in self.directory.iterdir() if p.is_file()]
+        except OSError:
+            return 0
+        now = self._now() if now is None else float(now)
+        kept: list[tuple[float, str, int]] = []
+        removed = 0
+        total = 0
+        for path in paths:
+            if path.name.endswith(".tmp"):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            entry = self._read(path)
+            if entry is None or now - entry["last_used"] >= self.max_age:
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            kept.append((entry["last_used"], path.name, size))
+            total += size
+        kept.sort()
+        while kept and total > self.max_bytes:
+            _, name, size = kept.pop(0)
+            try:
+                (self.directory / name).unlink()
+                removed += 1
+                total -= size
+            except OSError:
+                # Try newer entries too: the oldest is not allowed to pin the
+                # cache over its cap just because it cannot be removed.
+                continue
+        return removed
+
+    _prune = prune
+    cleanup = prune
+
+    def invalidate(self, method: str, url: str | None = None,
+                   accept: str | None = None) -> bool:
+        key = method if url is None and accept is None else self.key(method, url or "", accept or "")
+        try:
+            self.path_for(key).unlink()
+            return True
+        except OSError:
+            return False
+
+    delete = invalidate
+
+    def invalidate_repo(self, repo: str | None = None, *, url: str | None = None) -> int:
+        """Drop every cached GET for one repository after a write.
+
+        Writes change issue/PR resources and the collections that contain them.
+        Removing all of that repository's entries is deliberately broader than
+        trying to list each affected URL, so a write can never leave a stale
+        collection or sub-resource behind. Returns how many files were removed.
+        """
+        if repo is None:
+            repo = self._repo(url)
+        elif "://" in str(repo):
+            repo = self._repo(repo)
+        if not isinstance(repo, str) or not repo:
+            return 0
+        try:
+            paths = [p for p in self.directory.iterdir() if p.is_file()]
+        except OSError:
+            return 0
+        removed = 0
+        for path in paths:
+            if path.name.endswith(".tmp"):
+                continue
+            entry = self._read(path)
+            if entry is None or entry.get("repo") != repo:
+                continue
+            # Entries written before the method was recorded are GETs. A
+            # same-method entry is not part of the GET cache being invalidated.
+            if entry.get("method") not in (None, "GET"):
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    invalidate_repository = invalidate_repo
+
+
+ETAGCache = ETagCache
+EtagCache = ETagCache
+DiskETagCache = ETagCache
 
 L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
@@ -1986,10 +2399,23 @@ def project_order(projects: dict, last: str | None) -> list[tuple[str, dict]]:
     return enabled
 
 
-def tick_summary(visited: int, enabled: int, elapsed: float) -> dict:
+def tick_summary(visited: int, enabled: int, elapsed: float,
+                 counts: dict | None = None, request_counts: dict | None = None,
+                 stats: dict | None = None) -> dict:
     """What a completed tick records about its time budget: how many of the
-    enabled projects it started, and how long the whole tick took."""
-    return {"visited": visited, "enabled": enabled, "elapsed": round(elapsed, 3)}
+    enabled projects it started, how long the whole tick took, and how many
+    GitHub reads answered 200 or 304. The counters are shared by every GitHub
+    client the tick used, including the control repository."""
+    source = counts if counts is not None else request_counts
+    if source is None:
+        source = stats
+
+    def count(name: str) -> int:
+        value = source.get(name, 0) if isinstance(source, dict) else 0
+        return value if type(value) is int and value >= 0 else 0
+
+    return {"visited": visited, "enabled": enabled, "elapsed": round(elapsed, 3),
+            "get_200": count("get_200"), "get_304": count("get_304")}
 
 
 def tiers(policy: dict) -> list[tuple[str, int]]:
@@ -2106,7 +2532,9 @@ def heartbeat_body(crew: str, now: datetime, down_until: datetime | None,
         elapsed = summary.get("elapsed", 0)
         shown = f"{elapsed:g}" if isinstance(elapsed, (int, float)) else str(elapsed)
         text += (f" Last tick visited {summary.get('visited', 0)} of "
-                 f"{summary.get('enabled', 0)} projects in {shown}s.")
+                 f"{summary.get('enabled', 0)} projects in {shown}s."
+                 f" GitHub reads: {summary.get('get_200', 0)} GET 200, "
+                 f"{summary.get('get_304', 0)} GET 304.")
     return (f"{text}\n\n"
             f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
@@ -2132,9 +2560,42 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, token: str, repo: str | None = None):
+    def __init__(self, token: str, repo: str | None = None, cache: ETagCache | None = None,
+                 counts: dict[str, int] | None = None,
+                 request_counts: dict[str, int] | None = None,
+                 stats: dict[str, int] | None = None):
         self.token, self.repo = token, repo or REPO
         self._login: str | None = None
+        self.etag_cache = cache if cache is not None else ETagCache()
+        shared = counts if counts is not None else request_counts
+        if shared is None:
+            shared = stats
+        self.request_counts = prepare_request_counts(shared)
+        # Aliases are the same object, so clients handed any one of them share.
+        self.counts = self.request_counts
+        self.stats = self.request_counts
+
+    def _count_get(self, status: int) -> None:
+        key = "get_200" if status == 200 else "get_304" if status == 304 else None
+        if key is None:
+            return
+        try:
+            self.request_counts[key] = int(self.request_counts.get(key, 0)) + 1
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    def _invalidate_after_write(self, url: str) -> None:
+        """A successful write makes every cached GET for its repository stale.
+
+        Cache trouble must not turn a completed write into an error, so this is
+        best-effort; the cache itself also treats unreadable entries as misses.
+        """
+        try:
+            repo = self.etag_cache.repo_for_url(url)
+            if repo:
+                self.etag_cache.invalidate_repo(repo)
+        except Exception:  # noqa: BLE001 - a cache problem never undoes a write
+            pass
 
     def call(self, method: str, path: str, body: Any = None) -> Any:
         """One GitHub API call. Safe requests (reads, deletes, label adds) are retried on
@@ -2151,14 +2612,46 @@ class GitHub:
 
     def _send(self, method: str, path: str, data: bytes | None, safe: bool,
               accept: str = "application/vnd.github+json") -> bytes:
+        method = str(method).upper()
         url = path if path.startswith("https://") else f"https://api.github.com{path}"
         delays = list(RETRY_DELAYS) if safe else []
+        # Only reads are conditional. A write never sends If-None-Match and
+        # never populates the cache; its fresh response is not a cached read.
+        is_get = method == "GET"
+        is_write = method in ("POST", "PATCH", "PUT", "DELETE")
+        cache = self.etag_cache if is_get else None
+        entry = cache.get(method, url, accept) if cache is not None else None
         while True:
-            req = urllib.request.Request(url, data=data, method=method, headers=self._headers(accept))
+            headers = self._headers(accept)
+            if entry is not None:
+                headers["If-None-Match"] = entry["etag"]
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    return resp.read()
+                    body = resp.read()
+                    if is_get:
+                        status = getattr(resp, "status", None)
+                        if status is None:
+                            status = getattr(resp, "code", 200)
+                        self._count_get(status)
+                        if cache is not None:
+                            resp_headers = getattr(resp, "headers", None)
+                            etag = resp_headers.get("ETag") if resp_headers is not None else None
+                            if etag:
+                                cache.put(method, url, accept, etag, body)
+                            elif entry is not None:
+                                # A 200 without an ETag makes the old validator stale.
+                                cache.invalidate(method, url, accept)
+                    elif is_write:
+                        self._invalidate_after_write(url)
+                    return body
             except urllib.error.HTTPError as exc:
+                if is_get and exc.code == 304:
+                    # Count every GET 304 the server sent; only one with a
+                    # cached entry can answer the request without a body.
+                    self._count_get(304)
+                    if entry is not None:
+                        return entry["body"]
                 detail = exc.read().decode(errors="replace")[:300]
                 msg = f"GitHub {method} {path} -> {exc.code}: {detail}"
                 if exc.code < 500 and exc.code != 429:
@@ -2605,6 +3098,23 @@ class Tick:
     dep_entries: dict[tuple[str, int], dict] = field(default_factory=dict)
     _dep_store: Any = None
     _dep_store_loaded: bool = False
+    # GET 200/304 counters shared by this tick's control and project clients.
+    request_counts: dict[str, int] | None = None
+    counts: dict[str, int] | None = None
+    stats: dict[str, int] | None = None
+
+    def __post_init__(self) -> None:
+        chosen = self.request_counts
+        if chosen is None:
+            chosen = self.counts
+        if chosen is None:
+            chosen = self.stats
+        if chosen is None:
+            chosen = getattr(self.gh, "request_counts", None)
+        self.request_counts = prepare_request_counts(chosen)
+        self.counts = self.request_counts
+        self.stats = self.request_counts
+        share_request_counts(self.gh, self.request_counts)
 
     def _snapshot_project(self) -> str:
         return self.repo or REPO
@@ -4349,6 +4859,7 @@ class Tick:
             self._close_request(issue)
             return
         control = GitHub(self.token, control_repo())
+        share_request_counts(control, self.request_counts)
         branch = f"oompah/rollout-{tag}"
         owner = control.repo.split("/")[0]
         pulls = control.call("GET", control.r(f"/pulls?state=all&head={owner}:{branch}")) or []
@@ -5094,7 +5605,9 @@ def run(ctx: Any) -> None:
         raise RuntimeError(f"{TOKEN_ENV} is not set; approve the secret grant on the Schedule page")
     me = crew_name()
     log: list[str] = []
+    request_counts = new_request_counts()
     control = GitHub(token, control_repo())
+    share_request_counts(control, request_counts)
     cfg = load_routing(control, log.append)
     if me not in (cfg.get("harnesses") or {}):
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")
@@ -5139,10 +5652,12 @@ def run(ctx: Any) -> None:
             state["last_project"] = repo
             write_state(state)
             visited += 1
-            tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
+            gh = GitHub(token)
+            share_request_counts(gh, request_counts)
+            tick = Tick(gh, Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, repo=repo, cfg=cfg, health=health,
                         standing_down=standing_down or waiting_a_tick, crew_total=budget,
-                        dep_cache=dep_cache)
+                        dep_cache=dep_cache, request_counts=request_counts)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -5156,7 +5671,8 @@ def run(ctx: Any) -> None:
                                         summary=summary)
         # Keep every key the tick did not touch (down_until, a future key): the
         # state file is the Crew's memory, not just this tick's.
-        state["tick"] = tick_summary(visited, len(enabled), _monotonic() - started)
+        state["tick"] = tick_summary(visited, len(enabled), _monotonic() - started,
+                                     request_counts)
         write_state(state)
     finally:
         dep_cache.save()

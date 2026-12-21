@@ -2767,7 +2767,9 @@ class TransientGitHub(unittest.TestCase):
         p = mock.patch.object(d, "_sleep", self.sleeps.append)
         p.start()
         self.addCleanup(p.stop)
-        self.gh = d.GitHub("tok")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        self.gh = d.GitHub("tok", cache=d.ETagCache(tmp))
 
     def _run(self, method, path, outcomes):
         import io
@@ -3631,6 +3633,8 @@ class TickBudget(unittest.TestCase):
         self.current = None
         self.durations: dict[str, float] = {}
         self.stand_down_repos: set[str] = set()
+        self.count_reads: dict[str, dict[str, int]] = {}
+        self.github_clients: list[object] = []
         self.budget = 10
         self.real_sync_heartbeat = d.sync_heartbeat
         self.cfg = {
@@ -3640,14 +3644,27 @@ class TickBudget(unittest.TestCase):
         }
         outer = self
 
+        class FakeGitHub:
+            def __init__(self):
+                self.request_counts = None
+
+        def github(token, repo=None):
+            client = FakeGitHub()
+            outer.github_clients.append(client)
+            return client
+
         class FakeTick:
             def __init__(self, gh, crew, token, **kwargs):
+                self.gh = gh
                 self.repo = outer.current
                 self.log = [f"ran {self.repo}"]
                 self.stand_down = self.repo in outer.stand_down_repos
 
             def run(self):
                 outer.tick_runs.append(self.repo)
+                # Report reads through the project client, as GitHub does.
+                for key, amount in outer.count_reads.get(self.repo, {}).items():
+                    self.gh.request_counts[key] += amount
                 outer.clock[0] += outer.durations.get(self.repo, 0)
                 outer.finished.append(self.repo)
 
@@ -3675,7 +3692,7 @@ class TickBudget(unittest.TestCase):
         patches = [
             mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
                                          "OOMPAH_CONTROL_REPO": "devclef/control"}),
-            mock.patch.object(d, "GitHub", lambda token, repo=None: object()),
+            mock.patch.object(d, "GitHub", github),
             mock.patch.object(d, "Crew", lambda ctx: FakeCrew()),
             mock.patch.object(d, "Tick", FakeTick),
             mock.patch.object(d, "activate", activate),
@@ -3696,6 +3713,25 @@ class TickBudget(unittest.TestCase):
         with mock.patch("builtins.print"):
             d.run(mock.Mock())
 
+    def test_tick_counters_are_shared_by_control_and_project_clients(self):
+        self.count_reads = {
+            "devclef/alpha": {"get_200": 2, "get_304": 1},
+            "devclef/beta": {"get_200": 1},
+            "devclef/gamma": {"get_304": 3},
+        }
+        self.run_tick()
+        self.assertEqual(self.state["tick"], {
+            "visited": 3, "enabled": 3, "elapsed": 0.0,
+            "get_200": 3, "get_304": 4,
+        })
+        # The control client and every project client report into one object,
+        # so the summary includes reads made before any project Tick.
+        self.assertEqual(len(self.github_clients), 4)
+        shared = self.github_clients[0].request_counts
+        self.assertIsNotNone(shared)
+        for client in self.github_clients:
+            self.assertIs(client.request_counts, shared)
+
     def test_budget_stops_before_the_next_project(self):
         self.durations = {"devclef/alpha": 6, "devclef/beta": 6}
         self.run_tick()
@@ -3706,7 +3742,8 @@ class TickBudget(unittest.TestCase):
                          ["devclef/alpha", "devclef/beta"])
         self.assertEqual(self.state["last_project"], "devclef/beta")
         self.assertEqual(self.state["tick"],
-                         {"visited": 2, "enabled": 3, "elapsed": 12.0})
+                         {"visited": 2, "enabled": 3, "elapsed": 12.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_project_already_inside_tick_run_is_allowed_to_finish(self):
         self.durations = {"devclef/alpha": 25}
@@ -3714,7 +3751,8 @@ class TickBudget(unittest.TestCase):
         self.assertEqual(self.tick_runs, ["devclef/alpha"])
         self.assertEqual(self.finished, ["devclef/alpha"])
         self.assertEqual(self.state["tick"],
-                         {"visited": 1, "enabled": 3, "elapsed": 25.0})
+                         {"visited": 1, "enabled": 3, "elapsed": 25.0,
+                          "get_200": 0, "get_304": 0})
         # Gamma was never started: the budget was spent while alpha ran.
         self.assertNotIn("devclef/gamma", self.activated)
 
@@ -3750,7 +3788,8 @@ class TickBudget(unittest.TestCase):
         # The completed tick merges into the existing state instead of replacing it.
         self.assertEqual(self.state["down_until"], "2026-01-05T13:00:00Z")
         self.assertEqual(self.state["tick"],
-                         {"visited": 3, "enabled": 3, "elapsed": 0.0})
+                         {"visited": 3, "enabled": 3, "elapsed": 0.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_stand_down_and_tick_summary_share_the_state_file(self):
         self.stand_down_repos = {"devclef/alpha"}
@@ -3759,12 +3798,15 @@ class TickBudget(unittest.TestCase):
         self.assertTrue(self.state["down_until"].startswith("2026-01-05T13:00:00Z"))
         self.assertEqual(self.state["last_project"], "devclef/gamma")
         self.assertEqual(self.state["tick"],
-                         {"visited": 3, "enabled": 3, "elapsed": 2.0})
+                         {"visited": 3, "enabled": 3, "elapsed": 2.0,
+                          "get_200": 0, "get_304": 0})
 
     def test_heartbeat_renders_counts_and_duration(self):
-        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5}
+        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5,
+                   "get_200": 7, "get_304": 4}
         body = d.heartbeat_body("local", self.now, None, summary)
         self.assertIn("visited 2 of 3 projects in 12.5s", body)
+        self.assertIn("GitHub reads: 7 GET 200, 4 GET 304.", body)
         health = d.parse_health([{"body": body, "_trusted": True, "id": 7}])
         self.assertEqual(health["local"]["tick"], summary)
 
@@ -4310,3 +4352,473 @@ class AutoApproveRunFlow(unittest.TestCase):
             self.assertEqual(len(gh.comments(5)), 3)
             self.assertEqual(len(self.marks(gh, 5, "auto-approve-refused")), 1)
             self.assertEqual(len(self.marks(gh, 5, "paused-input")), 1)
+
+
+class ETagCacheTests(unittest.TestCase):
+    """The conditional-response cache is local, bounded and best-effort."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.now = [1_000_000.0]
+        self.cache = d.ETagCache(self.tmp, clock=lambda: self.now[0])
+        self.method = "GET"
+        self.url = "https://api.github.com/repos/acme/widgets/issues?state=open"
+        self.accept = "application/vnd.github+json"
+
+    def put(self, etag='W/"v1"', body=b'{"ok": true}', **kwargs):
+        return self.cache.put(self.method, self.url, self.accept, etag, body, **kwargs)
+
+    def test_round_trip_returns_etag_and_exact_body_bytes(self):
+        body = b'{"text": "caf\xc3\xa9", "binary": "\x00\xff"}'
+        key = self.put(body=body)
+        entry = self.cache.get(self.method, self.url, self.accept)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["etag"], 'W/"v1"')
+        self.assertEqual(entry["body"], body)
+        self.assertEqual(entry["last_used"], self.now[0])
+        self.assertEqual(self.cache.get(key)["etag"], 'W/"v1"')
+        self.assertTrue(self.cache.path_for(key).is_file())
+        self.assertEqual(self.cache.path_for(key).parent, self.tmp)
+
+    def test_key_separates_method_url_and_accept(self):
+        keys = {
+            self.cache.key(self.method, self.url, self.accept),
+            self.cache.key("POST", self.url, self.accept),
+            self.cache.key(self.method, self.url + "&page=2", self.accept),
+            self.cache.key(self.method, self.url, "application/vnd.github.raw"),
+        }
+        self.assertEqual(len(keys), 4)
+        self.assertTrue(all(len(key) == 64 for key in keys))
+
+    def test_atomic_replacement_leaves_only_the_new_complete_entry(self):
+        from unittest import mock
+        real_replace = d.os.replace
+        calls = []
+
+        def checked_replace(src, dst):
+            src, dst = Path(src), Path(dst)
+            self.assertEqual(src.parent, self.tmp)
+            self.assertEqual(dst.parent, self.tmp)
+            self.assertTrue(src.exists())
+            self.assertNotEqual(src.name, dst.name)
+            calls.append((src.name, dst.name))
+            return real_replace(src, dst)
+
+        with mock.patch.object(d.os, "replace", checked_replace):
+            key = self.put(body=b"old")
+            self.put(body=b"new")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({dst for _, dst in calls}, {key})
+        self.assertEqual(self.cache.get(key)["body"], b"new")
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [key])
+
+    def test_missing_unreadable_and_corrupt_entries_are_misses(self):
+        from unittest import mock
+        self.assertIsNone(self.cache.get("missing"))
+        key = self.put()
+        path = self.cache.path_for(key)
+        path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        path.write_text(json.dumps({"etag": "x", "body": "!!!!", "last_used": 1}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        path.write_text(json.dumps({"etag": "x", "body": "eA==", "last_used": True}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        with mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
+            self.assertIsNone(self.cache.get(key))
+
+    def test_huge_last_used_is_a_miss_and_prunable(self):
+        key = self.put()
+        path = self.cache.path_for(key)
+        path.write_text(json.dumps({"etag": "x", "body": "eA==", "last_used": 10 ** 1000}),
+                        encoding="utf-8")
+        self.assertIsNone(self.cache.get(key))
+        self.assertEqual(self.cache.prune(), 1)
+        self.assertFalse(path.exists())
+
+    def test_cache_files_do_not_hold_the_token(self):
+        token = "fake-token-that-must-never-be-written"
+        url = self.url + "&fake_credential=" + token
+        self.cache.put(self.method, url, self.accept, 'W/"secret-etag"',
+                       b'{"private": "response"}')
+        for path in self.tmp.rglob("*"):
+            self.assertNotIn(token, path.name)
+            self.assertNotIn(token.encode(), path.read_bytes())
+
+    def test_prunes_entries_unused_for_24_hours(self):
+        old = self.cache.put(self.method, self.url + "&old", self.accept,
+                             'W/"old"', b"old")
+        self.now[0] += d.ETAG_MAX_AGE - 1
+        fresh = self.cache.put(self.method, self.url + "&fresh", self.accept,
+                               'W/"fresh"', b"fresh")
+        self.now[0] += 1
+        self.assertEqual(self.cache.prune(), 1)
+        self.assertFalse(self.cache.path_for(old).exists())
+        self.assertTrue(self.cache.path_for(fresh).exists())
+
+    def test_prune_enforces_size_cap_oldest_first(self):
+        first = self.cache.put(self.method, self.url + "&one", self.accept,
+                               'W/"1"', b"a" * 100)
+        self.now[0] += 1
+        second = self.cache.put(self.method, self.url + "&two", self.accept,
+                                'W/"2"', b"b" * 100)
+        self.now[0] += 1
+        third = self.cache.put(self.method, self.url + "&three", self.accept,
+                               'W/"3"', b"c" * 100)
+        sizes = [self.cache.path_for(key).stat().st_size for key in (first, second, third)]
+        self.cache.max_bytes = max(sizes)
+        removed = self.cache.prune()
+        self.assertGreaterEqual(removed, 2)
+        self.assertFalse(self.cache.path_for(first).exists())
+        self.assertFalse(self.cache.path_for(second).exists())
+        self.assertTrue(self.cache.path_for(third).exists())
+
+    def test_expired_entry_is_a_miss_on_get(self):
+        key = self.put()
+        self.now[0] += d.ETAG_MAX_AGE
+        self.assertIsNone(self.cache.get(key))
+        self.assertFalse(self.cache.path_for(key).exists())
+
+    def test_default_cache_directory_is_under_base(self):
+        from unittest import mock
+        with mock.patch.object(d, "BASE", self.tmp / "state"):
+            self.assertEqual(d.etag_cache_path(), self.tmp / "state" / "etags")
+            cache = d.ETagCache()
+            self.assertEqual(cache.directory, self.tmp / "state" / "etags")
+
+
+class ConditionalGitHub(unittest.TestCase):
+    """GitHub._send makes reads conditional: a cached ETag is sent as
+    If-None-Match, a 304 replays the stored body, and a 200 replaces it."""
+
+    JSON = "application/vnd.github+json"
+    RAW = "application/vnd.github.raw"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.now = [1_000_000.0]
+        self.cache = d.ETagCache(self.tmp, clock=lambda: self.now[0])
+        self.gh = d.GitHub("tok", "o/r", cache=self.cache)
+
+    class Resp:
+        def __init__(self, body, etag=None):
+            self.body = body
+            self.headers = {}
+            if etag is not None:
+                self.headers["ETag"] = etag
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    @staticmethod
+    def not_modified(req):
+        import io
+        import urllib.error
+        return urllib.error.HTTPError(req.full_url, 304, "Not Modified", {}, io.BytesIO(b""))
+
+    def test_second_get_sends_if_none_match_and_304_returns_cached_body(self):
+        from unittest import mock
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            if len(calls) == 1:
+                return self.Resp(b'{"value": 1}', 'W/"v1"')
+            raise self.not_modified(req)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            first = self.gh.call("GET", "/repos/o/r/issues?state=open")
+            second = self.gh.call("GET", "/repos/o/r/issues?state=open")
+
+        self.assertEqual(first, {"value": 1})
+        self.assertEqual(second, {"value": 1})
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0].get_header("If-none-match"))
+        self.assertEqual(calls[1].get_header("If-none-match"), 'W/"v1"')
+        entry = self.cache.get("GET", "https://api.github.com/repos/o/r/issues?state=open",
+                               self.JSON)
+        self.assertEqual(entry["etag"], 'W/"v1"')
+        self.assertEqual(entry["body"], b'{"value": 1}')
+
+    def test_200_with_a_new_etag_replaces_the_entry(self):
+        from unittest import mock
+        calls = []
+        responses = [self.Resp(b'{"version": 1}', 'W/"one"'),
+                     self.Resp(b'{"version": 2}', 'W/"two"')]
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            if responses:
+                return responses.pop(0)
+            raise self.not_modified(req)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/pulls/1"), {"version": 1})
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/pulls/1"), {"version": 2})
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/pulls/1"), {"version": 2})
+
+        self.assertEqual([r.get_header("If-none-match") for r in calls],
+                         [None, 'W/"one"', 'W/"two"'])
+        entry = self.cache.get("GET", "https://api.github.com/repos/o/r/pulls/1", self.JSON)
+        self.assertEqual(entry["etag"], 'W/"two"')
+        self.assertEqual(entry["body"], b'{"version": 2}')
+
+    def test_entries_are_specific_to_the_accept_header(self):
+        from unittest import mock
+        calls = []
+
+        def fake(req, timeout=30):
+            accept = req.get_header("Accept")
+            calls.append((accept, req.get_header("If-none-match")))
+            is_raw = accept == self.RAW
+            if req.get_header("If-none-match"):
+                raise self.not_modified(req)
+            return self.Resp(b"raw bytes" if is_raw else b'{"kind": "json"}',
+                             'W/"raw"' if is_raw else 'W/"json"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/contents/x"), {"kind": "json"})
+            self.assertEqual(self.gh.raw("/repos/o/r/contents/x"), b"raw bytes")
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/contents/x"), {"kind": "json"})
+            self.assertEqual(self.gh.raw("/repos/o/r/contents/x"), b"raw bytes")
+
+        self.assertEqual(calls, [
+            (self.JSON, None),
+            (self.RAW, None),
+            (self.JSON, 'W/"json"'),
+            (self.RAW, 'W/"raw"'),
+        ])
+
+    def test_entries_are_specific_to_the_url(self):
+        from unittest import mock
+        calls = []
+        urls = ["/repos/o/r/issues?state=open", "/repos/o/r/issues?state=closed"]
+
+        def fake(req, timeout=30):
+            name = "open" if req.full_url.endswith("state=open") else "closed"
+            calls.append((req.full_url, req.get_header("If-none-match")))
+            if req.get_header("If-none-match"):
+                raise self.not_modified(req)
+            return self.Resp(json.dumps({"state": name}).encode(), f'W/"{name}"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(self.gh.call("GET", urls[0]), {"state": "open"})
+            self.assertEqual(self.gh.call("GET", urls[1]), {"state": "closed"})
+            self.assertEqual(self.gh.call("GET", urls[0]), {"state": "open"})
+            self.assertEqual(self.gh.call("GET", urls[1]), {"state": "closed"})
+
+        self.assertEqual(calls, [
+            ("https://api.github.com" + urls[0], None),
+            ("https://api.github.com" + urls[1], None),
+            ("https://api.github.com" + urls[0], 'W/"open"'),
+            ("https://api.github.com" + urls[1], 'W/"closed"'),
+        ])
+
+    def test_corrupt_entry_falls_back_to_a_plain_get(self):
+        from unittest import mock
+        url = "https://api.github.com/repos/o/r/issues?state=open"
+        key = self.cache.put("GET", url, self.JSON, 'W/"old"', b'{"old": true}')
+        self.cache.path_for(key).write_text("{not json", encoding="utf-8")
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            return self.Resp(b'{"fresh": true}', 'W/"new"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/issues?state=open"),
+                             {"fresh": True})
+
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0].get_header("If-none-match"))
+        entry = self.cache.get("GET", url, self.JSON)
+        self.assertEqual(entry["etag"], 'W/"new"')
+        self.assertEqual(entry["body"], b'{"fresh": true}')
+
+    def test_200_without_an_etag_drops_the_stale_entry(self):
+        from unittest import mock
+        calls = []
+        responses = [self.Resp(b'{"v": 1}', 'W/"one"'), self.Resp(b'{"v": 2}'),
+                     self.Resp(b'{"v": 3}')]
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            return responses.pop(0)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.gh.call("GET", "/repos/o/r/pulls/2")
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/pulls/2"), {"v": 2})
+            self.assertEqual(self.gh.call("GET", "/repos/o/r/pulls/2"), {"v": 3})
+
+        self.assertEqual([r.get_header("If-none-match") for r in calls],
+                         [None, 'W/"one"', None])
+        self.assertIsNone(self.cache.get(
+            "GET", "https://api.github.com/repos/o/r/pulls/2", self.JSON))
+
+    def test_raw_reads_use_the_conditional_path(self):
+        from unittest import mock
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            if len(calls) == 1:
+                return self.Resp(b"\x00raw\xff", 'W/"raw"')
+            raise self.not_modified(req)
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            first = self.gh.raw("/repos/o/r/contents/file.bin")
+            second = self.gh.raw("/repos/o/r/contents/file.bin")
+
+        self.assertEqual(first, b"\x00raw\xff")
+        self.assertEqual(second, b"\x00raw\xff")
+        self.assertEqual([r.get_header("If-none-match") for r in calls],
+                         [None, 'W/"raw"'])
+        self.assertTrue(all(r.get_header("Accept") == self.RAW for r in calls))
+
+    def test_every_paginated_list_page_is_cached(self):
+        from unittest import mock
+        import urllib.parse
+        pages = {1: [{"n": n} for n in range(100)], 2: [{"n": 100}]}
+        calls = []
+
+        def fake(req, timeout=30):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+            page = int(query["page"][0])
+            calls.append((page, req.get_header("If-none-match")))
+            if req.get_header("If-none-match"):
+                raise self.not_modified(req)
+            return self.Resp(json.dumps(pages[page]).encode(), f'W/"page-{page}"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            first = self.gh.list("/repos/o/r/issues?state=open")
+            second = self.gh.list("/repos/o/r/issues?state=open")
+
+        self.assertEqual(len(first), 101)
+        self.assertEqual(second, first)
+        self.assertEqual(calls, [
+            (1, None),
+            (2, None),
+            (1, 'W/"page-1"'),
+            (2, 'W/"page-2"'),
+        ])
+    def test_writes_bypass_cache_and_invalidate_the_repository(self):
+        from unittest import mock
+        for method in ("POST", "PATCH", "PUT", "DELETE"):
+            with self.subTest(method=method):
+                # Every one of these reads must go stale after the write, not
+                # only the issue path: the collection reads changed too.
+                paths = [f"/repos/o/r/issues/1?case={method}",
+                         f"/repos/o/r/issues?state=open&case={method}",
+                         f"/repos/o/r/pulls/2?case={method}",
+                         f"/repos/o/r/pulls?state=open&case={method}"]
+                for path in paths:
+                    self.cache.put("GET", "https://api.github.com" + path,
+                                   self.JSON, 'W/"get"', b'{"old": true}')
+                other = f"https://api.github.com/repos/other/repo/issues?case={method}"
+                self.cache.put("GET", other, self.JSON, 'W/"other"', b'{}')
+                target = "https://api.github.com" + paths[0]
+                # A same-method entry proves the write neither sends its ETag
+                # nor overwrites it with the write response.
+                self.cache.put(method, target, self.JSON, 'W/"write"', b'{"old": true}')
+                calls = []
+
+                def fake(req, timeout=30):
+                    calls.append(req)
+                    return self.Resp(b'{"ok": true}', 'W/"write-response"')
+
+                with mock.patch.object(d.urllib.request, "urlopen", fake):
+                    self.gh.call(method, paths[0], {"x": 1} if method != "DELETE" else None)
+
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(calls[0].get_header("If-none-match"))
+                for path in paths:
+                    self.assertIsNone(self.cache.get(
+                        "GET", "https://api.github.com" + path, self.JSON))
+                self.assertEqual(self.cache.get(method, target, self.JSON)["etag"],
+                                 'W/"write"')
+                self.assertIsNotNone(self.cache.get("GET", other, self.JSON))
+
+    def test_get_counts_are_shared_across_github_clients(self):
+        from unittest import mock
+        shared = {}
+        first = d.GitHub("tok", "o/r", cache=self.cache, counts=shared)
+        second = d.GitHub("tok", "o/r", cache=self.cache, request_counts=shared)
+        self.assertIs(first.request_counts, shared)
+        self.assertIs(second.stats, shared)
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req)
+            if len(calls) == 2:
+                raise self.not_modified(req)
+            return self.Resp(b'{"value": 1}', 'W/"v1"')
+
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(first.call("GET", "/repos/o/r/issues/1"), {"value": 1})
+            self.assertEqual(second.call("GET", "/repos/o/r/issues/1"), {"value": 1})
+            self.assertEqual(first.call("GET", "/repos/o/r/pulls/1"), {"value": 1})
+
+        self.assertEqual(shared, {"get_200": 2, "get_304": 1})
+
+    def test_cross_tick_reads_use_disk_cache_and_a_write_forces_fresh_data(self):
+        from unittest import mock
+        read_path = "/repos/o/r/issues/1"
+        write_path = "/repos/o/r/issues/1/comments"
+        server = {"body": b'{"version": 1}', "etag": 'W/"v1"', "calls": []}
+
+        def fake(req, timeout=30):
+            method = req.get_method()
+            server["calls"].append(
+                (method, req.full_url, req.get_header("If-none-match")))
+            if method == "GET":
+                if req.get_header("If-none-match") == server["etag"]:
+                    raise self.not_modified(req)
+                return self.Resp(server["body"], server["etag"])
+            self.assertEqual(method, "POST")
+            self.assertEqual(json.loads(req.data.decode()), {"body": "changed"})
+            server.update(body=b'{"version": 2}', etag='W/"v2"')
+            return self.Resp(b'{"ok": true}', 'W/"write-response"')
+
+        def tick():
+            # A tick is a fresh dispatcher process: only the files in the
+            # temporary cache directory carry over to the next one.
+            cache = d.ETagCache(self.tmp, clock=lambda: self.now[0])
+            counts = d.new_request_counts()
+            return d.GitHub("tok", "o/r", cache=cache, counts=counts), counts
+
+        first, first_counts = tick()
+        with mock.patch.object(d.urllib.request, "urlopen", fake):
+            self.assertEqual(first.call("GET", read_path), {"version": 1})
+
+            second, second_counts = tick()
+            self.assertEqual(second.call("GET", read_path), {"version": 1})
+            second.call("POST", write_path, {"body": "changed"})
+
+            third, third_counts = tick()
+            self.assertEqual(third.call("GET", read_path), {"version": 2})
+
+        self.assertEqual(first_counts, {"get_200": 1, "get_304": 0})
+        self.assertEqual(second_counts, {"get_200": 0, "get_304": 1})
+        self.assertEqual(third_counts, {"get_200": 1, "get_304": 0})
+        self.assertEqual(
+            {key: first_counts[key] + second_counts[key] + third_counts[key]
+             for key in first_counts},
+            {"get_200": 2, "get_304": 1},
+        )
+        self.assertEqual(server["calls"], [
+            ("GET", "https://api.github.com" + read_path, None),
+            ("GET", "https://api.github.com" + read_path, 'W/"v1"'),
+            ("POST", "https://api.github.com" + write_path, None),
+            # The write invalidated the repository's cached GETs, so this
+            # tick fetches the changed body instead of replaying version 1.
+            ("GET", "https://api.github.com" + read_path, None),
+        ])

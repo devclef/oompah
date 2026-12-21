@@ -2195,17 +2195,121 @@ class Tick:
     # Task Runner runs as of this tick's start, set by run() before any start step.
     runs: dict[str, dict] = field(default_factory=dict)
     me: str = LEGACY_CREW  # this Crew's harness name
+    repo: str = ""  # the project this Tick works; set by run(), else the active one
     cfg: dict = field(default_factory=dict)  # routing.json
     health: dict = field(default_factory=dict)  # heartbeats; empty when unknown
     standing_down: bool = False  # this harness is out of credits: start no runs
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     issue_map: dict[int, dict] = field(default_factory=dict)
+    # Lazy GitHub list snapshots for this Tick's project: {"issues:open": [...], ...}.
+    # One Tick is one project; the key keeps that true if one is ever reused.
+    snapshots: dict[str, dict[str, list[dict]]] = field(default_factory=dict)
+    # Labels by item number, built from the snapshots. The source object is kept so
+    # a caller's freshly built item with the same number never gets stale labels.
+    label_map: dict[int, set[str]] = field(default_factory=dict)
+    _label_sources: dict[int, dict] = field(default_factory=dict)
     # Shared by every project's Tick in one dispatcher tick: {"total": live Crew runs}.
     # Set from Task Runner's run list once, then raised by each start, so a later
     # project sees a slot taken earlier in the same tick.
     crew_total: dict = field(default_factory=dict)
     pulls: dict[int, dict] = field(default_factory=dict)  # open PRs by number, set by run()
+
+    def _snapshot_project(self) -> str:
+        return self.repo or REPO
+
+    def _project_snapshots(self) -> dict[str, list[dict]]:
+        return self.snapshots.setdefault(self._snapshot_project(), {})
+
+    def _remember_labels(self, item: dict) -> None:
+        n = item.get("number")
+        if not isinstance(n, int):
+            return
+        labels = label_names(item)
+        # A full PR list item can omit labels the issue list gave it; a non-empty
+        # snapshot view fills that gap without replacing a real label set.
+        if n not in self.label_map or (not self.label_map[n] and labels):
+            self.label_map[n] = labels
+            self._label_sources[n] = item
+
+    def labels_for(self, item: dict | None) -> set[str]:
+        """`item`'s labels, using the snapshot's label map for snapshot objects.
+
+        A phase may be handed an item it built itself, or a fresh view of one after
+        a label write. That view keeps its own labels instead of reusing a map entry
+        for another object with the same number. A full PR with no `labels` key uses
+        the labels the issue snapshot gave the same PR.
+        """
+        if not item:
+            return set()
+        n = item.get("number")
+        if not isinstance(n, int):
+            return label_names(item)
+        if self._label_sources.get(n) is item:
+            return set(self.label_map[n])
+        if n not in self.label_map:
+            self._remember_labels(item)
+            return set(self.label_map[n])
+        if "labels" not in item:
+            return set(self.label_map[n])
+        return label_names(item)
+
+    def _index_issue_snapshot(self, items: list[dict]) -> None:
+        for item in items:
+            n = item.get("number")
+            if not isinstance(n, int):
+                continue
+            if "pull_request" not in item:
+                self.issue_map.setdefault(n, item)
+            self._remember_labels(item)
+
+    def issue_snapshot(self, state: str = "open") -> list[dict]:
+        """The project's issue list for `state`, fetched at most once per Tick.
+
+        Issues and pull requests share this endpoint; the caller separates them.
+        The lazy closed read lets claim() reuse the same snapshot without making
+        every tick fetch a state it may not need.
+        """
+        snapshots = self._project_snapshots()
+        key = f"issues:{state}"
+        if key not in snapshots:
+            snapshots[key] = self.gh.issues(state)
+            self._index_issue_snapshot(snapshots[key])
+        else:
+            # The map may have been rebuilt for a later run of this Tick.
+            self._index_issue_snapshot(snapshots[key])
+        return snapshots[key]
+
+    def open_pull_snapshot(self) -> list[dict]:
+        """The project's open pull-request list, fetched at most once per Tick."""
+        snapshots = self._project_snapshots()
+        key = "pulls:open"
+        if key not in snapshots:
+            snapshots[key] = self.gh.open_pulls()
+            for pr in snapshots[key]:
+                n = pr.get("number")
+                if isinstance(n, int):
+                    self.pulls[n] = pr
+                    self._remember_labels(pr)
+        return snapshots[key]
+
+    def issue(self, n: int) -> dict:
+        """Issue `n`: from a snapshot already read, else one GET (cached)."""
+        if n not in self.issue_map:
+            snapshots = self.snapshots.get(self._snapshot_project(), {})
+            for key in ("issues:open", "issues:closed"):
+                for item in snapshots.get(key, ()):
+                    if item.get("number") == n and "pull_request" not in item:
+                        self.issue_map[n] = item
+                        break
+                if n in self.issue_map:
+                    break
+        if n not in self.issue_map:
+            try:
+                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
+            except RuntimeError:
+                self.issue_map[n] = {}
+        return self.issue_map[n]
 
     def pull(self, n: int) -> dict:
         """The full pull request `n`: from this tick's open list, else one GET (cached)."""
@@ -2219,18 +2323,13 @@ class Tick:
         if n is None:
             return None
         full = pr if "head" in pr else self.pull(pr["number"])
-        if n not in self.issue_map:
-            try:
-                self.issue_map[n] = self.gh.call("GET", self.gh.r(f"/issues/{n}")) or {}
-            except RuntimeError:
-                self.issue_map[n] = {}
-        return own_ticket_pr(full, self.gh.login(), REPO, self.issue_map.get(n) or None)
+        return own_ticket_pr(full, self.gh.login(), REPO, self.issue(n) or None)
 
     # Routing ─ who handles what
     def policy(self, issue: dict | None, pr: dict | None = None) -> dict:
         """The policy for a ticket. Labels on the issue decide; a PR adds its own
         (it carries the agent:<role> label, so it works when the issue is not at hand)."""
-        labels = (label_names(issue) if issue else set()) | (label_names(pr) if pr else set())
+        labels = self.labels_for(issue) | self.labels_for(pr)
         role = issue_role(issue) if issue else None
         if role is None and pr is not None:
             role = issue_role(pr)
@@ -2319,7 +2418,7 @@ class Tick:
 
     def block_pr(self, pr: dict, reason: str) -> None:
         """Block a PR and, when the dispatcher opened it for an issue, that issue."""
-        self.block(pr["number"], reason, label_names(pr))
+        self.block(pr["number"], reason, self.labels_for(pr))
         issue_n = self.own_ticket_issue(pr)
         if issue_n is not None:
             self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
@@ -2338,11 +2437,14 @@ class Tick:
         self.crew_total.setdefault("total", live_runs(runs))
         # The limits count only this project's runs; finishing looks runs up by id.
         self.runs = project_runs(runs, HOME)
-        open_items = self.gh.issues("open")
+        open_items = self.issue_snapshot("open")
         issues = [i for i in open_items if "pull_request" not in i]
         prs = [i for i in open_items if "pull_request" in i]
+        # Both maps come from this Tick's snapshots, so every phase below sees the
+        # same issues, PRs and labels. The pull-request list supplies full PR data
+        # (head, state, mergeability) for the item-level reads below.
         self.issue_map = {i["number"]: i for i in issues}
-        self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
+        self.pulls = {p["number"]: p for p in self.open_pull_snapshot()}
         self.recover(issues, prs)
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
@@ -2380,7 +2482,7 @@ class Tick:
         if live_runs(self.runs):
             return
         for issue in issues:
-            if "pull_request" in issue or L_PROGRESS not in label_names(issue):
+            if "pull_request" in issue or L_PROGRESS not in self.labels_for(issue):
                 continue
             policy = self.policy(issue)
             if not self.takes(policy["harness"], policy):
@@ -2397,7 +2499,7 @@ class Tick:
                 self.say(f"#{n}: recovered a ticket with no run marker")
             self.gh.set_status(n, L_READY, L_PROGRESS)
         for pr in prs:
-            if L_QA_RUNNING not in label_names(pr):
+            if L_QA_RUNNING not in self.labels_for(pr):
                 continue
             if self.own_ticket_issue(pr) is None:
                 continue
@@ -2423,7 +2525,7 @@ class Tick:
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
         for issue in issues:
-            if L_PROGRESS not in label_names(issue):
+            if L_PROGRESS not in self.labels_for(issue):
                 continue
             marker = latest_marker(self.gh.comments(issue["number"]), "dev")
             if not marker:
@@ -2486,7 +2588,7 @@ class Tick:
                             f"`{marker['task_id']}`\n\nOpened by the {NAME} dispatcher.",
                 })
                 labels = [L_NEEDS_QA, f"agent:{role}"] + [
-                    l for l in label_names(issue) if l.startswith("spec:")]
+                    l for l in self.labels_for(issue) if l.startswith("spec:")]
                 self.gh.add_labels(pr["number"], *labels)
             else:
                 self.gh.set_status(pr["number"], L_NEEDS_QA, L_CHANGES, L_QA_PASSED)
@@ -2605,7 +2707,7 @@ class Tick:
     def _no_new_commits(self, task_id: str, pr: dict) -> bool:
         """True when the run's branch is still at the PR head, so the run added nothing.
         If git can't tell, return False: the normal path pushes and QA decides."""
-        head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["sha"]
+        head = self.pull(pr["number"])["head"]["sha"]
         try:
             run_sha = git(DEV_CLONE, "rev-parse", f"kirocrew/task/{base_task_id(task_id)}", token=self.token)
         except RuntimeError:
@@ -2698,7 +2800,7 @@ class Tick:
     # 2 ─ QA runs finished → verdict
     def finish_qa_runs(self, prs: list[dict], runs: dict) -> None:
         for pr in prs:
-            if L_QA_RUNNING not in label_names(pr):
+            if L_QA_RUNNING not in self.labels_for(pr):
                 continue
             marker = latest_marker(self.gh.comments(pr["number"]), "qa")
             if not marker:
@@ -2719,7 +2821,7 @@ class Tick:
                                   "A human needs to look at it in the Crew dashboard.")
                 self.say(f"PR #{n}: blocked, QA resumed as another agent")
                 continue
-            head = self.gh.call("GET", self.gh.r(f"/pulls/{n}"))["head"]["sha"]
+            head = self.pull(n)["head"]["sha"]
             if head != marker.get("sha"):
                 # The PR changed while QA was reviewing; that verdict is stale.
                 self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
@@ -2757,7 +2859,7 @@ class Tick:
     # 3 ─ merge
     def merge_ready(self, prs: list[dict]) -> None:
         for pr in prs:
-            if L_QA_PASSED not in label_names(pr):
+            if L_QA_PASSED not in self.labels_for(pr):
                 continue
             policy = self.pr_policy(pr)
             if not self.takes(self.approver(policy), policy):
@@ -2771,7 +2873,7 @@ class Tick:
                                   "Needs a human.")
 
     def _merge_one(self, pr: dict, policy: dict | None = None) -> None:
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
+        full = self.pull(pr["number"])
         if full.get("state") == "closed":
             return  # merged or closed since this tick listed it
         if full["head"]["ref"].startswith(("release/", "oompah/rollout-")):
@@ -2843,7 +2945,7 @@ class Tick:
         if not bot or bot.get("merge", "off") == "off":
             return
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if not mode_applies(bot["merge"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
                 continue
             policy = resolve_policy(self.cfg, REPO, None, labels)
@@ -2941,10 +3043,10 @@ class Tick:
             return False
         if self.at_limit(issues, prs):
             return False
-        if any(L_PROGRESS in label_names(p) and self._inflight_mine(p) for p in prs):
+        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p) for p in prs):
             return False  # one Dependabot fix run in flight per project per Crew (R10.3)
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if not mode_applies(bot["fix"], labels) or labels & {L_BLOCKED, L_PROGRESS}:
                 continue
             try:
@@ -2989,7 +3091,7 @@ class Tick:
         comments = self.gh.comments(n)
         if dependabot_empty_runs(comments, sha) >= 2:
             return False  # two runs made no commits on this SHA; already asked
-        labels = label_names(pr)
+        labels = self.labels_for(pr)
         policy = resolve_policy(self.cfg, REPO, role, labels)
         harness, tier, used_up = fix_route(policy, dependabot_fix_attempts_by(comments))
         if not self.takes(harness, policy):
@@ -3046,7 +3148,7 @@ class Tick:
         Crew's run is left to that Crew (R11.3), with one `stranded` note when its
         heartbeat is stale (R11.4)."""
         for pr in sorted(prs, key=lambda p: p["number"]):
-            labels = label_names(pr)
+            labels = self.labels_for(pr)
             if L_PROGRESS not in labels:
                 continue
             n = pr["number"]
@@ -3116,7 +3218,7 @@ class Tick:
             if dependabot_empty_runs(self.gh.comments(n), sha) >= 2:
                 self.ask_dependabot(pr, sha, "empty", "Two fix runs on this commit made no commits.")
             return
-        fresh = self.gh.call("GET", self.gh.r(f"/pulls/{n}")) or {}
+        fresh = self.pull(n)
         ref = str((fresh.get("head") or {}).get("ref") or "")
         bot = dependabot_settings(self.cfg, REPO) or DEPENDABOT_DEFAULT
         if (not ref or ref == "main" or ref.startswith("agent/")
@@ -3146,7 +3248,7 @@ class Tick:
         here, as in auto-merge mode, in case GitHub's own auto-close did not fire."""
         open_closers = {self.own_ticket_issue(p) for p in prs} - {None}
         waiting = {i["number"] for i in issues
-                   if L_REVIEW in label_names(i) and i["number"] not in open_closers}
+                   if L_REVIEW in self.labels_for(i) and i["number"] not in open_closers}
         if not waiting:
             return
         try:
@@ -3170,7 +3272,7 @@ class Tick:
         if rel is None:
             return
         queue = []
-        for issue in sorted((i for i in issues if L_RELEASE in label_names(i)),
+        for issue in sorted((i for i in issues if L_RELEASE in self.labels_for(i)),
                             key=lambda i: i["number"]):
             policy = self.policy(issue)
             if not self.takes(policy["harness"], policy):
@@ -3189,7 +3291,7 @@ class Tick:
         if not queue:
             return
         first, later = queue[0], queue[1:]
-        if L_BLOCKED not in label_names(first):
+        if L_BLOCKED not in self.labels_for(first):
             try:
                 self._release_one(first, rel, prs)
             except RuntimeError as exc:
@@ -3208,7 +3310,7 @@ class Tick:
         n = issue["number"]
         if not self.transient(f"#{n}: release", exc):
             self.block(n, f"The dispatcher could not work this release: {http_reason(exc)}. Needs a human.",
-                       label_names(issue))
+                       self.labels_for(issue))
 
     def _release_one(self, issue: dict, rel: dict, prs: list[dict]) -> None:
         """Work the oldest release request. Before the `release` marker exists, plan
@@ -3223,7 +3325,7 @@ class Tick:
         if planned:
             self._watch_bump_pr(issue, planned[-1], rel)
             return None
-        names = label_names(issue)
+        names = self.labels_for(issue)
         main_sha = self.gh.call("GET", self.gh.r("/git/ref/heads/main"))["object"]["sha"]
         path = urllib.parse.quote(rel["version_file"])
         text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={main_sha}")).decode()
@@ -3247,10 +3349,10 @@ class Tick:
         checks, no block. Pending waits. The per-sha markers stop a second notice.
         Closed unmerged blocks the request (R3.6); release() then skips it."""
         n, pr = issue["number"], marker["pr"]
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr}"))
+        full = self.pull(pr)
         if full.get("state") != "open":
             if not full.get("merged"):
-                self.block(n, f"Bump PR #{pr} was closed without merging.", label_names(issue))
+                self.block(n, f"Bump PR #{pr} was closed without merging.", self.labels_for(issue))
             elif full.get("merge_commit_sha"):
                 self._tag_release(issue, marker, rel, full["merge_commit_sha"])
             return
@@ -3305,7 +3407,7 @@ class Tick:
             return
         if found is not None:
             self.block(n, f"Tag {tag} exists on {found[:7]}, not on the merge commit {sha7}. "
-                          "The dispatcher never moves a tag.", label_names(issue))
+                          "The dispatcher never moves a tag.", self.labels_for(issue))
             return
         if rel.get("auto_after_merge") is not True:
             if marker_comments(self.gh.comments(n), "release-push", merge_sha):
@@ -3322,14 +3424,14 @@ class Tick:
         if state == "pending":
             return
         if state == "failure":
-            self.block(n, f"Checks failed on {sha7}; no tag.", label_names(issue))
+            self.block(n, f"Checks failed on {sha7}; no tag.", self.labels_for(issue))
             return
         path = urllib.parse.quote(rel["version_file"])
         text = self.gh.raw(self.gh.r(f"/contents/{path}?ref={merge_sha}")).decode()
         version = read_version(text, rel["version_pattern"])[0]
         if version != marker.get("version"):
             self.block(n, f"The version file on {sha7} holds {version or 'no version'}, "
-                          f"not {marker.get('version')}; no tag.", label_names(issue))
+                          f"not {marker.get('version')}; no tag.", self.labels_for(issue))
             return
         try:
             self.gh.call("POST", self.gh.r("/git/refs"), {"ref": f"refs/tags/{tag}", "sha": merge_sha})
@@ -3376,7 +3478,7 @@ class Tick:
                 sections.append(f"Job `{job['name']}`, failing step: {failed_steps(job)}\n{log}")
             logs = "\n\n".join(sections) or "(no failed job was found for this run)"
             self.block(n, f"Release workflow failed again on {tag} after one re-run. "
-                          f"The tag stays. Needs a human.\n\n{logs}", label_names(issue))
+                          f"The tag stays. Needs a human.\n\n{logs}", self.labels_for(issue))
             return
         release = self.gh.release_by_tag(tag)
         if release is None:
@@ -3397,7 +3499,7 @@ class Tick:
         (R6.6): before any SHA or write work, a trusted marker only closes the
         request, and an existing branch or PR gets the marker and the close but
         no new ref, file or PR."""
-        n, names, tag = issue["number"], label_names(issue), release["tag_name"]
+        n, names, tag = issue["number"], self.labels_for(issue), release["tag_name"]
         if all_markers(self.gh.comments(n), "release-rollout"):
             self._close_request(issue)
             return
@@ -3452,7 +3554,7 @@ class Tick:
         """Drop status:in-progress if present and close the request as completed
         unless it is already closed. Posts nothing."""
         n = issue["number"]
-        if L_PROGRESS in label_names(issue):
+        if L_PROGRESS in self.labels_for(issue):
             self.gh.remove_label(n, L_PROGRESS)
         if issue.get("state") != "closed":
             self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
@@ -3474,7 +3576,7 @@ class Tick:
                       version: str, tag: str) -> None:
         """Branch, bump commit and PR for an accepted request (design R3). Each step
         looks first, so a tick that stopped halfway creates nothing twice."""
-        n, names = issue["number"], label_names(issue)
+        n, names = issue["number"], self.labels_for(issue)
         branch = f"release/{tag}"
         vfile, pattern = rel["version_file"], rel["version_pattern"]
         if self.gh.ref(f"heads/{branch}") is None:
@@ -3520,13 +3622,13 @@ class Tick:
         n = self.own_ticket_issue(pr)
         if n is None:
             return
-        issue = self.gh.call("GET", self.gh.r(f"/issues/{n}"))
+        issue = self.issue(n)
         if issue.get("state") != "closed":
             self.gh.call("PATCH", self.gh.r(f"/issues/{n}"),
                          {"state": "closed", "state_reason": "completed"})
             self.say(f"issue #{n}: closed after PR #{pr['number']} merged")
         for lbl in (L_REVIEW, L_PROGRESS):
-            if lbl in label_names(issue):
+            if lbl in self.labels_for(issue):
                 self.gh.remove_label(n, lbl)
 
     # 4 ─ start QA when CI is green; CI failure goes straight back to the agent
@@ -3534,12 +3636,12 @@ class Tick:
         """Start QA on one ready PR. Returns True when this tick should stop: a run started,
         or a start failed after the run may have begun. Only one QA run at a time, whatever
         the cap, because all QA runs share QA_CLONE."""
-        if any(L_QA_RUNNING in label_names(p) and self._inflight_mine(p) for p in prs):
+        if any(L_QA_RUNNING in self.labels_for(p) and self._inflight_mine(p) for p in prs):
             return False
         if self.at_limit(issues, prs):
             return False
         for pr in prs:
-            names = label_names(pr)
+            names = self.labels_for(pr)
             if L_NEEDS_QA not in names or L_QA_RUNNING in names:
                 continue
             policy = self.pr_policy(pr)
@@ -3594,7 +3696,7 @@ class Tick:
         issue_n = self.own_ticket_issue(pr)
         if issue_n is None:
             return False
-        full = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))
+        full = self.pull(pr["number"])
         sha = full["head"]["sha"]
         ci = self.gh.ci_state(sha)
         if ci == "pending":
@@ -3627,7 +3729,7 @@ class Tick:
                                            "crew": self.me, "skipped": True}))
             self.say(f"PR #{pr['number']}: approved without a review (policy)")
             return False
-        issue = self.gh.call("GET", self.gh.r(f"/issues/{issue_n}"))
+        issue = self.issue(issue_n)
         # A leftover verdict from an earlier run must not be read as this PR's.
         (QA_CLONE / ".qa" / "verdict.json").unlink(missing_ok=True)
         checkout_base(QA_CLONE, self.token, f"qa/pr-{pr['number']}", full["head"]["ref"])
@@ -3652,7 +3754,7 @@ class Tick:
         if self.at_limit(issues, prs):
             return False
         for pr in prs:
-            if L_CHANGES not in label_names(pr):
+            if L_CHANGES not in self.labels_for(pr):
                 continue
             issue_n = self.own_ticket_issue(pr)
             if issue_n is None:
@@ -3700,7 +3802,7 @@ class Tick:
         feedback = _MARKER_RE.sub("", (feedback_comment or {}).get("body") or "").strip()
         feedback_marker = latest_marker([feedback_comment], "feedback") if feedback_comment else None
         conflict = bool(feedback_marker and feedback_marker.get("source") == "conflict")
-        head = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}"))["head"]["ref"]
+        head = self.pull(pr["number"])["head"]["ref"]
         checkout_base(DEV_CLONE, self.token, f"fix/issue-{issue_n}", head,
                       merge_main=True, leave_conflicts=conflict)
         if self.taken(issue_n, L_PROGRESS, L_BLOCKED):
@@ -3726,14 +3828,14 @@ class Tick:
         self.note_waiting(issues, prs)
         if self.at_limit(issues, prs):
             return False
-        closed = {i["number"] for i in self.gh.issues("closed") if "pull_request" not in i}
+        closed = {i["number"] for i in self.issue_snapshot("closed") if "pull_request" not in i}
 
         # A release request belongs to Tick.release, never to a Task Runner
         # run, even with an agent:<role> label (R2.7).
         release_on = release_config(self.cfg, REPO) is not None
 
         def mine(issue: dict) -> bool:
-            if release_on and L_RELEASE in label_names(issue):
+            if release_on and L_RELEASE in self.labels_for(issue):
                 return False
             policy = self.policy(issue)
             return self.takes(policy["harness"], policy)
@@ -3763,7 +3865,7 @@ class Tick:
         except RuntimeError as exc:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "
-                              "Needs a human.", label_names(issue))
+                              "Needs a human.", self.labels_for(issue))
             return False  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
         return True
@@ -3804,12 +3906,12 @@ class Tick:
             return
         waiting: list[tuple[int, str, dict]] = []
         for issue in issues:
-            names = label_names(issue)
+            names = self.labels_for(issue)
             if L_READY in names and not names & {L_PROGRESS, L_REVIEW, L_BLOCKED} and issue_role(issue):
                 policy = self.policy(issue)
                 waiting.append((issue["number"], policy["harness"], policy))
         for pr in prs or []:
-            names = label_names(pr)
+            names = self.labels_for(pr)
             if names & {L_NEEDS_QA, L_QA_PASSED} and L_QA_RUNNING not in names and L_BLOCKED not in names:
                 policy = self.pr_policy(pr)
                 waiting.append((pr["number"], self.approver(policy), policy))
@@ -4182,7 +4284,7 @@ def run(ctx: Any) -> None:
             write_state(state)
             visited += 1
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
-                        me=me, cfg=cfg, health=health,
+                        me=me, repo=repo, cfg=cfg, health=health,
                         standing_down=standing_down or waiting_a_tick, crew_total=budget)
             try:
                 tick.run()

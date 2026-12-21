@@ -2794,3 +2794,137 @@ class TickBudget(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectSnapshots(unittest.TestCase):
+    """One Tick reads each project's issue states and open PRs once, then shares
+    the snapshots (and their labels) with every phase."""
+
+    REPOS = ("devclef/alpha", "devclef/beta")
+
+    class SnapshotGH(RecGH):
+        def __init__(self, issues=(), pulls=None, closed=()):
+            super().__init__(issues, pulls)
+            self.closed = list(closed)
+            self.issue_reads = []
+            self.pull_list_reads = 0
+
+        def issues(self, state="open"):
+            self.issue_reads.append(state)
+            return list(self.closed if state == "closed" else self.issue_list)
+
+        def list(self, path):
+            if path == "/pulls?state=open":
+                self.pull_list_reads += 1
+            return super().list(path)
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        for patch in (
+            mock.patch.object(d, "ensure_clone"),
+            mock.patch.object(d, "global_agents_warning", return_value=None),
+            mock.patch.object(d, "checkout_base"),
+            mock.patch.object(d, "dev_spec", lambda *a: "spec"),
+            mock.patch.object(d, "qa_spec", lambda *a: "spec"),
+            mock.patch.object(d, "git"),
+            mock.patch.object(d, "_now", lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_issue_and_pull_snapshots_are_lazy_and_shared(self):
+        gh = self.SnapshotGH([issue(1, ["status:ready", "agent:backend-dev"])],
+                             pulls={2}, closed=[issue(3, ["agent:backend-dev"])])
+        tick, _ = make_tick(gh)
+
+        self.assertEqual(gh.issue_reads, [])
+        self.assertEqual(tick.issue_snapshot("open"), gh.issue_list)
+        self.assertEqual(tick.issue_snapshot("open"), gh.issue_list)
+        self.assertEqual(gh.issue_reads, ["open"])
+
+        self.assertEqual([p["number"] for p in tick.open_pull_snapshot()], [2])
+        tick.open_pull_snapshot()
+        self.assertEqual(gh.pull_list_reads, 1)
+        self.assertEqual(gh.issue_reads, ["open"])  # open pulls do not reread issues
+
+        # claim() is the first consumer of the closed snapshot, and repeated
+        # consumers (or a second claim) share it.
+        self.assertFalse(tick.claim([], []))
+        self.assertFalse(tick.claim([], []))
+        self.assertEqual(tick.issue_snapshot("closed"), gh.closed)
+        self.assertEqual(gh.issue_reads, ["open", "closed"])
+
+    def test_run_reads_each_projects_snapshots_once(self):
+        from unittest import mock
+        import os
+        import shutil
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.crew = FakeCrew()
+        roles = dict(zip(self.REPOS, ("backend-dev", "frontend-dev")))
+        self.ghs = {
+            repo: self.SnapshotGH([issue(1, ["status:ready", f"agent:{roles[repo]}"])])
+            for repo in self.REPOS
+        }
+        cfg = {
+            "harnesses": {"local": {"model": None, "max_runs": 2,
+                                    "max_runs_per_project": 1}},
+            "defaults": {"harness": "local", "review": False},
+            "projects": {
+                repo: {"home": str(self.tmp / repo.rsplit("/", 1)[1]),
+                       "role_names": ["backend-dev", "frontend-dev"]}
+                for repo in self.REPOS
+            },
+        }
+        ghs = self.ghs
+        patches = [
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", lambda token, repo=None: ghs.get(repo or d.REPO) or RecGH()),
+            mock.patch.object(d, "Crew", lambda ctx: self.crew),
+            mock.patch.object(d, "load_routing", lambda *a: cfg),
+            mock.patch.object(d, "read_state", lambda: {}),
+            mock.patch.object(d, "write_state", lambda state: None),
+            mock.patch.object(d, "sync_heartbeat", lambda *a, **k: {}),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch("builtins.print"):
+            d.run(mock.Mock())
+
+        # The same issue number in two projects must not share a cache entry.
+        for repo, gh in self.ghs.items():
+            self.assertEqual(gh.issue_reads, ["open", "closed"], repo)
+            self.assertEqual(gh.pull_list_reads, 1, repo)
+            self.assertIn(("status", 1, "status:in-progress", ("status:ready",)), gh.events)
+        self.assertEqual(len(self.crew.started), 2)
+
+    def test_pr_phases_keep_labels_from_the_issue_snapshot(self):
+        # /issues gives the PR its routing labels; /pulls gives the full PR data
+        # used for head/merge reads and has no labels of its own here.
+        pr = pr_item(11, "status:qa-passed", "agent:backend-dev")
+        pr["pull_request"] = {"url": "https://example.invalid/pulls/11"}
+        linked = issue(111, ["status:in-review", "agent:backend-dev"])
+        gh = self.SnapshotGH([linked, pr], pulls={11})
+        tick, _ = make_tick(gh)
+        tick.cfg = {"harnesses": {"local": {}},
+                    "defaults": {"harness": "local", "review": True}}
+        tick.crew.runs.return_value = {}
+
+        tick.run()
+
+        self.assertIn(("PUT", "/pulls/11/merge"), gh.events)
+        self.assertEqual(tick.labels_for(pr),
+                         {"status:qa-passed", "agent:backend-dev"})
+        self.assertEqual(tick.labels_for(linked),
+                         {"status:in-review", "agent:backend-dev"})
+        self.assertIn(11, tick.pulls)
+        self.assertIn(111, tick.issue_map)
+        self.assertEqual(gh.issue_reads, ["open", "closed"])
+        self.assertEqual(gh.pull_list_reads, 1)

@@ -127,6 +127,12 @@ CI_RETRY_WAIT = timedelta(minutes=10)
 RETRY_DELAYS = (2, 5)
 _sleep = time.sleep  # replaced in tests
 
+
+def _monotonic() -> float:
+    """The tick's elapsed-time clock; replaced in tests. Seconds since an
+    arbitrary point, so only differences mean anything."""
+    return time.monotonic()
+
 L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
     "status:ready", "status:in-progress", "status:in-review", "status:blocked")
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
@@ -1589,6 +1595,32 @@ def tick_budget_secs(cfg: dict | None, crew: str) -> int:
     return harness.get("tick_budget_secs", TICK_BUDGET_SECS)
 
 
+def project_order(projects: dict, last: str | None) -> list[tuple[str, dict]]:
+    """Enabled projects in the order this tick starts them.
+
+    The project after `last` (the repository the previous tick started last)
+    comes first, then the rest of the list wraps around, so a tick that stops
+    early hands the next tick the projects it did not reach. `last` is read in
+    the configured order, so a project that has since been disabled still
+    decides where the rotation resumes; an unknown one starts at the top.
+    """
+    enabled = [(repo, project) for repo, project in projects.items()
+               if isinstance(project, dict) and project.get("enabled") is not False]
+    if last not in projects:
+        return enabled
+    names = list(projects)
+    after = names[names.index(last) + 1:] + names[:names.index(last) + 1]
+    rank = {repo: n for n, repo in enumerate(after)}
+    enabled.sort(key=lambda item: rank[item[0]])
+    return enabled
+
+
+def tick_summary(visited: int, enabled: int, elapsed: float) -> dict:
+    """What a completed tick records about its time budget: how many of the
+    enabled projects it started, and how long the whole tick took."""
+    return {"visited": visited, "enabled": enabled, "elapsed": round(elapsed, 3)}
+
+
 def tiers(policy: dict) -> list[tuple[str, int]]:
     """(harness, fix runs) in the order a ticket moves through them. A harness
     appears once: escalating to the one that already failed gains nothing."""
@@ -1684,17 +1716,27 @@ def parse_health(comments: list[dict]) -> dict[str, dict]:
             continue
         out[data["crew"]] = {"at": at, "down_until": parse_github_time(data.get("down_until")),
                              "comment_id": c.get("id")}
+        if isinstance(data.get("tick"), dict):
+            out[data["crew"]]["tick"] = data["tick"]
     return out
 
 
-def heartbeat_body(crew: str, now: datetime, down_until: datetime | None) -> str:
+def heartbeat_body(crew: str, now: datetime, down_until: datetime | None,
+                   summary: dict | None = None) -> str:
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     data = {"crew": crew, "at": stamp, "version": __version__}
     state = "up"
     if down_until and down_until > now:
         data["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
         state = f"standing down until {data['down_until']} (out of credits or over its limit)"
-    return (f"Crew `{crew}`: {state}. oompah {__version__}. Last tick {stamp}.\n\n"
+    text = f"Crew `{crew}`: {state}. oompah {__version__}. Last tick {stamp}."
+    if isinstance(summary, dict) and summary:
+        data["tick"] = summary
+        elapsed = summary.get("elapsed", 0)
+        shown = f"{elapsed:g}" if isinstance(elapsed, (int, float)) else str(elapsed)
+        text += (f" Last tick visited {summary.get('visited', 0)} of "
+                 f"{summary.get('enabled', 0)} projects in {shown}s.")
+    return (f"{text}\n\n"
             f"<!-- oompah-heartbeat {json.dumps(data, sort_keys=True)} -->")
 
 
@@ -4049,10 +4091,12 @@ def write_state(state: dict) -> None:
 
 
 def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: datetime | None,
-                   force: bool = False) -> dict:
+                   force: bool = False, summary: dict | None = None) -> dict:
     """Read every Crew's heartbeat from the status issue and refresh this Crew's.
     Returns {} (nothing known, so no fallback happens) when there is no status issue
-    or it can't be read."""
+    or it can't be read. `summary` is the tick summary saved in the Crew state file;
+    it is rendered into this Crew's heartbeat so the status issue shows how much of
+    the project list the last tick reached."""
     number = (cfg.get("control") or {}).get("status_issue")
     if not number:
         return {}
@@ -4065,7 +4109,7 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
     try:
         changed = mine is None or (mine.get("down_until") or None) != (down_until if down_until and down_until > now else None)
         if force or changed or now - mine["at"] >= HEARTBEAT_EVERY:
-            body = {"body": heartbeat_body(me, now, down_until)}
+            body = {"body": heartbeat_body(me, now, down_until, summary)}
             if mine and mine.get("comment_id"):
                 control.call("PATCH", control.r(f"/issues/comments/{mine['comment_id']}"), body)
             else:
@@ -4079,12 +4123,17 @@ def sync_heartbeat(control: Any, cfg: dict, me: str, now: datetime, down_until: 
         return health
     health[me] = {"at": now, "down_until": down_until if down_until and down_until > now else None,
                   "comment_id": (mine or {}).get("comment_id"), "previous_at": previous}
+    if isinstance(summary, dict) and summary:
+        health[me]["tick"] = summary
     return health
 
 
 # ── Crew entry point ─────────────────────────────────────────────────────────
 
 def run(ctx: Any) -> None:
+    # The budget is measured from the start of the whole tick, including routing,
+    # the heartbeat and the first clone, not just from the first project.
+    started = _monotonic()
     global MAX_DEV_RUNS, MAX_RUNS_PER_PROJECT
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
@@ -4097,10 +4146,12 @@ def run(ctx: Any) -> None:
         raise RuntimeError(f"this Crew is `{me}`, which routing.json does not list under harnesses")
     MAX_DEV_RUNS = int((cfg["harnesses"][me] or {}).get("max_runs", 1))
     MAX_RUNS_PER_PROJECT = int((cfg["harnesses"][me] or {}).get("max_runs_per_project", 1))
+    budget_secs = tick_budget_secs(cfg, me)
     state, now = read_state(), _now()
     down_until = parse_github_time(state.get("down_until"))
     standing_down = bool(down_until and down_until > now)
-    health = sync_heartbeat(control, cfg, me, now, down_until)
+    summary = state.get("tick") if isinstance(state.get("tick"), dict) else None
+    health = sync_heartbeat(control, cfg, me, now, down_until, summary=summary)
     waiting_a_tick = rejoining(health.get(me), now) and not standing_down
     if waiting_a_tick:
         # The other Crews may still be covering for this one. They see the new
@@ -4114,11 +4165,22 @@ def run(ctx: Any) -> None:
         budget["total"] = live_runs(Crew(ctx).runs())
     except Exception:  # noqa: BLE001 - the first project's Tick counts them instead
         pass
+    enabled = project_order(cfg["projects"], state.get("last_project"))
+    visited = 0
     try:
-        for repo, project in cfg["projects"].items():
-            if project.get("enabled") is False:
-                continue
+        for repo, project in enabled:
+            if _monotonic() - started >= budget_secs:
+                # The project already inside Tick.run() is never interrupted; only
+                # the ones not reached wait for the next tick.
+                log.append(f"tick budget of {budget_secs}s spent after {visited} of "
+                           f"{len(enabled)} projects; the rest wait for the next tick")
+                break
             activate(repo, project)
+            # Remember it before Tick.run(): a crash in the project still counts as
+            # having started it, and the next tick continues with the next project.
+            state["last_project"] = repo
+            write_state(state)
+            visited += 1
             tick = Tick(GitHub(token), Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, cfg=cfg, health=health,
                         standing_down=standing_down or waiting_a_tick, crew_total=budget)
@@ -4129,8 +4191,14 @@ def run(ctx: Any) -> None:
             log += [f"{NAME}: {line}" for line in tick.log]
             if tick.stand_down and not standing_down:
                 standing_down, down_until = True, now + COOLDOWN
-                write_state({**state, "down_until": down_until.strftime("%Y-%m-%dT%H:%M:%SZ")})
-                health = sync_heartbeat(control, cfg, me, now, down_until, force=True)
+                state["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+                write_state(state)
+                health = sync_heartbeat(control, cfg, me, now, down_until, force=True,
+                                        summary=summary)
+        # Keep every key the tick did not touch (down_until, a future key): the
+        # state file is the Crew's memory, not just this tick's.
+        state["tick"] = tick_summary(visited, len(enabled), _monotonic() - started)
+        write_state(state)
     finally:
         if log or failed:
             print("\n".join(log + [f"FAILED {f}" for f in failed]))

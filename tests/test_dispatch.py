@@ -2600,5 +2600,197 @@ class RunsPerProject(unittest.TestCase):
         self.assertEqual(d.project_runs({}, alpha), {})
 
 
+class TickBudget(unittest.TestCase):
+    """A tick spends a bounded time starting projects, then hands the ones it
+    did not reach to the next tick. The clock, the state file and Tick are faked."""
+
+    REPOS = ("devclef/alpha", "devclef/beta", "devclef/gamma")
+
+    def setUp(self):
+        import os
+        import shutil
+        from datetime import datetime, timezone
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        self.clock = [100.0]
+        self.state: dict = {}
+        self.written: list[dict] = []
+        self.heartbeats: list[dict] = []
+        self.activated: list[str] = []
+        self.tick_runs: list[str] = []
+        self.finished: list[str] = []
+        self.current = None
+        self.durations: dict[str, float] = {}
+        self.stand_down_repos: set[str] = set()
+        self.budget = 10
+        self.real_sync_heartbeat = d.sync_heartbeat
+        self.cfg = {
+            "harnesses": {"local": {"tick_budget_secs": self.budget}},
+            "defaults": {"harness": "local", "review": False},
+            "projects": {repo: {"name": repo.rsplit("/", 1)[-1]} for repo in self.REPOS},
+        }
+        outer = self
+
+        class FakeTick:
+            def __init__(self, gh, crew, token, **kwargs):
+                self.repo = outer.current
+                self.log = [f"ran {self.repo}"]
+                self.stand_down = self.repo in outer.stand_down_repos
+
+            def run(self):
+                outer.tick_runs.append(self.repo)
+                outer.clock[0] += outer.durations.get(self.repo, 0)
+                outer.finished.append(self.repo)
+
+        class FakeCrew:
+            def runs(self):
+                return {}
+
+        def read_state():
+            return json.loads(json.dumps(self.state))
+
+        def write_state(state):
+            saved = json.loads(json.dumps(state))
+            self.written.append(saved)
+            self.state = saved
+
+        def sync_heartbeat(control, cfg, me, now, down_until, force=False, summary=None):
+            self.heartbeats.append({"down_until": down_until, "force": force,
+                                    "summary": summary})
+            return {}
+
+        def activate(repo, project=None):
+            self.current = repo
+            self.activated.append(repo)
+
+        patches = [
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", lambda token, repo=None: object()),
+            mock.patch.object(d, "Crew", lambda ctx: FakeCrew()),
+            mock.patch.object(d, "Tick", FakeTick),
+            mock.patch.object(d, "activate", activate),
+            mock.patch.object(d, "load_routing", lambda *a: self.cfg),
+            mock.patch.object(d, "read_state", read_state),
+            mock.patch.object(d, "write_state", write_state),
+            mock.patch.object(d, "sync_heartbeat", sync_heartbeat),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+            mock.patch.object(d, "_now", lambda: self.now),
+            mock.patch.object(d, "_monotonic", lambda: self.clock[0]),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_tick(self):
+        from unittest import mock
+        with mock.patch("builtins.print"):
+            d.run(mock.Mock())
+
+    def test_budget_stops_before_the_next_project(self):
+        self.durations = {"devclef/alpha": 6, "devclef/beta": 6}
+        self.run_tick()
+        self.assertEqual(self.tick_runs, ["devclef/alpha", "devclef/beta"])
+        self.assertEqual(self.activated, ["devclef/alpha", "devclef/beta"])
+        # Each start is persisted before the next project is considered.
+        self.assertEqual([w.get("last_project") for w in self.written[:2]],
+                         ["devclef/alpha", "devclef/beta"])
+        self.assertEqual(self.state["last_project"], "devclef/beta")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 2, "enabled": 3, "elapsed": 12.0})
+
+    def test_project_already_inside_tick_run_is_allowed_to_finish(self):
+        self.durations = {"devclef/alpha": 25}
+        self.run_tick()
+        self.assertEqual(self.tick_runs, ["devclef/alpha"])
+        self.assertEqual(self.finished, ["devclef/alpha"])
+        self.assertEqual(self.state["tick"],
+                         {"visited": 1, "enabled": 3, "elapsed": 25.0})
+        # Gamma was never started: the budget was spent while alpha ran.
+        self.assertNotIn("devclef/gamma", self.activated)
+
+    def test_rotation_continues_after_the_last_project_started(self):
+        self.budget = 5
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.durations = {"devclef/alpha": 6}
+        self.run_tick()
+        self.assertEqual(self.activated, ["devclef/alpha"])
+        self.assertEqual(self.state["last_project"], "devclef/alpha")
+
+        # A fresh tick on the same Crew picks up where the last one stopped.
+        self.clock[0] = 100.0
+        self.activated, self.tick_runs, self.finished = [], [], []
+        self.durations = {}
+        self.budget = 10
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.run_tick()
+        self.assertEqual(self.activated,
+                         ["devclef/beta", "devclef/gamma", "devclef/alpha"])
+
+    def test_fresh_run_recovers_rotation_and_summary_from_state(self):
+        saved = {"visited": 1, "enabled": 3, "elapsed": 4.5}
+        self.state = {"last_project": "devclef/beta",
+                      "down_until": "2026-01-05T13:00:00Z", "tick": saved}
+        self.budget = 100
+        self.cfg["harnesses"]["local"]["tick_budget_secs"] = self.budget
+        self.run_tick()
+        self.assertEqual(self.activated,
+                         ["devclef/gamma", "devclef/alpha", "devclef/beta"])
+        # The heartbeat at the start of the run carries the saved summary.
+        self.assertEqual(self.heartbeats[0]["summary"], saved)
+        # The completed tick merges into the existing state instead of replacing it.
+        self.assertEqual(self.state["down_until"], "2026-01-05T13:00:00Z")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 3, "enabled": 3, "elapsed": 0.0})
+
+    def test_stand_down_and_tick_summary_share_the_state_file(self):
+        self.stand_down_repos = {"devclef/alpha"}
+        self.durations = {"devclef/alpha": 2}
+        self.run_tick()
+        self.assertTrue(self.state["down_until"].startswith("2026-01-05T13:00:00Z"))
+        self.assertEqual(self.state["last_project"], "devclef/gamma")
+        self.assertEqual(self.state["tick"],
+                         {"visited": 3, "enabled": 3, "elapsed": 2.0})
+
+    def test_heartbeat_renders_counts_and_duration(self):
+        summary = {"visited": 2, "enabled": 3, "elapsed": 12.5}
+        body = d.heartbeat_body("local", self.now, None, summary)
+        self.assertIn("visited 2 of 3 projects in 12.5s", body)
+        health = d.parse_health([{"body": body, "_trusted": True, "id": 7}])
+        self.assertEqual(health["local"]["tick"], summary)
+
+        class Control:
+            def __init__(self):
+                self.posts = []
+
+            def comments(self, number):
+                return []
+
+            def r(self, path):
+                return path
+
+            def call(self, method, path, body=None):
+                self.posts.append((method, path, body))
+
+        control = Control()
+        cfg = {"control": {"status_issue": 1}}
+        from unittest import mock
+        with mock.patch.object(d, "sync_heartbeat", self.real_sync_heartbeat):
+            health = d.sync_heartbeat(control, cfg, "local", self.now, None, summary=summary)
+        self.assertEqual(health["local"]["tick"], summary)
+        posted = control.posts[0][2]["body"]
+        self.assertIn("visited 2 of 3 projects in 12.5s", posted)
+
+    def test_order_skips_disabled_projects_and_resumes_after_last(self):
+        projects = {"a/one": {}, "b/two": {"enabled": False}, "c/three": {}}
+        self.assertEqual([repo for repo, _ in d.project_order(projects, "b/two")],
+                         ["c/three", "a/one"])
+        self.assertEqual([repo for repo, _ in d.project_order(projects, "unknown/repo")],
+                         ["a/one", "c/three"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

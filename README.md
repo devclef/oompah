@@ -232,10 +232,13 @@ marker for its head to `needs-qa`, and the recovery notice carries its own marke
 (with the head SHA for QA), so a retry does not post it twice.
 
 Each Crew writes a heartbeat comment to the status issue (`control.status_issue`)
-every few minutes. A harness counts as down when its Crew has been silent for
-longer than `fallback.after_minutes`, or when a run of its failed with an
-out-of-credits or rate-limit error; that Crew then stands down for an hour, and
-the run does not count as an attempt.
+every few minutes. The comment carries the last completed tick's counts and
+duration: how many of the enabled projects the tick started and how many seconds
+it took, so a tick that stopped at its `tick_budget_secs` budget shows which
+projects it left for the next tick. A harness counts as down when its Crew has
+been silent for longer than `fallback.after_minutes`, or when a run of its failed
+with an out-of-credits or rate-limit error; that Crew then stands down for an
+hour, and the run does not count as an attempt.
 
 ## Set up a Crew
 
@@ -268,13 +271,13 @@ requests RW on the deployment repository (see
 
    The script's own limit is `--timeout` (30 seconds when omitted), `--timeout-secs` must cover it plus 5 seconds, and an existing cron must be removed and added again to change `--timeout`, which requires its secret grant to be approved again.
 
-   A tick spends at most `harnesses.<crew>.tick_budget_secs` seconds starting
-   project runs. The default is 20 seconds, and `check` refuses anything that is
-   not a whole number of at least 5 seconds. Projects take turns: a tick starts
-   with the project after the last one the previous tick started, and when the
-   budget runs out the projects not reached wait for the next tick. Keep the
-   budget below the cron's `--timeout`, because a project a tick has already
-   started is always allowed to finish.
+   A tick starts projects for at most `harnesses.<crew>.tick_budget_secs`
+   seconds, timed from the start of the tick. The default is 20 seconds, and
+   `check` refuses anything that is not a whole number of at least 5 seconds.
+   Projects take turns: a tick starts with the project after the last one the
+   previous tick started, and when the budget runs out the projects not reached
+   wait for the next tick. Keep the budget below the cron's `--timeout`, because
+   a project a tick has already started is always allowed to finish.
 4. Add the token under **Settings → Secrets**, have a Crew chat file a secret
    request for the `oompah` job mapping `OOMPAH_GITHUB_TOKEN` to it, and
    approve it under **Schedule → oompah → Secrets**. Only a change to the

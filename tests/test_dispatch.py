@@ -240,6 +240,74 @@ class RunState(unittest.TestCase):
         self.assertEqual(d.run_state({"status": "cancelled"}), "failed")
 
 
+class PausedInput(unittest.TestCase):
+    @staticmethod
+    def make_run(status="paused", errors=()):
+        return {"status": status, "task_details": [
+            {"index": i, "error": error} for i, error in enumerate(errors, 1)
+        ]}
+
+    def test_matches_paused_run_with_waiting_step_error(self):
+        run = self.make_run(errors=["Waiting on input: Which database should I use?\n"
+                                    "Edit this step with your answer, then Resume."])
+        self.assertTrue(d.paused_on_input(run))
+        self.assertEqual(d.paused_input_question(run), "Which database should I use?")
+
+    def test_requires_paused_status(self):
+        run = self.make_run(status="running", errors=["Waiting on input: Which database?"])
+        self.assertFalse(d.paused_on_input(run))
+        self.assertIsNone(d.paused_input_question(run))
+
+    def test_requires_error_to_start_with_the_exact_prefix(self):
+        for error in ("Waiting on input Which database?",
+                      "Error: Waiting on input: Which database?",
+                      "waiting on input: Which database?",
+                      "Waiting on input: Which database?"):
+            with self.subTest(error=error):
+                run = self.make_run(errors=[error])
+                self.assertEqual(d.paused_on_input(run), error.startswith("Waiting on input:"))
+
+    def test_hand_paused_run_is_not_paused_on_input(self):
+        for run in (self.make_run(), self.make_run(errors=["Paused by the owner"]),
+                    self.make_run(errors=[""])):
+            with self.subTest(run=run):
+                self.assertFalse(d.paused_on_input(run))
+                self.assertIsNone(d.paused_input_question(run))
+
+    def test_only_step_errors_count(self):
+        run = {"status": "paused", "error": "Waiting on input: Which database?",
+               "task_details": [{"status": "pending", "error": ""}]}
+        self.assertFalse(d.paused_on_input(run))
+
+    def test_question_keeps_options_and_drops_the_answer_hint(self):
+        run = self.make_run(errors=[
+            "Waiting on input: Pick a store [postgres | sqlite]\n"
+            "Edit this step with your answer, then Resume."
+        ])
+        self.assertEqual(d.paused_input_question(run), "Pick a store [postgres | sqlite]")
+
+    def test_missing_or_malformed_runs_are_not_paused_on_input(self):
+        for run in (None, {}, {"status": "paused", "task_details": None},
+                    {"status": "paused", "task_details": [None, "Waiting on input: x"]}):
+            with self.subTest(run=run):
+                self.assertFalse(d.paused_on_input(run))
+                self.assertIsNone(d.paused_input_question(run))
+
+
+class CancelRun(unittest.TestCase):
+    def test_cancel_posts_the_task_id_to_the_gateway(self):
+        calls = []
+
+        class FakeContext:
+            def _post(self, path, payload):
+                calls.append((path, payload))
+                return {"ok": True}
+
+        crew = d.Crew(FakeContext())
+        self.assertEqual(crew.cancel("TASK_123"), {"ok": True})
+        self.assertEqual(calls, [("/api/taskrunner/cancel", {"task_id": "TASK_123"})])
+
+
 def fake_pr(n, role="backend-dev"):
     """A full pull request as the dispatcher opens it for issue n + 100."""
     return {"number": n, "body": f"Closes #{n + 100}", "user": {"login": "bot", "type": "User"},

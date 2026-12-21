@@ -1248,6 +1248,41 @@ def run_state(run: dict | None) -> str:
     return "failed"
 
 
+PAUSED_INPUT_PREFIX = "Waiting on input:"
+
+
+def _paused_input_error(run: dict | None) -> str | None:
+    """The step error of a run paused on input, or None for any other run."""
+    if not isinstance(run, dict) or str(run.get("status", "")).lower() != "paused":
+        return None
+    steps = run.get("task_details")
+    if not isinstance(steps, list):
+        return None
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        error = step.get("error")
+        if isinstance(error, str) and error.startswith(PAUSED_INPUT_PREFIX):
+            return error
+    return None
+
+
+def paused_on_input(run: dict | None) -> bool:
+    """True only for a paused run with a step error starting exactly
+    ``Waiting on input:``. A run paused by hand has no such error."""
+    return _paused_input_error(run) is not None
+
+
+def paused_input_question(run: dict | None) -> str | None:
+    """The question a run paused on input is asking, without the answer hint
+    Task Runner appends on the next line; None when the run is not paused on
+    input."""
+    error = _paused_input_error(run)
+    if error is None:
+        return None
+    return error[len(PAUSED_INPUT_PREFIX):].split("\n", 1)[0].strip()
+
+
 # Crew resumes a run after a gateway restart as a new run named "<id>~2", "<id>~3", and so on.
 # The resumed copy keeps the original's workspace and git branch (kirocrew/task/<id>).
 _RESUMED_RE = re.compile(r"^(?P<base>.+)~(?P<n>[1-9][0-9]*)$")
@@ -2427,6 +2462,10 @@ class Crew:
         if not task_id:
             raise RuntimeError(f"Task Runner refused the run: {res}")
         return task_id
+
+    def cancel(self, task_id: str) -> Any:
+        """Cancel one Task Runner run through the gateway's cancellation API."""
+        return self.ctx._post("/api/taskrunner/cancel", {"task_id": task_id})
 
     def runs(self) -> dict[str, dict]:
         port = getattr(self.ctx, "_port", 5476)

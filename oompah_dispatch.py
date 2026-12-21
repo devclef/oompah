@@ -547,10 +547,12 @@ def live_runs(runs: dict[str, dict]) -> int:
     """Runs that hold a slot: still going in Task Runner, and not paused on input.
 
     A run paused on input is cancelled by finish_dev_runs/finish_qa_runs and holds
-    no slot. A run paused by hand keeps its slot, and a run being cancelled or
-    paused by Task Runner still counts until it is gone."""
+    no slot. A refused run held at a requires_approval gate is also waiting for
+    somebody who is not there, so it holds no slot either. A run paused by hand
+    keeps its slot, and a run being cancelled or paused by Task Runner still
+    counts until it is gone."""
     return sum(1 for r in runs.values()
-               if run_in_flight(r) and not paused_on_input(r))
+               if run_in_flight(r) and not paused_on_input(r) and not approval_waiting(r))
 
 
 def project_runs(runs: dict[str, dict], home: Path) -> dict[str, dict]:
@@ -1316,6 +1318,51 @@ def paused_input_question(run: dict | None) -> str | None:
     if error is None:
         return None
     return error[len(PAUSED_INPUT_PREFIX):].split("\n", 1)[0].strip()
+
+
+def auto_approve_refused(run: dict | None) -> bool:
+    """True when Task Runner reports this run with auto-approve explicitly off.
+
+    The dispatcher asks for ``auto_approve: true`` on every start. The gateway
+    may refuse that request (its provenance gate only trusts a dashboard
+    launch), and the run record then says ``false``. A missing key is an older
+    record and says nothing, so only the literal ``False`` counts."""
+    return isinstance(run, dict) and run.get("auto_approve") is False
+
+
+def approval_waiting(run: dict | None) -> bool:
+    """True for a refused run held at its current ``requires_approval`` step.
+
+    A run started with auto-approve refused can still be given a plan with a
+    step marked ``requires_approval``. While that gate is the current
+    in-progress step the run waits for an approval nobody will give; after a
+    refusal Task Runner leaves the same step pending on a paused run. Future
+    approval steps do not count, and neither does a run paused by hand: its
+    current step is still in progress."""
+    if not auto_approve_refused(run):
+        return False
+    steps = run.get("task_details")
+    if not isinstance(steps, list):
+        return False
+    status = str(run.get("status", "")).lower()
+    if status == "paused":
+        # Approval denial puts the gate back to pending; a hand pause leaves
+        # the step that was running in progress. Only the first unfinished
+        # step is the current gate, so a later approval step does not count.
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            state = str(step.get("status", "")).lower()
+            if state in ("passed", "skipped", "cancelled"):
+                continue
+            return state == "pending" and step.get("requires_approval") is True
+        return False
+    if status == "running" or run.get("running") is True:
+        return any(isinstance(step, dict)
+                   and str(step.get("status", "")).lower() == "in_progress"
+                   and step.get("requires_approval") is True
+                   for step in steps)
+    return False
 
 
 # Crew resumes a run after a gateway restart as a new run named "<id>~2", "<id>~3", and so on.
@@ -2492,6 +2539,7 @@ class Crew:
         res = self.ctx._post("/api/taskrunner", {
             "spec": "__inline__:" + spec, "agent": agent, "name": name,
             "workspace_dir": str(workspace), "source": "spec",
+            "auto_approve": True,
         })
         task_id = res.get("task_id") if isinstance(res, dict) else None
         if not task_id:
@@ -2529,8 +2577,9 @@ class Tick:
     standing_down: bool = False  # this harness is out of credits: start no runs
     stand_down: bool = False  # set during the tick when a run says so
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
-    # Items whose run paused on input this tick: their old status labels no longer
-    # count against the run limit, and a replacement waits for the run to be gone.
+    # Items whose run stopped this tick (paused on input or held at an approval
+    # gate): their old status labels no longer count against the run limit, and
+    # a replacement waits for the run to be gone.
     paused_items: set[int] = field(default_factory=set)
     # Runs whose cancellation was requested this tick, so finish and start do not
     # send the same cancellation twice.
@@ -2962,20 +3011,65 @@ class Tick:
         return any(m.get("task_id") == task_id
                    for m in all_markers(comments, "paused-input"))
 
-    def _note_paused_input(self, number: int, task_id: str, question: str) -> bool:
-        """Post the one paused-input comment for a task, quoting its question.
+    @staticmethod
+    def _auto_approve_refused_seen(comments: list[dict], task_id: str) -> bool:
+        return any(m.get("task_id") == task_id
+                   for m in all_markers(comments, "auto-approve-refused"))
 
-        Returns True when this call posted it, False when the task's marker was
-        already there."""
-        if self._paused_input_seen(self.gh.comments(number), task_id):
+    def _note_auto_approve_refused(self, number: int, task_id: str) -> bool:
+        """Post the one auto-approve-refused comment for a run.
+
+        A refusal does not stop a run by itself: the run may have no approval
+        step. If it reaches one, the stopped-run path posts the combined notice.
+        Returns True when this call posted the comment, False when the run's
+        marker was already there."""
+        if self._auto_approve_refused_seen(self.gh.comments(number), task_id):
+            return False
+        self.gh.comment(number, f"Task Runner refused auto-approval for run `{task_id}`: "
+                                "the run record has `auto_approve: false`. The dispatcher "
+                                "asked for `auto_approve: true`, so a step that requires "
+                                "approval cannot be approved here. The run continues unless "
+                                "it reaches such a step; then the dispatcher cancels it.\n\n"
+                                + make_marker({"kind": "auto-approve-refused",
+                                               "task_id": task_id, "crew": self.me}))
+        return True
+
+    def _note_paused_input(self, number: int, task_id: str, question: str,
+                           *, refused: bool = False, approval_gate: bool = False) -> bool:
+        """Post the one stopped-run comment for a task.
+
+        It quotes a paused-on-input question, describes an approval gate, or
+        both. When auto-approval was refused, the same comment also carries the
+        auto-approve-refused marker, so the two notices are never posted apart.
+        Returns True when this call posted it, False when the task's
+        paused-input marker was already there."""
+        comments = self.gh.comments(number)
+        if self._paused_input_seen(comments, task_id):
             return False
         shown = question.strip() or "(no question text)"
-        self.gh.comment(number, f"Run `{task_id}` stopped to ask a question instead of finishing:\n\n"
-                                f"> {shown}\n\n"
-                                "The run is being cancelled. Answer the question and re-queue "
-                                "the item if it still needs work.\n\n"
-                                + make_marker({"kind": "paused-input", "task_id": task_id,
-                                               "crew": self.me}))
+        if question:
+            body = f"Run `{task_id}` stopped to ask a question instead of finishing:\n\n> {shown}"
+        elif approval_gate:
+            body = f"Run `{task_id}` stopped at a step that requires approval."
+        else:
+            body = f"Run `{task_id}` stopped before it could finish."
+        if approval_gate:
+            body += ("\n\nTask Runner refused the dispatcher's request for auto-approval, "
+                     "so this `requires_approval` step cannot be approved here.")
+        elif refused:
+            body += ("\n\nTask Runner also refused the dispatcher's request for auto-approval, "
+                     "so this run cannot finish unattended.")
+        if question:
+            body += ("\n\nThe run is being cancelled. Answer the question and re-queue "
+                     "the item if it still needs work.")
+        else:
+            body += ("\n\nThe run is being cancelled. Fix the Task Runner auto-approval "
+                     "setting and re-queue the item if it still needs work.")
+        markers = make_marker({"kind": "paused-input", "task_id": task_id, "crew": self.me})
+        if refused and not self._auto_approve_refused_seen(comments, task_id):
+            markers += "\n" + make_marker({"kind": "auto-approve-refused",
+                                            "task_id": task_id, "crew": self.me})
+        self.gh.comment(number, body + "\n\n" + markers)
         return True
 
     def _previous_run_in_flight(self, kind: str, number: int,
@@ -2984,8 +3078,8 @@ class Tick:
 
         This is the replacement guard: after a paused-on-input run is cancelled and
         its item requeued, a new run waits until the old one is no longer reported.
-        A paused-on-input run seen here is cancelled again (once per tick); another
-        Crew's run is never cancelled."""
+        A paused-on-input run seen here is cancelled again (once per tick), as is a
+        refused run held at its approval gate; another Crew's run is never cancelled."""
         if not self.runs:
             return False  # Task Runner reports no run, so there is nothing to wait for
         if comments is None:
@@ -2996,7 +3090,7 @@ class Tick:
         run, _ = resolve_run(self.runs, marker["task_id"])
         if not run_in_flight(run):
             return False
-        if paused_on_input(run) and self.is_mine(marker):
+        if (paused_on_input(run) or approval_waiting(run)) and self.is_mine(marker):
             self._cancel_task(self.runs, marker["task_id"])
         return True
 
@@ -3167,7 +3261,7 @@ class Tick:
                     self.note_stranded(issue["number"], self.owned[issue["number"]], self.policy(issue))
                 continue  # another Crew's run; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
-            if paused_on_input(run):
+            if paused_on_input(run) or approval_waiting(run):
                 self._stop_dev_run(issue, marker, run, runs)
                 continue
             if self._paused_input_seen(comments, marker["task_id"]):
@@ -3175,6 +3269,8 @@ class Tick:
                     continue  # cancellation is under way; finish it before re-queueing
                 self._stop_dev_run(issue, marker, run or {}, runs)
                 continue
+            if auto_approve_refused(run):
+                self._note_auto_approve_refused(issue["number"], marker["task_id"])
             state = run_state(run)
             if state == "running":
                 continue
@@ -3437,33 +3533,46 @@ class Tick:
                               "the same commit, so the same review would come back. Needs a human.")
 
     def _stop_dev_run(self, issue: dict, marker: dict, run: dict, runs: dict) -> None:
-        """A dev/fix run stopped to ask a question: cancel it and treat it as failed.
+        """A dev/fix run stopped: cancel it and treat it as failed.
 
-        The issue is blocked for a human, as it is for any other failed run. A fix
-        run keeps its fix attempt: no `dev-result` marker is written, so the count is
-        not refunded."""
+        The stop is a paused-on-input question, a refused run at its approval
+        gate, or both. The issue is blocked for a human, as it is for any other
+        failed run. A fix run keeps its fix attempt: no `dev-result` marker is
+        written, so the count is not refunded."""
         n, role = issue["number"], marker["role"]
         question = paused_input_question(run) or ""
+        gate = approval_waiting(run)
+        refused = auto_approve_refused(run)
         self._cancel_task(runs, marker["task_id"])
-        posted = self._note_paused_input(n, marker["task_id"], question)
+        posted = self._note_paused_input(n, marker["task_id"], question,
+                                         refused=refused, approval_gate=gate)
         self.paused_items.add(n)
         self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
         self._cache_status(n, L_BLOCKED, L_PROGRESS)
         if posted:
-            self.notify(f"{NAME} #{n} blocked: `{role}` run stopped to ask a question")
-        self.say(f"#{n}: `{role}` run stopped on input; cancelled")
+            if gate:
+                why = "stopped at an approval gate with auto-approval refused"
+            elif refused:
+                why = "stopped with auto-approval refused"
+            else:
+                why = "stopped to ask a question"
+            self.notify(f"{NAME} #{n} blocked: `{role}` run {why}")
+        self.say(f"#{n}: `{role}` run stopped; cancelled")
 
     def _stop_qa_run(self, pr: dict, marker: dict, run: dict, runs: dict) -> None:
-        """A QA run stopped to ask a question: cancel it, then retry the review once.
+        """A QA run stopped: cancel it, then retry the review once.
 
-        The first stopped review goes back to `needs-qa`. A second, distinct stopped
-        review blocks the PR and asks the owner, because the same question would only
-        stop the next review too."""
+        The stop is a paused-on-input question, a refused run at its approval
+        gate, or both. The first stopped review goes back to `needs-qa`. A
+        second, distinct stopped review blocks the PR and asks the owner,
+        because the same stop would only happen to the next review too."""
         n, task_id = pr["number"], marker["task_id"]
         question = paused_input_question(run) or ""
+        gate = approval_waiting(run)
+        refused = auto_approve_refused(run)
         comments = self.gh.comments(n)
         self._cancel_task(runs, task_id)
-        self._note_paused_input(n, task_id, question)
+        self._note_paused_input(n, task_id, question, refused=refused, approval_gate=gate)
         self.paused_items.add(n)
         stopped = {m.get("task_id") for m in all_markers(comments, "paused-input")
                    if m.get("task_id")}
@@ -3479,18 +3588,25 @@ class Tick:
                 if issue_n is not None:
                     self.gh.set_status(issue_n, L_BLOCKED, L_REVIEW, L_PROGRESS)
             else:
-                self.block_pr(pr, f"The QA run `{task_id}` stopped to ask: \"{shown}\". "
-                                  "An earlier review run also stopped on input, so another "
+                if gate:
+                    detail = (f"The QA run `{task_id}` stopped at a step that requires approval "
+                              "because Task Runner refused auto-approval.")
+                elif refused:
+                    detail = (f"The QA run `{task_id}` stopped because Task Runner refused "
+                              "auto-approval.")
+                else:
+                    detail = f"The QA run `{task_id}` stopped to ask: \"{shown}\"."
+                self.block_pr(pr, f"{detail} An earlier review run also stopped, so another "
                                   "review would stop the same way. Needs a human to answer "
                                   "the question before this PR can be reviewed.\n\n"
                                   + make_marker({"kind": "paused-input-block",
                                                  "task_id": task_id, "crew": self.me}))
             self._cache_status(n, L_BLOCKED, *current)
-            self.say(f"PR #{n}: second QA run stopped on input; blocked")
+            self.say(f"PR #{n}: second QA run stopped; blocked")
             return
         self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
         self._cache_status(n, L_NEEDS_QA, L_QA_RUNNING)
-        self.say(f"PR #{n}: QA run stopped on input; review queued again")
+        self.say(f"PR #{n}: QA run stopped; review queued again")
 
     # 2 ─ QA runs finished → verdict
     def finish_qa_runs(self, prs: list[dict], runs: dict) -> None:
@@ -3507,7 +3623,7 @@ class Tick:
                     self.note_stranded(pr["number"], self.owned[pr["number"]], self.pr_policy(pr))
                 continue  # another Crew's review; it finishes it
             run, resumed = resolve_run(runs, marker["task_id"])
-            if paused_on_input(run):
+            if paused_on_input(run) or approval_waiting(run):
                 self._stop_qa_run(pr, marker, run, runs)
                 continue
             if self._paused_input_seen(comments, marker["task_id"]):
@@ -3515,6 +3631,8 @@ class Tick:
                     continue  # cancellation is under way; finish it before re-queueing
                 self._stop_qa_run(pr, marker, run or {}, runs)
                 continue
+            if auto_approve_refused(run):
+                self._note_auto_approve_refused(pr["number"], marker["task_id"])
             state = run_state(run)
             if state == "running":
                 continue
@@ -3747,7 +3865,8 @@ class Tick:
             return False
         if self.at_limit(issues, prs):
             return False
-        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p) for p in prs):
+        if any(L_PROGRESS in self.labels_for(p) and self._inflight_mine(p)
+               and p["number"] not in self.paused_items for p in prs):
             return False  # one Dependabot fix run in flight per project per Crew (R10.3)
         for pr in sorted(prs, key=lambda p: p["number"]):
             labels = self.labels_for(pr)
@@ -3793,6 +3912,11 @@ class Tick:
             self.ask_dependabot(pr, sha, why, f"No fix run for this Dependabot PR: {reason}. Files: {listed}.")
             return False
         comments = self.gh.comments(n)
+        if self._previous_run_in_flight("dependabot-fix", n, comments):
+            # The cancelled run may still be reported; a replacement waits for
+            # Task Runner to drop it, so the same PR never has two fix runs.
+            self.say(f"PR #{n}: previous Dependabot fix run is still winding down")
+            return False
         if dependabot_empty_runs(comments, sha) >= 2:
             return False  # two runs made no commits on this SHA; already asked
         labels = self.labels_for(pr)
@@ -3884,13 +4008,30 @@ class Tick:
         branch with a lease on the SHA the run started from (R9), or record why not."""
         n, task_id, sha = pr["number"], marker["task_id"], str(marker.get("sha") or "")
         run, resumed = resolve_run(runs, task_id)
-        state = run_state(run)
-        if state == "running":
-            return
         comments = self.gh.comments(n)
         if any(m.get("task_id") == task_id for m in all_markers(comments, "dependabot-fix-result")):
             # Already recorded on an earlier tick whose label change failed: finish that only.
             self.gh.remove_label(n, L_PROGRESS)
+            return
+        if auto_approve_refused(run):
+            self._note_auto_approve_refused(n, task_id)
+        if approval_waiting(run):
+            # A refused run at its current requires_approval step is waiting for
+            # somebody who is not there. Cancel it, record the attempt and ask
+            # the owner once; no replacement starts until the run is gone.
+            self._cancel_task(runs, task_id)
+            self.paused_items.add(n)
+            self._dependabot_result(n, marker, False)
+            self.ask_dependabot(
+                pr, sha, "run-failed",
+                f"The Dependabot fix run `{task_id}` stopped at a step that requires "
+                "approval. Task Runner refused the dispatcher's request for "
+                "auto-approval, so this step cannot be approved here.")
+            self._cache_status(n, L_BLOCKED, L_PROGRESS)
+            self.say(f"PR #{n}: Dependabot fix run stopped at an approval gate; cancelled")
+            return
+        state = run_state(run)
+        if state == "running":
             return
         role = marker.get("role") or ""
         problem = resumed_agent_problem(run, resumed, self.agent_for(role, marker.get("model")))

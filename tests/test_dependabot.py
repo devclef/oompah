@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oompah_dispatch as d  # noqa: E402
-from test_dispatch import RecGH  # noqa: E402
+from test_dispatch import PROJECT, PausedFlowCrew, RecGH  # noqa: E402
 
 TOOL = Path(__file__).resolve().parent.parent / "tools" / "sync_labels.py"
 _spec = importlib.util.spec_from_file_location("sync_labels_dependabot_test", TOOL)
@@ -1578,6 +1578,20 @@ def start_marker(task_id="task-1", crew="local", sha=BOT_SHA):
                                    "tier": crew, "sha": sha, "base": BASE_SHA}), "_trusted": True}
 
 
+def refused_run(task_id="task-1", status="running", gate=False):
+    """A Task Runner record with auto-approve refused; `gate` puts it at its
+    current requires_approval step."""
+    run = {"task_id": task_id, "status": status, "auto_approve": False,
+           "task_details": [{"status": "in_progress"}]}
+    if gate:
+        if status == "paused":
+            run["task_details"] = [{"status": "passed"},
+                                   {"status": "pending", "requires_approval": True}]
+        else:
+            run["task_details"] = [{"status": "in_progress", "requires_approval": True}]
+    return run
+
+
 class Finish(_FixCase):
     """A finished fix run is pushed to the PR's own branch with a lease, or its
     outcome is recorded once; another Crew's run is left alone."""
@@ -1750,6 +1764,226 @@ class Finish(_FixCase):
         self.assertEqual(self.results(gh), [])
         self.assertEqual(gh.has("label-"), [])
         self.assertEqual(self.git.calls, [])
+
+    def test_refused_run_gets_one_notice_and_keeps_running(self):
+        gh, tick, _ = self.make()
+        run = refused_run()
+        self.finish(tick, {"task-1": run})
+        tick.crew.cancel.assert_not_called()
+        self.assertEqual(gh.has("status", 7), [])
+        comments = gh.has("comment", 7)
+        self.assertEqual(len(comments), 1)
+        note = comments[0][2]
+        self.assertIn("auto_approve: false", note)
+        self.assertIn('"kind": "auto-approve-refused"', note)
+        self.assertNotIn('"kind": "paused-input"', note)
+        self.assertEqual(self.results(gh), [])
+        # The fake read-back means the next tick sees the marker: no second notice.
+        self.finish(tick, {"task-1": run})
+        self.assertEqual(len(gh.has("comment", 7)), 1)
+        tick.crew.cancel.assert_not_called()
+
+    def test_gate_after_refusal_warning_does_not_repeat_the_refusal_notice(self):
+        gh, tick, _ = self.make()
+        self.finish(tick, {"task-1": refused_run()})
+        self.finish(tick, {"task-1": refused_run(gate=True)})
+        notes = [e[2] for e in gh.has("comment", 7)]
+        self.assertEqual(sum('"kind": "auto-approve-refused"' in note for note in notes), 1)
+        self.assertEqual(sum('"kind": "dependabot-ask"' in note for note in notes), 1)
+        self.assertEqual([m["commits"] for m in self.results(gh)], [False])
+
+    def test_refused_run_at_approval_gate_is_cancelled_recorded_and_asked_once(self):
+        gh, tick, notes = self.make()
+        self.finish(tick, {"task-1": refused_run(gate=True)})
+        tick.crew.cancel.assert_called_once_with("task-1")
+        self.assertIn(7, tick.paused_items)
+        self.assertEqual(self.results(gh), [{"kind": "dependabot-fix-result", "task_id": "task-1",
+                                             "sha": BOT_SHA, "commits": False}])
+        self.assertEqual(gh.has("status", 7), [("status", 7, d.L_BLOCKED, (d.L_PROGRESS,))])
+        comments = gh.has("comment", 7)
+        self.assertEqual(len(comments), 3)
+        refusal = [e[2] for e in comments if '"kind": "auto-approve-refused"' in e[2]]
+        asks = [e[2] for e in comments if '"kind": "dependabot-ask"' in e[2]]
+        self.assertEqual(len(refusal), 1)
+        self.assertEqual(len(asks), 1)
+        self.assertIn("requires approval", asks[0])
+        self.assertIn("Needs a human", asks[0])
+        self.assertEqual(self.asks(gh), [{"kind": "dependabot-ask", "sha": BOT_SHA,
+                                          "why": "run-failed"}])
+        self.assertEqual(len(notes), 1)
+        # A later tick sees the result marker: no second ask or cancellation.
+        later = d.Tick(gh, mock.Mock(), "tok", notify=lambda m: None, cfg=fix_cfg(), me="local")
+        later.pulls = dict(tick.pulls)
+        self.finish(later, {"task-1": {"status": "cancelled", "auto_approve": False}})
+        self.assertEqual(len(gh.has("comment", 7)), 3)
+        tick.crew.cancel.assert_called_once_with("task-1")
+        self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
+
+    def test_paused_approval_gate_is_cancelled_too(self):
+        gh, tick, _ = self.make()
+        self.finish(tick, {"task-1": refused_run(status="paused", gate=True)})
+        tick.crew.cancel.assert_called_once_with("task-1")
+        self.assertEqual([m["commits"] for m in self.results(gh)], [False])
+        self.assertEqual([m["why"] for m in self.asks(gh)], ["run-failed"])
+
+    def test_stopped_run_releases_the_slot_for_another_pr(self):
+        prs = [bot_pr(7, d.L_PROGRESS, "agent:dev"), bot_pr(8)]
+        gh, tick, _ = self.make(prs=prs)
+        tick.pulls = {p["number"]: p for p in prs}
+        tick.runs = {"task-1": refused_run(gate=True)}
+        self.finish(tick, tick.runs, prs=prs)
+        self.assertIn(7, tick.paused_items)
+        self.assertEqual(tick.active([], prs), 0)
+        tick.crew.start.return_value = "task-2"
+        self.assertTrue(tick.start_dependabot_fix(prs, []))
+        tick.crew.start.assert_called_once()
+        self.assertEqual(tick.crew.start.call_args.kwargs["name"], "dependabot-8")
+        self.assertIsNotNone(d.latest_marker(gh.comments_by[8], "dependabot-fix"))
+
+    def test_no_second_fix_run_until_the_cancelled_run_disappears(self):
+        prs = [bot_pr(7)]  # the stop's label writes landed; only the run is still there
+        gh, tick, _ = self.make(prs=prs, fresh=[])
+        tick.pulls = {7: prs[0]}
+        tick.runs = {"task-1": refused_run(gate=True)}
+        self.finish(tick, tick.runs, prs=prs)
+        tick.crew.start.return_value = "task-2"
+        self.assertFalse(tick.start_dependabot_fix(prs, []))
+        tick.crew.start.assert_not_called()
+        tick.crew.cancel.assert_called_once_with("task-1")
+        tick.runs = {}
+        self.assertTrue(tick.start_dependabot_fix(prs, []))
+        tick.crew.start.assert_called_once()
+        self.assertEqual(d.latest_marker(gh.comments_by[7], "dependabot-fix")["task_id"], "task-2")
+
+
+class AutoApproveFlowGH(FixGH):
+    """FixGH with the label and pull state a Dependabot tick reads and writes."""
+
+    def __init__(self):
+        super().__init__(states={"CI OK": "failure", "policy": "success"})
+        self.label_states = {7: set()}
+
+    def sync(self):
+        self.issue_list = [{**bot_pr(n, *sorted(labels)), "pull_request": {}}
+                           for n, labels in self.label_states.items()]
+        self.issue_labels = {n: sorted(labels) for n, labels in self.label_states.items()}
+        self.issue_state = {n: "open" for n in self.label_states}
+        self.pulls = {n: True for n in self.label_states}
+
+    def issues(self, state="open"):
+        self.sync()
+        return [] if state == "closed" else list(self.issue_list)
+
+    def open_pulls(self):
+        return [bot_pr(n, *sorted(labels)) for n, labels in self.label_states.items()]
+
+    def call(self, method, path, body=None):
+        if method == "GET" and re.fullmatch(r"/issues/\d+", path):
+            n = int(path.rsplit("/", 1)[1])
+            self.events.append((method, path))
+            return {"number": n, "labels": [{"name": label}
+                                             for label in sorted(self.label_states.get(n, set()))]}
+        return super().call(method, path, body)
+
+    def add_labels(self, n, *labels):
+        super().add_labels(n, *labels)
+        self.label_states.setdefault(n, set()).update(labels)
+
+    def remove_label(self, n, label):
+        super().remove_label(n, label)
+        self.label_states.setdefault(n, set()).discard(label)
+
+    def set_status(self, n, add, *remove):
+        super().set_status(n, add, *remove)
+        labels = self.label_states.setdefault(n, set())
+        labels.difference_update(remove)
+        labels.add(add)
+
+
+class AutoApproveDependabotFlow(unittest.TestCase):
+    """A Dependabot fix start, then repeated ticks after auto-approve is refused."""
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        for patch in (
+            mock.patch.object(d, "REPO", REPO),
+            mock.patch.object(d, "HOME", self.tmp),
+            mock.patch.object(d, "DEV_CLONE", self.tmp / "dev"),
+            mock.patch.object(d, "QA_CLONE", self.tmp / "qa"),
+            mock.patch.object(d, "ROLES", ("dev",)),
+            mock.patch.object(d, "MAX_DEV_RUNS", 2),
+            mock.patch.object(d, "MAX_RUNS_PER_PROJECT", 2),
+            mock.patch.object(d, "ensure_clone"),
+            mock.patch.object(d, "global_agents_warning", return_value=None),
+            mock.patch.object(d, "checkout_base", lambda *a, **k: None),
+            mock.patch.object(d, "read_agents_json", lambda *a: FIX_AGENTS),
+            mock.patch.object(d, "owned_paths", lambda *a: ["requirements.txt"]),
+            mock.patch.object(d, "git", FakeGit()),
+            mock.patch.object(d, "_now", lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tick(self, gh, crew):
+        tick = d.Tick(gh, crew, "tok", cfg=fix_cfg(), me="local")
+        tick.run()
+        return tick
+
+    @staticmethod
+    def marks(gh, kind):
+        return d.all_markers(gh.comments(7), kind)
+
+    def test_refused_fix_is_announced_once_cancelled_once_and_not_restarted(self):
+        gh = AutoApproveFlowGH()
+        crew = PausedFlowCrew()
+
+        self.tick(gh, crew)
+        self.assertEqual([name for name, _ in crew.started], ["dependabot-7"])
+        self.assertIn(d.L_PROGRESS, gh.label_states[7])
+        task_id = next(iter(crew.run_list))
+        run = crew.run_list[task_id]
+        run.update(auto_approve=False, task_details=[{"status": "in_progress"}])
+
+        for _ in range(2):
+            self.tick(gh, crew)
+            self.assertEqual(crew.cancelled, [])
+            self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+            self.assertEqual(self.marks(gh, "dependabot-ask"), [])
+            self.assertEqual(self.marks(gh, "dependabot-fix-result"), [])
+
+        run["task_details"] = [{"status": "in_progress", "requires_approval": True}]
+        self.tick(gh, crew)
+        self.assertEqual(crew.cancelled, [task_id])
+        self.assertIn(d.L_BLOCKED, gh.label_states[7])
+        self.assertNotIn(d.L_PROGRESS, gh.label_states[7])
+        self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+        self.assertEqual(len(self.marks(gh, "dependabot-fix-result")), 1)
+        self.assertEqual([m["why"] for m in self.marks(gh, "dependabot-ask")], ["run-failed"])
+        self.assertEqual(len(gh.comments(7)), 5)  # CI feedback, start, refusal, result, ask
+
+        # The failed label write puts the PR back in front of the dispatcher.
+        # The result marker finishes only that write: no new ask or cancellation.
+        gh.label_states[7] = {d.L_PROGRESS, d.L_BLOCKED, "agent:dev"}
+        self.tick(gh, crew)
+        self.assertEqual(crew.cancelled, [task_id])
+        self.assertEqual([name for name, _ in crew.started], ["dependabot-7"])
+        self.assertIn(d.L_BLOCKED, gh.label_states[7])
+        self.assertNotIn(d.L_PROGRESS, gh.label_states[7])
+        self.assertEqual(len(gh.comments(7)), 5)
+        self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+        self.assertEqual(len(self.marks(gh, "dependabot-ask")), 1)
+
+        # Once the cancelled run is gone, the blocked PR starts nothing.
+        del crew.run_list[task_id]
+        self.tick(gh, crew)
+        self.assertEqual(crew.cancelled, [task_id])
+        self.assertEqual([name for name, _ in crew.started], ["dependabot-7"])
+        self.assertEqual(len(gh.comments(7)), 5)
 
 
 if __name__ == "__main__":

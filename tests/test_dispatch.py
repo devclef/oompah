@@ -1315,6 +1315,56 @@ class MarkerRecovery(unittest.TestCase):
         self.assertFalse(gh.has("status"))
 
 
+class TickRecovery(unittest.TestCase):
+    """Tick.run recovers a markerless in-progress ticket, but never in the tick
+    that also starts a run on it, and not while a run of the project is live."""
+
+    def setUp(self):
+        from unittest import mock
+        d.activate("devclef/oxidize", PROJECT)
+        self.addCleanup(d.activate, "devclef/oxidize", PROJECT)
+        for p in (mock.patch.object(d, "ensure_clone"),
+                  mock.patch.object(d, "global_agents_warning", return_value=None),
+                  mock.patch.object(d, "checkout_base")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_tick(self, gh, runs):
+        tick, _ = make_tick(gh)
+        tick.crew.runs.return_value = runs
+        tick.run()
+        return tick
+
+    def test_markerless_in_progress_issue_is_ready_but_not_claimed_this_tick(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+        tick = self.run_tick(gh, {})
+        self.assertEqual(gh.has("status", 7),
+                         [("status", 7, "status:ready", ("status:in-progress",))])
+        self.assertEqual(len(gh.has("comment", 7)), 1)
+        self.assertIn("no run marker", gh.has("comment", 7)[0][2])
+        # The reset is for the next tick: this tick must not claim the issue it
+        # recovered, nor write a dev marker or an assignee for it.
+        tick.crew.start.assert_not_called()
+        self.assertFalse(gh.has("POST"))
+        self.assertNotIn(("status", 7, "status:in-progress", ("status:ready",)), gh.events)
+
+    def test_live_project_run_prevents_reset_and_another_start(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"]),
+                    issue(8, ["status:ready", "agent:backend-dev"])])
+        live = {"T1": {"task_id": "T1", "running": True, "status": "running",
+                       "work_dir": str(d.HOME / "dev")}}
+        tick = self.run_tick(gh, live)
+        self.assertEqual(tick.runs, live)
+        # The in-progress issue may still be starting, so no recovery notice or reset,
+        # and the live run holds the project's only slot, so nothing else starts.
+        self.assertFalse(gh.has("comment", 7))
+        self.assertFalse(gh.has("status", 7))
+        self.assertFalse(gh.has("comment", 8))
+        self.assertFalse(gh.has("status", 8))
+        self.assertFalse(gh.has("POST"))
+        tick.crew.start.assert_not_called()
+
+
 class LogTail(unittest.TestCase):
     def test_strips_prefix_timestamps_and_colour_and_keeps_errors(self):
         raw = "\n".join([

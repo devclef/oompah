@@ -2285,6 +2285,7 @@ class Tick:
         prs = [i for i in open_items if "pull_request" in i]
         self.issue_map = {i["number"]: i for i in issues}
         self.pulls = {p["number"]: p for p in self.gh.open_pulls()}
+        self.recover(issues, prs)
         self.finish_dev_runs(issues, prs, runs)
         self.finish_qa_runs(prs, runs)
         self.finish_dependabot_runs(prs, runs)
@@ -2305,6 +2306,61 @@ class Tick:
             return
         # Bump fixes go last, so they never take a slot a ticket could use this tick.
         self.start_dependabot_fix(prs, issues)
+
+    # 0 ─ recover items a dead tick left without their run marker
+    def recover(self, issues: list[dict], prs: list[dict]) -> None:
+        """Return items whose run marker is missing to the queue.
+
+        An old release wrote status:in-progress before its run marker, and a
+        deleted comment can do the same to any item. No finish step can pick
+        such an item up, so the Crew that routing sends it to puts it back. A
+        live run anywhere in this project means the item may still be starting,
+        so the pass waits. The notice carries a marker of its own, so a retry
+        after a failed label write never posts it twice; a QA notice is tied to
+        the head commit it recovered.
+        """
+        if live_runs(self.runs):
+            return
+        for issue in issues:
+            if "pull_request" in issue or L_PROGRESS not in label_names(issue):
+                continue
+            policy = self.policy(issue)
+            if not self.takes(policy["harness"], policy):
+                continue
+            n = issue["number"]
+            comments = self.gh.comments(n)
+            if latest_marker(comments, "dev"):
+                continue
+            if latest_marker(comments, "recovery") is None:
+                self.gh.comment(n, "This ticket was `status:in-progress` but had no run marker, "
+                                   "so it was left over from an interrupted dispatcher tick. "
+                                   "Returned it to `status:ready`.\n\n"
+                                   + make_marker({"kind": "recovery", "crew": self.me}))
+                self.say(f"#{n}: recovered a ticket with no run marker")
+            self.gh.set_status(n, L_READY, L_PROGRESS)
+        for pr in prs:
+            if L_QA_RUNNING not in label_names(pr):
+                continue
+            if self.own_ticket_issue(pr) is None:
+                continue
+            policy = self.pr_policy(pr)
+            if not self.takes(self.approver(policy), policy):
+                continue
+            sha = (self.pull(pr["number"]).get("head") or {}).get("sha")
+            if not sha:
+                continue
+            n = pr["number"]
+            comments = self.gh.comments(n)
+            if any(m.get("sha") == sha for m in all_markers(comments, "qa")):
+                continue  # a QA run covers this head; finishing it is not recovery
+            if not any(m.get("sha") == sha for m in all_markers(comments, "recovery")):
+                self.gh.comment(n, f"This PR was `status:qa-running` but had no QA run marker for "
+                                   f"`{sha[:7]}`, so it was left over from an interrupted dispatcher "
+                                   "tick. Returned it to `needs-qa`.\n\n"
+                                   + make_marker({"kind": "recovery", "sha": sha,
+                                                  "crew": self.me}))
+                self.say(f"PR #{n}: recovered a review with no run marker")
+            self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
 
     # 1 ─ dev and fix runs finished → push and open/update PR
     def finish_dev_runs(self, issues: list[dict], prs: list[dict], runs: dict) -> None:
@@ -3522,12 +3578,12 @@ class Tick:
         model = self.model_of(policy or self.pr_policy(pr))
         task_id = self.start_run(qa_spec(pr, issue), agent=self.agent_for("qa", model), workspace=QA_CLONE,
                                   name=f"qa-pr-{pr['number']}")
-        self.gh.add_labels(pr["number"], L_QA_RUNNING)
         data = {"kind": "qa", "task_id": task_id, "sha": sha, "crew": self.me}
         if model:
             data["model"] = model
         self.gh.comment(pr["number"], f"QA review started on `{self.me}` (run `{task_id}`).\n\n"
                         + make_marker(data))
+        self.gh.add_labels(pr["number"], L_QA_RUNNING)
         self.say(f"PR #{pr['number']}: QA started")
         return True
 
@@ -3598,12 +3654,12 @@ class Tick:
             spec = dev_spec(issue, role, feedback)
         task_id = self.start_run(spec, agent=self.agent_for(role, model),
                                  workspace=DEV_CLONE, name=f"fix-{issue_n}")
-        self.gh.remove_label(pr["number"], L_CHANGES)
-        self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.gh.comment(issue_n, f"Fix run started on `{self.me}` for PR #{pr['number']} (run `{task_id}`).\n\n"
                         + make_marker({"kind": "dev", "task_id": task_id, "role": role, "fix": True,
                                        "crew": self.me, "tier": tier or self.me,
                                        **({"model": model} if model else {})}))
+        self.gh.remove_label(pr["number"], L_CHANGES)
+        self.gh.set_status(issue_n, L_PROGRESS, L_REVIEW)
         self.say(f"#{issue_n}: fix run started")
 
     # 6 ─ claim new work
@@ -3638,14 +3694,14 @@ class Tick:
             model = self.model_of(self.policy(issue))
             task_id = self.start_run(dev_spec(issue, role), agent=self.agent_for(role, model),
                                       workspace=DEV_CLONE, name=f"issue-{n}")
-            self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
-            self.gh.set_status(n, L_PROGRESS, L_READY)
             routed = self.policy(issue)["harness"]
             took_over = "" if routed == self.me else f" (`{routed}` is unavailable)"
             self.gh.comment(n, f"Claimed by `{role}` on `{self.me}`{took_over}. "
                                f"Task Runner run `{task_id}` started.\n\n"
                             + make_marker({"kind": "dev", "task_id": task_id, "role": role,
                                            "crew": self.me, **({"model": model} if model else {})}))
+            self.gh.call("POST", self.gh.r(f"/issues/{n}/assignees"), {"assignees": [self.gh.login()]})
+            self.gh.set_status(n, L_PROGRESS, L_READY)
         except RuntimeError as exc:
             if not self.transient(f"#{n}: claim", exc):
                 self.block(n, f"The dispatcher could not start this issue: {http_reason(exc)}. "

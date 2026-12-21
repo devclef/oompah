@@ -225,6 +225,14 @@ names the Crew that started it, and only that Crew finishes it. For everything
 else (claiming, starting a fix or a review, merging) each Crew computes the same
 policy and acts only when the answer is its own name.
 
+An older release wrote the status label before the run marker, so a tick that
+died in between left an item in progress with no marker; a deleted marker comment
+does the same. When no run of the project is live, only the Crew that routing
+gives such an item to recovers it, returning a `status:in-progress` issue with no
+dev marker to `status:ready` or a dispatcher PR in `status:qa-running` with no QA
+marker for its head to `needs-qa`, and the recovery notice carries its own marker
+(with the head SHA for QA), so a retry does not post it twice.
+
 Each Crew writes a heartbeat comment to the status issue (`control.status_issue`)
 every few minutes. A harness counts as down when its Crew has been silent for
 longer than `fallback.after_minutes`, or when a run of its failed with an

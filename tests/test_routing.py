@@ -352,6 +352,126 @@ class Races(Base):
         self.assertFalse(d.rejoining({"previous_at": NOW - timedelta(minutes=4)}, NOW))
 
 
+class StartMarkerOrder(Base):
+    """A start writes its run marker before any label names the run."""
+
+    def assert_marker_first(self, gh, kind, n, expected_writes):
+        markers = [e for e in gh.events if e[0] == "comment" and e[1] == n
+                   and d.latest_marker([{"body": e[2]}], kind)]
+        self.assertEqual(len(markers), 1, gh.events)
+        writes = [e for e in gh.events
+                  if e[0] in ("status", "label+", "label-")
+                  or (e[0] == "POST" and e[1].endswith("/assignees"))]
+        self.assertEqual(writes, expected_writes, gh.events)
+        marker_at = gh.events.index(markers[0])
+        for write in writes:
+            self.assertLess(marker_at, gh.events.index(write), gh.events)
+
+    def test_claim_marker_precedes_the_assignee_and_status(self):
+        gh = RecGH([issue(1, ["status:ready", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        self.assertTrue(tick.claim(gh.issue_list, []))
+        self.assert_marker_first(gh, "dev", 1, [
+            ("POST", "/issues/1/assignees"),
+            ("status", 1, "status:in-progress", ("status:ready",)),
+        ])
+
+    def test_fix_marker_precedes_both_status_changes(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        prs = [pr_item(1, "status:changes-requested", "agent:backend-dev")]
+        self.assertTrue(tick.start_fixes(prs, gh.issue_list))
+        self.assert_marker_first(gh, "dev", 101, [
+            ("label-", 1, "status:changes-requested"),
+            ("status", 101, "status:in-progress", ("status:in-review",)),
+        ])
+
+    def test_qa_marker_precedes_the_qa_running_label(self):
+        gh = RecGH()
+        tick = self.tick(gh, "local")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "QA_CLONE", Path(tmp)):
+            self.assertTrue(tick.start_qa([pr_item(1, "needs-qa", "agent:backend-dev")], []))
+        self.assert_marker_first(gh, "qa", 1, [("label+", 1, ("status:qa-running",))])
+
+
+class Recovery(Base):
+    """Only the Crew routing gives a markerless item recovers it, once."""
+
+    def qa_pr(self):
+        return [pr_item(1, "status:qa-running", "agent:backend-dev")]
+
+    def writes(self, gh):
+        return [e for e in gh.events if e[0] != "GET"]
+
+    def retain_notice(self, gh, n):
+        gh.comments_by[n] = [{"body": gh.has("comment", n)[0][2], "_trusted": True}]
+
+    def test_only_the_crew_the_issue_is_routed_to_recovers_it(self):
+        for me, expected in (("local", True), ("kiro", False)):
+            with self.subTest(me=me):
+                gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+                tick = self.tick(gh, me)
+                tick.recover(gh.issue_list, [])
+                self.assertEqual(bool(gh.has("comment", 7)), expected)
+                self.assertEqual(bool(gh.has("status", 7)), expected)
+                if not expected:
+                    self.assertEqual(gh.events, [])
+
+    def test_only_the_qa_reviewer_recovers_a_qa_running_pr(self):
+        routing = cfg(harness="local", reviewer="claude")
+        for me, expected in (("local", False), ("claude", True), ("kiro", False)):
+            with self.subTest(me=me):
+                gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+                tick = self.tick(gh, me, routing)
+                tick.recover([], self.qa_pr())
+                self.assertEqual(bool(gh.has("comment", 1)), expected)
+                self.assertEqual(bool(gh.has("status", 1)), expected)
+                if not expected:
+                    self.assertEqual(self.writes(gh), [])
+
+    def test_an_existing_dev_marker_leaves_the_issue_untouched(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+        gh.comments_by[7] = [marker_comment(
+            {"kind": "dev", "task_id": "t1", "role": "backend-dev", "crew": "local"})]
+        tick = self.tick(gh, "local")
+        tick.recover(gh.issue_list, [])
+        self.assertEqual(gh.events, [])
+
+    def test_a_current_head_qa_marker_leaves_the_pr_untouched(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        gh.comments_by[1] = [marker_comment(
+            {"kind": "qa", "task_id": "q1", "sha": "sha1", "crew": "local"})]
+        tick = self.tick(gh, "local")
+        tick.recover([], self.qa_pr())
+        self.assertEqual(self.writes(gh), [])
+
+    def test_repeated_issue_recovery_keeps_one_notice(self):
+        gh = RecGH([issue(7, ["status:in-progress", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        tick.recover(gh.issue_list, [])
+        self.assertEqual(len(gh.has("comment", 7)), 1)
+        self.retain_notice(gh, 7)
+        for _ in range(2):
+            gh.events.clear()
+            tick.recover(gh.issue_list, [])
+            self.assertEqual(gh.has("comment", 7), [])
+            self.assertEqual(gh.has("status", 7),
+                             [("status", 7, "status:ready", ("status:in-progress",))])
+
+    def test_repeated_qa_recovery_keeps_one_notice(self):
+        gh = RecGH([issue(101, ["status:in-review", "agent:backend-dev"])])
+        tick = self.tick(gh, "local")
+        tick.recover([], self.qa_pr())
+        self.assertEqual(len(gh.has("comment", 1)), 1)
+        self.retain_notice(gh, 1)
+        for _ in range(2):
+            gh.events.clear()
+            tick.recover([], self.qa_pr())
+            self.assertEqual(gh.has("comment", 1), [])
+            self.assertEqual(gh.has("status", 1),
+                             [("status", 1, "needs-qa", ("status:qa-running",))])
+
+
 class FinishRuns(Base):
     def test_a_crew_leaves_another_crews_dev_run_alone(self):
         gh = RecGH([issue(1, ["status:in-progress", "agent:backend-dev"])])

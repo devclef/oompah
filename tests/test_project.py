@@ -669,6 +669,55 @@ class NeverGranted(unittest.TestCase):
         })
 
 
+LEGACY_AGENTS = Path(__file__).resolve().parent / "fixtures" / "legacy_agents"
+
+
+class GrantedOwnerOnlyDeny(unittest.TestCase):
+    """A role given a path under an OWNER_ONLY entry keeps only NEVER_GRANTED denied."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        prompts = self.root / ".kiro/agents/prompts"
+        prompts.mkdir(parents=True)
+        for role in ("dev", "qa", "spec-author"):
+            (prompts / f"{role}.md").write_text(role.upper() + "\n")
+        (prompts / "common.md").write_text("COMMON\n")
+        self.data = {
+            "shared": ["README.md"],
+            "roles": {"dev": ["src/**"], "spec-author": [".kiro/specs/**"]},
+            "owner_only": ["tools/pr_policy.py"],
+        }
+
+    def deny(self, paths):
+        data = dict(self.data, roles={"dev": paths})
+        return project.build(self.root, "dev", data)["permissions"]["rules"][2]["match"]
+
+    def test_ci_and_check_script_grants_deny_only_the_policy_rules(self):
+        deny = self.deny(["src/**", ".github/workflows/ci.yml", "scripts/check.sh"])
+        self.assertNotIn(".github/**", deny)
+        self.assertNotIn("scripts/check.sh", deny)
+        self.assertIn(".github/agents.json", deny)
+        self.assertIn(".github/workflows/pr-policy.yml", deny)
+        self.assertEqual(deny, [
+            ".kiro/**", ".github/agents.json", ".github/workflows/pr-policy.yml",
+            "CLAUDE.md", "AGENTS.md", "tools/pr_policy.py"])
+
+    def test_a_prompts_grant_denies_only_the_agent_files(self):
+        deny = self.deny(["src/**", ".kiro/agents/prompts/**"])
+        self.assertIn(".kiro/agents/*.json", deny)
+        self.assertNotIn(".kiro/agents/**", deny)
+        self.assertNotIn(".kiro/**", deny)
+        self.assertIn("tools/pr_policy.py", deny)
+
+    def test_ungranted_roles_and_qa_render_the_legacy_bytes(self):
+        for role in ("dev", "qa", "spec-author"):
+            with self.subTest(role=role):
+                expected = (LEGACY_AGENTS / f"{role}.json").read_text()
+                self.assertEqual(project.render(self.root, role, self.data), expected)
+                self.assertEqual(json.dumps(project.build(self.root, role, self.data), indent=2)
+                                 + "\n", expected)
+
+
 def run_agents(root, check):
     output = io.StringIO()
     with contextlib.redirect_stdout(output):

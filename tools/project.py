@@ -123,6 +123,34 @@ def prompt_text(root: Path, role: str) -> str:
     return (prompts / f"{role}.md").read_text().rstrip() + "\n\n" + (prompts / "common.md").read_text()
 
 
+def under(path: str, entry: str) -> bool:
+    """True if path equals the OWNER_ONLY entry or lies under its folder."""
+    return path == entry or (entry.endswith("/**") and path.startswith(entry[:-2]))
+
+
+def owner_only_deny(granted: list, extras: list) -> list:
+    """The OWNER_ONLY part of a role's fs_write deny list.
+
+    A deny rule beats an allow rule, so an entry the role is given a path
+    under is dropped and only the NEVER_GRANTED paths under it stay denied, in
+    its place. .kiro/** is the exception kept from before: it is replaced at
+    the end, after the owner_only extras, by .kiro/agents/**, or by
+    .kiro/agents/*.json when the role is given a path under .kiro/agents/
+    (such as the prompts).
+    """
+    deny, tail = [], []
+    for entry in OWNER_ONLY:
+        if not any(under(p, entry) for p in granted):
+            deny.append(entry)
+        elif entry == ".kiro/**":
+            agents = any(under(p, ".kiro/agents/**") for p in granted)
+            tail = [".kiro/agents/*.json" if agents else ".kiro/agents/**"]
+        else:
+            deny += [p for p in NEVER_GRANTED if under(p, entry) and p not in deny]
+    deny += extras
+    return deny + [p for p in tail if p not in deny]
+
+
 def build(root: Path, role: str, ownership: dict) -> dict:
     validate(ownership)
     role_shell = list((ownership.get("role_shell") or {}).get(role) or [])
@@ -136,12 +164,10 @@ def build(root: Path, role: str, ownership: dict) -> dict:
         write = sorted(set(ownership["roles"][role] + list(ownership.get("shared") or [])))
         description = f"Works `agent:{role}` tickets inside its own paths."
     description = (ownership.get("descriptions") or {}).get(role) or description
-    deny = OWNER_ONLY + list(ownership.get("owner_only") or [])
-    # A deny rule beats an allow rule, so a role that agents.json gives a path
-    # under an owner-only folder is denied that folder's other usual contents
-    # by name instead of the whole folder.
-    if role != "qa" and any(p.startswith(".kiro/") for p in ownership["roles"][role]):
-        deny = [p for p in deny if p != ".kiro/**"] + [".kiro/agents/**"]
+    deny = owner_only_deny(
+        [] if role == "qa" else ownership["roles"][role],
+        list(ownership.get("owner_only") or []),
+    )
     servers = {
         name: mcp_server(spec)
         for name, spec in ((ownership.get("mcp") or {}).get(role) or {}).items()

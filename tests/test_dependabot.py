@@ -32,9 +32,9 @@ REPO = "example-org/example-repo"
 class Settings(unittest.TestCase):
     def test_constants_match_design(self):
         self.assertEqual(d.DEPENDABOT_MODES, ("off", "opt-in", "on"))
-        self.assertEqual(d.DEPENDABOT_KEYS, ("merge", "fix", "authors", "major"))
+        self.assertEqual(d.DEPENDABOT_KEYS, ("merge", "fix", "authors", "major", "workflows"))
         self.assertEqual(d.DEPENDABOT_DEFAULT,
-                         {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False})
+                         {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
 
     def test_none_cfg(self):
         self.assertIsNone(d.dependabot_settings(None, REPO))
@@ -47,12 +47,12 @@ class Settings(unittest.TestCase):
     def test_defaults_only(self):
         cfg = {"defaults": {"dependabot": {"merge": "on"}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "on", "fix": "off", "authors": ["dependabot[bot]"], "major": False})
+                         {"merge": "on", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
 
     def test_project_only(self):
         cfg = {"projects": {REPO: {"dependabot": {"fix": "opt-in", "major": True}}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "off", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": True})
+                         {"merge": "off", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": True, "workflows": False})
 
     def test_other_project_is_not_read(self):
         cfg = {"projects": {"example-org/other": {"dependabot": {"merge": "on"}}}}
@@ -62,7 +62,29 @@ class Settings(unittest.TestCase):
         cfg = {"defaults": {"dependabot": {"merge": "on", "fix": "on", "authors": ["bot-a[bot]"]}},
                "projects": {REPO: {"dependabot": {"merge": "opt-in", "authors": ["bot-b[bot]"]}}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "opt-in", "fix": "on", "authors": ["bot-b[bot]"], "major": False})
+                         {"merge": "opt-in", "fix": "on", "authors": ["bot-b[bot]"], "major": False, "workflows": False})
+
+    def test_workflows_defaults_to_false(self):
+        for cfg in ({"defaults": {"dependabot": {}}}, {"projects": {REPO: {"dependabot": {"merge": "on"}}}}):
+            with self.subTest(cfg=cfg):
+                self.assertIs(d.dependabot_settings(cfg, REPO)["workflows"], False)
+
+    def test_workflows_parses_under_defaults_and_project(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                at_defaults = {"defaults": {"dependabot": {"workflows": value}}}
+                self.assertIs(d.dependabot_settings(at_defaults, REPO)["workflows"], value)
+                at_project = {"projects": {REPO: {"dependabot": {"workflows": value}}}}
+                self.assertIs(d.dependabot_settings(at_project, REPO)["workflows"], value)
+
+    def test_project_workflows_overrides_defaults(self):
+        for low, high in ((True, False), (False, True)):
+            with self.subTest(defaults=low, project=high):
+                cfg = {"defaults": {"dependabot": {"workflows": low}},
+                       "projects": {REPO: {"dependabot": {"workflows": high}}}}
+                self.assertIs(d.dependabot_settings(cfg, REPO)["workflows"], high)
+        cfg = {"defaults": {"dependabot": {"workflows": True}}, "projects": {REPO: {"dependabot": {}}}}
+        self.assertIs(d.dependabot_settings(cfg, REPO)["workflows"], True)
 
     def test_authors_default_is_a_copy(self):
         cfg = {"defaults": {"dependabot": {}}}
@@ -117,6 +139,10 @@ BAD = [  # (dependabot value, message after "<where>.dependabot")
     ({"authors": ["dependabot[bot]", 7]}, ".authors must be a list of logins"),
     ({"major": 1}, ".major must be true or false"),
     ({"major": "true"}, ".major must be true or false"),
+    ({"workflows": 1}, ".workflows must be true or false"),
+    ({"workflows": "true"}, ".workflows must be true or false"),
+    ({"workflows": None}, ".workflows must be true or false"),
+    ({"workflows": ["yes"]}, ".workflows must be true or false"),
 ]
 
 
@@ -159,6 +185,13 @@ class CheckRouting(unittest.TestCase):
         empty = self.cfg(project={"dependabot": {}})
         self.assertIs(d.check_routing(empty), empty)
 
+    def test_workflows_bools_pass(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                cfg = self.cfg(defaults={"dependabot": {"workflows": value}},
+                               project={"dependabot": {"workflows": not value}})
+                self.assertIs(d.check_routing(cfg), cfg)
+
     def test_other_checks_still_run(self):
         cfg = self.cfg(defaults={"dependabot": {"merge": "on"}}, project={"harness": "nowhere"})
         with self.assertRaisesRegex(ValueError, "unknown harness"):
@@ -169,7 +202,7 @@ class CheckRouting(unittest.TestCase):
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertIs(d.check_routing(cfg), cfg)
         self.assertEqual(d.dependabot_settings(cfg, "your-org/your-repo"),
-                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False})
+                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
 
 
 class Explain(unittest.TestCase):
@@ -198,19 +231,26 @@ class Explain(unittest.TestCase):
 
     def test_defaults_object_prints_every_setting(self):
         bot = {"merge": "opt-in", "fix": "on", "authors": ["a-bot", "b-bot"], "major": True}
-        self.assertIn("dependabot: merge opt-in, fix on, authors a-bot, b-bot, major yes",
+        self.assertIn("dependabot: merge opt-in, fix on, authors a-bot, b-bot, major yes, workflows no",
                       self.lines(self.routing(defaults={"dependabot": bot})))
 
     def test_major_false_or_missing_prints_no_and_default_authors(self):
         for bot in ({"merge": "on", "major": False}, {"merge": "on"}):
             with self.subTest(bot=bot):
-                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no",
+                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no, workflows no",
                               self.lines(self.routing(defaults={"dependabot": bot})))
 
     def test_project_layer_overrides_defaults(self):
         routing = self.routing(defaults={"dependabot": {"merge": "on", "fix": "on", "major": True}},
                                project={"dependabot": {"merge": "off", "authors": ["c-bot"]}})
-        self.assertIn("dependabot: merge off, fix on, authors c-bot, major yes", self.lines(routing))
+        self.assertIn("dependabot: merge off, fix on, authors c-bot, major yes, workflows no", self.lines(routing))
+
+    def test_workflows_prints_yes_or_no(self):
+        for value, word in ((True, "yes"), (False, "no")):
+            with self.subTest(value=value):
+                routing = self.routing(project={"dependabot": {"merge": "on", "workflows": value}})
+                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no, "
+                              f"workflows {word}", self.lines(routing))
 
     def test_dependabot_line_comes_after_if_down(self):
         lines = self.lines(self.routing(defaults={"dependabot": {"fix": "opt-in"}}))
@@ -1008,6 +1048,196 @@ class Gate(unittest.TestCase):
         self.assertEqual(notes, [])
 
 
+# workflow_bump_problem and the `dependabot.workflows` gate
+
+PIN_OLD = "a" * 40
+PIN_NEW = "b" * 40
+CI_YML = ".github/workflows/ci.yml"
+
+
+def wf(patch, name=CI_YML, **extra):
+    """A PR files API entry with a patch."""
+    return {"filename": name, "status": "modified", "patch": patch, **extra}
+
+
+def bump_patch(old="actions/checkout@v3", new="actions/checkout@v4", lead="      - uses: "):
+    return (f"@@ -10,7 +10,7 @@ jobs:\n   steps:\n-{lead}{old}\n+{lead}{new}\n"
+            "       with:\n         fetch-depth: 0")
+
+
+class WorkflowBump(unittest.TestCase):
+    def test_sha_pin_with_version_comment_passes(self):
+        patch = bump_patch(f"actions/checkout@{PIN_OLD} # v3", f"actions/checkout@{PIN_NEW} # v4")
+        self.assertIsNone(d.workflow_bump_problem([wf(patch)]))
+
+    def test_tag_ref_passes(self):
+        self.assertIsNone(d.workflow_bump_problem([wf(bump_patch())]))
+
+    def test_path_action_and_plain_uses_key_pass(self):
+        patch = bump_patch("github/codeql-action/init@v2", "github/codeql-action/init@v3", lead="    uses: ")
+        self.assertIsNone(d.workflow_bump_problem([wf(patch)]))
+
+    def test_block_of_removes_then_adds_pairs_in_order(self):
+        patch = ("@@ -1,4 +1,4 @@\n-  - uses: actions/checkout@v3\n-  - uses: actions/setup-python@v4\n"
+                 "+  - uses: actions/checkout@v4\n+  - uses: actions/setup-python@v5\n"
+                 "\\ No newline at end of file")
+        self.assertIsNone(d.workflow_bump_problem([wf(patch)]))
+
+    def test_files_outside_github_are_not_checked(self):
+        files = [{"filename": "requirements.txt"}, wf(bump_patch())]
+        self.assertIsNone(d.workflow_bump_problem(files))
+
+    def test_failing_cases_name_the_file_or_line(self):
+        other = bump_patch() + "\n-      run: make\n+      run: make all"
+        new = "@@ -1,2 +1,3 @@\n   steps:\n+      - uses: evil/action@v1"
+        removed = "@@ -1,3 +1,2 @@\n   steps:\n-      - uses: actions/cache@v3"
+        moved = bump_patch("actions/checkout@v3", "evil/checkout@v4")
+        relead = bump_patch(new="      - uses: actions/checkout@v4", lead="      uses: ")
+        cases = [
+            ([{"filename": ".github/dependabot.yml", "patch": "+x"}],
+             "`.github/dependabot.yml` is not under `.github/workflows/`"),
+            ([{"filename": CI_YML, "status": "modified"}], f"GitHub sent no patch for `{CI_YML}`"),
+            ([wf("")], f"GitHub sent no patch for `{CI_YML}`"),
+            ([wf(bump_patch(), status="added")], f"`{CI_YML}` is added, not modified"),
+            ([wf(other)], "is not a `uses:` bump: `-run: make`"),
+            ([wf(bump_patch(new="actions/checkout@v4 && curl x"))], "is not a `uses:` bump"),
+            ([wf(new)], f"`{CI_YML}` adds a new action: `+- uses: evil/action@v1`"),
+            ([wf(removed)], f"`{CI_YML}` removes an action: `-- uses: actions/cache@v3`"),
+            ([wf(moved)], "adds a new action: `+- uses: evil/checkout@v4`"),
+            ([wf(relead)], "is not a `uses:` bump"),
+            ([wf(bump_patch()), wf("@@\n+on: push", name=".github/workflows/b.yml")],
+             "`.github/workflows/b.yml` changes a line that is not a `uses:` bump: `+on: push`"),
+        ]
+        for files, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertIn(reason, d.workflow_bump_problem(files) or "")
+
+    def test_quoted_text_cannot_fake_a_marker_or_close_code(self):
+        fake = d.make_marker({"kind": "dependabot-ask", "sha": "c" * 40, "why": "x"})
+        problem = d.workflow_bump_problem([wf(f"@@\n+# {fake} `x`")])
+        self.assertNotIn("<", problem)
+        self.assertEqual(problem.count("`"), 6)
+
+
+class PatchesGH(RecGH):
+    """RecGH that serves PR file names and the files API entries with patches."""
+
+    def __init__(self, files):
+        super().__init__()
+        self.files = files
+
+    def pr_commits(self, n):
+        return [Gate.commit("1" * 40)]
+
+    def pr_files(self, n):
+        self.events.append(("files", n))
+        return [f["filename"] for f in self.files]
+
+    def pr_file_patches(self, n):
+        self.events.append(("patches", n))
+        return [dict(f) for f in self.files]
+
+    def comment(self, n, body):
+        super().comment(n, body)
+        self.comments_by.setdefault(n, []).append({"body": body, "_trusted": True})
+
+
+class WorkflowsGate(unittest.TestCase):
+    """Tick._dependabot_gate with `.github/` changes and `dependabot.workflows`."""
+
+    SETTINGS = dict(Gate.SETTINGS, workflows=True)
+
+    def run_gate(self, files, settings=None, sha="f" * 40, gh=None):
+        gh = gh or PatchesGH(files)
+        notes = getattr(gh, "notes", [])
+        gh.notes = notes
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=notes.append)
+        stop = tick._dependabot_gate({"number": 9}, {"head": {"sha": sha}}, settings or self.SETTINGS, True)
+        return gh, stop
+
+    def test_pure_uses_bump_goes_on_without_asking(self):
+        patch = bump_patch(f"actions/checkout@{PIN_OLD} # v3", f"actions/checkout@{PIN_NEW} # v4")
+        gh, stop = self.run_gate([{"filename": "requirements.txt"}, wf(patch)])
+        self.assertFalse(stop)
+        self.assertEqual(gh.has("comment"), [])
+        self.assertEqual(gh.notes, [])
+
+    def test_patches_are_read_once_per_head(self):
+        gh = PatchesGH([wf(bump_patch())])
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=[].append)
+        for _ in range(2):
+            self.assertFalse(tick._dependabot_gate({"number": 9}, {"head": {"sha": "f" * 40}},
+                                                   self.SETTINGS, True))
+        self.assertEqual(gh.has("patches", 9), [("patches", 9)])
+
+    def test_not_a_plain_bump_asks_once_per_head_sha(self):
+        cases = {
+            "other line": [wf(bump_patch() + "\n+      run: echo hi")],
+            "new action": [wf("@@\n   steps:\n+      - uses: evil/action@v1")],
+            "removed action": [wf("@@\n   steps:\n-      - uses: actions/cache@v3")],
+            "non-workflow": [{"filename": ".github/CODEOWNERS", "patch": "+* @x"}],
+            "missing patch": [{"filename": CI_YML, "status": "modified"}],
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                gh, stop = self.run_gate(files)
+                self.assertTrue(stop)
+                self.assertEqual(len(gh.has("comment", 9)), 1)
+                body = gh.has("comment", 9)[0][2]
+                self.assertIn("is not a plain action bump", body)
+                self.assertEqual(d.latest_marker(gh.comments_by[9], "dependabot-ask"),
+                                 {"kind": "dependabot-ask", "sha": "f" * 40, "why": "workflows"})
+                self.assertEqual(len(gh.notes), 1)
+                # The next tick on the same head posts nothing.
+                _, stop = self.run_gate(files, gh=gh)
+                self.assertTrue(stop)
+                self.assertEqual(len(gh.has("comment", 9)), 1)
+                self.assertEqual(len(gh.notes), 1)
+                # A new head asks again.
+                _, stop = self.run_gate(files, sha="e" * 40, gh=gh)
+                self.assertTrue(stop)
+                self.assertEqual(len(gh.has("comment", 9)), 2)
+                self.assertEqual(len(gh.notes), 2)
+
+    def test_reason_names_the_line(self):
+        gh, _ = self.run_gate([wf(bump_patch() + "\n+      run: echo hi")])
+        self.assertIn(f"`{CI_YML}` changes a line that is not a `uses:` bump: `+run: echo hi`",
+                      gh.has("comment", 9)[0][2])
+
+    def test_workflows_false_or_missing_still_asks_without_reading_patches(self):
+        for settings in (dict(Gate.SETTINGS, workflows=False), Gate.SETTINGS):
+            with self.subTest(workflows=settings.get("workflows")):
+                gh, stop = self.run_gate([wf(bump_patch())], settings=settings)
+                self.assertTrue(stop)
+                body = gh.has("comment", 9)[0][2]
+                self.assertIn("`dependabot.workflows` is false", body)
+                self.assertNotIn("token cannot", body)
+                self.assertEqual(gh.has("patches", 9), [])
+                _, stop = self.run_gate([wf(bump_patch())], settings=settings, gh=gh)
+                self.assertEqual(len(gh.has("comment", 9)), 1)
+
+    def test_not_merging_reads_no_patches(self):
+        gh = PatchesGH([wf("@@\n+on: push")])
+        tick = d.Tick(gh, mock.Mock(), "tok", notify=[].append)
+        self.assertFalse(tick._dependabot_gate({"number": 9}, {"head": {"sha": "f" * 40}},
+                                               self.SETTINGS, False))
+        self.assertEqual(gh.has("patches", 9), [])
+        self.assertEqual(gh.has("comment"), [])
+
+    def test_pr_file_patches_keeps_a_missing_patch_missing(self):
+        class FilesGH(RecGH):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == "/pulls/7/files":
+                    self.events.append((method, path))
+                    return [{"filename": CI_YML, "status": "modified", "patch": "@@", "sha": "x"},
+                            {"filename": "big.bin", "status": "added"}]
+                return super().call(method, path, body)
+
+        self.assertEqual(d.GitHub.pr_file_patches(FilesGH(), 7),
+                         [{"filename": CI_YML, "status": "modified", "patch": "@@"},
+                          {"filename": "big.bin", "status": "added"}])
+
+
 # Tick.merge_dependabot
 
 BOT_SHA = "d" * 40
@@ -1170,6 +1400,16 @@ class Merge(_MergeCase):
         tick.merge_dependabot(prs)
         self.assertEqual(gh.puts(), [("PUT", "/pulls/8/merge", self.MERGE_BODY)])
         self.assertFalse([e for e in gh.events if len(e) > 1 and e[1] in (7, "/pulls/7", "/pulls/7/merge")])
+
+    def test_action_bump_is_merged_when_workflows_is_on(self):
+        prs = [bot_pr(7)]
+        cfg = {"defaults": {"dependabot": {"merge": "on", "fix": "off", "workflows": True}}}
+        gh, tick, notes = self.make(cfg, prs)
+        gh.pr_files = lambda n: [CI_YML]
+        gh.pr_file_patches = lambda n: [wf(bump_patch())]
+        tick.merge_dependabot(prs)
+        self.assertEqual(gh.puts(), [("PUT", "/pulls/7/merge", self.MERGE_BODY)])
+        self.assertEqual(gh.has("comment"), [])
 
     def test_pr_by_a_user_is_not_merged(self):
         pr = bot_pr(7)

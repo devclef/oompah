@@ -79,7 +79,8 @@
       "dependabot": {
         "merge": "opt-in",
         "fix": "opt-in",
-        "major": false
+        "major": false,
+        "workflows": false
       }
     }
   }

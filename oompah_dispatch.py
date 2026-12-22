@@ -678,6 +678,77 @@ def is_major_bump(commits: list[dict], authors: list[str]) -> bool:
     return not stated
 
 
+# One `uses: owner/repo[/path]@ref` line, optionally a YAML list item, with an
+# optional `# version` comment. Anything else in a workflow diff needs a human.
+_USES_LINE_RE = re.compile(
+    r"(?P<lead>\s*(?:-\s+)?uses:\s+)"
+    r"(?P<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)"
+    r"@(?P<ref>[A-Za-z0-9_./-]+)(?P<comment>\s+#\s*[A-Za-z0-9_.+-]+)?\s*")
+
+
+def _shown(text: str) -> str:
+    """Untrusted diff text made safe to quote in a comment: short, and unable to
+    close a code span or open an HTML comment (and so fake a marker)."""
+    return re.sub(r"[`<>]", "?", text.strip())[:80]
+
+
+def _bump_block_problem(name: str, removed: list[str], added: list[str]) -> str | None:
+    """Reason a run of removed/added lines is not one-to-one `uses:` ref bumps."""
+    olds = [_USES_LINE_RE.fullmatch(x) for x in removed]
+    news = [_USES_LINE_RE.fullmatch(x) for x in added]
+    for sign, lines, matches in (("-", removed, olds), ("+", added, news)):
+        for line, match in zip(lines, matches):
+            if match is None:
+                return f"`{name}` changes a line that is not a `uses:` bump: `{sign}{_shown(line)}`"
+    for old, new in zip(olds, news):
+        if (old["lead"], old["action"]) != (new["lead"], new["action"]):
+            return f"`{name}` adds a new action: `+{_shown(new.group(0))}`"
+    if len(news) > len(olds):
+        return f"`{name}` adds a new action: `+{_shown(news[len(olds)].group(0))}`"
+    if len(olds) > len(news):
+        return f"`{name}` removes an action: `-{_shown(olds[len(news)].group(0))}`"
+    return None
+
+
+def workflow_bump_problem(files: list[dict]) -> str | None:
+    """None when every changed `.github/` file is a modified file under
+    `.github/workflows/` whose patch only changes the ref (and `# version`
+    comment) of `uses:` lines, paired one-to-one on the same action path.
+    Otherwise a short reason naming the file or line. `files` are PR files API
+    entries; files outside `.github/` are not looked at."""
+    for f in files:
+        name = f.get("filename") if isinstance(f, dict) else None
+        if not isinstance(name, str):
+            return "a changed file has no name"
+        if not name.startswith(".github/"):
+            continue
+        shown = _shown(name)
+        if not name.startswith(".github/workflows/"):
+            return f"`{shown}` is not under `.github/workflows/`"
+        status = f.get("status", "modified")
+        if status != "modified":
+            return f"`{shown}` is {_shown(str(status))}, not modified"
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch.strip():
+            return f"GitHub sent no patch for `{shown}`"
+        removed: list[str] = []
+        added: list[str] = []
+        for line in patch.splitlines() + [" "]:
+            line = line.rstrip("\r")
+            if line.startswith("-"):
+                removed.append(line[1:])
+            elif line.startswith("+"):
+                added.append(line[1:])
+            elif line.startswith("\\"):
+                continue  # "\ No newline at end of file"
+            else:  # context or hunk header ends a change block
+                problem = _bump_block_problem(shown, removed, added)
+                if problem:
+                    return problem
+                removed, added = [], []
+    return None
+
+
 def label_names(item: dict) -> set[str]:
     return {lbl["name"] if isinstance(lbl, dict) else lbl for lbl in item.get("labels", [])}
 
@@ -818,6 +889,8 @@ def _normalise_dependabot_cache(raw: Any) -> dict:
             files = entry.get("files")
             if isinstance(files, list) and all(isinstance(f, str) for f in files):
                 clean["files"] = list(files)
+            if isinstance(entry.get("workflow_problem"), str):
+                clean["workflow_problem"] = entry["workflow_problem"]
             check_runs = entry.get("check_runs")
             if isinstance(check_runs, dict):
                 safe_runs = {}
@@ -2264,11 +2337,13 @@ APPROVALS = {  # the approval:<mode> label
     "review": {"review": True, "merge": "auto"},
     "human": {"merge": "human"},
 }
-# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool}
+# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool,
+#               "workflows": bool}
 #              under defaults or projects.<repo>; never under roles.
 DEPENDABOT_MODES = ("off", "opt-in", "on")
-DEPENDABOT_KEYS = ("merge", "fix", "authors", "major")
-DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False}
+DEPENDABOT_KEYS = ("merge", "fix", "authors", "major", "workflows")
+DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False,
+                                      "workflows": False}
 
 
 def _policy_layer(layer: Any) -> dict:
@@ -2789,6 +2864,12 @@ class GitHub:
 
     def pr_files(self, n: int) -> list[str]:
         return [f["filename"] for f in self.list(self.r(f"/pulls/{n}/files"))]
+
+    def pr_file_patches(self, n: int) -> list[dict]:
+        """PR files API entries: `filename`, `status` and `patch` (GitHub leaves
+        `patch` out for large or binary files)."""
+        return [{k: f[k] for k in ("filename", "status", "patch") if k in f}
+                for f in self.list(self.r(f"/pulls/{n}/files")) if isinstance(f, dict)]
 
     def comments(self, number: int) -> list[dict]:
         me = self.login()
@@ -3323,6 +3404,26 @@ class Tick:
             if isinstance(files, list) else []
         self._dep_changed()
         return entry["files"]
+
+    def _dep_workflow_problem(self, pr: dict, full: dict | None = None) -> str:
+        """Why this head's `.github/` change is not a plain action bump, or "".
+        The patches are read once per head SHA and label set; only the verdict
+        is kept."""
+        entry = self._dep_entry(pr, full)
+        cached = entry.get("workflow_problem")
+        if isinstance(cached, str):
+            return cached
+        files = self.gh.pr_file_patches(entry["pr"])
+        if not isinstance(files, list):
+            problem = "the changed files could not be read"
+        elif not any(isinstance(f, dict) and str(f.get("filename", "")).startswith(".github/")
+                     for f in files):
+            problem = "the changed files list no `.github/` file to check"
+        else:
+            problem = workflow_bump_problem(files) or ""
+        entry["workflow_problem"] = problem
+        self._dep_changed()
+        return problem
 
     def _native_github(self, method: str) -> bool:
         """True when `method` is GitHub's own implementation. Tests often replace
@@ -4361,7 +4462,8 @@ class Tick:
     def _dependabot_gate(self, pr: dict, full: dict, settings: dict, merge: bool) -> bool:
         """True when this Dependabot PR must not be acted on this tick: it has a commit
         no listed author signed, it is a major bump while `dependabot.major` is false,
-        or (when merging) it changes `.github/`. Reads only API facts and trusted
+        or (when merging) it changes `.github/` and is not a plain action bump that
+        `dependabot.workflows` allows. Reads only API facts and trusted
         markers; every notice is posted once per head SHA or once per PR."""
         n = pr["number"]
         sha = full["head"]["sha"]
@@ -4382,10 +4484,17 @@ class Tick:
                 self.say(f"PR #{n}: major Dependabot update, left to a human")
             return True
         if merge and any(p.startswith(".github/") for p in self._dep_files(pr, full)):
-            self.ask_dependabot(pr, sha, "workflows",
-                                "This Dependabot PR changes `.github/`. The dispatcher's token cannot "
-                                "merge workflow changes; merge it yourself.")
-            return True
+            if not settings.get("workflows"):
+                self.ask_dependabot(pr, sha, "workflows",
+                                    "This Dependabot PR changes `.github/` and `dependabot.workflows` "
+                                    "is false; merge it yourself.")
+                return True
+            problem = self._dep_workflow_problem(pr, full)
+            if problem:
+                self.ask_dependabot(pr, sha, "workflows",
+                                    f"This Dependabot PR changes `.github/` and is not a plain action "
+                                    f"bump: {problem}. Merge it yourself.")
+                return True
         return False
 
     def start_dependabot_fix(self, prs: list[dict], issues: list[dict]) -> bool:
@@ -5429,8 +5538,8 @@ def check_dependabot(where: str, value: Any) -> None:
         if key == "authors" and not (isinstance(item, list) and item
                                      and all(isinstance(login, str) and login for login in item)):
             raise ValueError(f"{where}.dependabot.authors must be a list of logins")
-        if key == "major" and not isinstance(item, bool):
-            raise ValueError(f"{where}.dependabot.major must be true or false")
+        if key in ("major", "workflows") and not isinstance(item, bool):
+            raise ValueError(f"{where}.dependabot.{key} must be true or false")
 
 
 def check_routing(cfg: Any) -> dict:
@@ -5808,7 +5917,8 @@ def _explain(argv: list[str]) -> int:
     bot = dependabot_settings(cfg, argv[1])
     print("dependabot: " + (
         f"merge {bot['merge']}, fix {bot['fix']}, authors {', '.join(bot['authors'])}, "
-        f"major {'yes' if bot['major'] is True else 'no'}" if bot is not None else "off"))
+        f"major {'yes' if bot['major'] is True else 'no'}, "
+        f"workflows {'yes' if bot['workflows'] is True else 'no'}" if bot is not None else "off"))
     print("limits:  " + "; ".join(
         f"{name}: max_runs {harness.get('max_runs', 1)}, "
         f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"

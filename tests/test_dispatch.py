@@ -740,43 +740,92 @@ class AutoApproveStops(unittest.TestCase):
             extra["crew"] = crew
         return self.marker("dev", "T1", **extra)
 
-    def test_refused_run_gets_one_notice_and_keeps_running(self):
+    def test_refused_run_without_a_gate_posts_nothing_and_keeps_running(self):
         gh = RecGH()
         gh.comments_by[105] = [self.dev_issue()]
         tick, _ = make_tick(gh)
         run = self.refused()
-        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
-                             [], {"T1": run})
+        for _ in range(3):
+            tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
+                                 [], {"T1": run})
         tick.crew.cancel.assert_not_called()
         self.assertEqual(gh.has("status", 105), [])
-        comments = gh.has("comment", 105)
-        self.assertEqual(len(comments), 1)
-        note = comments[0][2]
-        self.assertIn("auto_approve: false", note)
-        self.assertIn('"kind": "auto-approve-refused"', note)
-        self.assertNotIn('"kind": "paused-input"', note)
+        self.assertEqual(gh.has("comment", 105), [])
 
-        gh.comments_by[105].append({"body": note, "_trusted": True})
-        tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
-                             [], {"T1": run})
-        self.assertEqual(len(gh.has("comment", 105)), 1)
-        tick.crew.cancel.assert_not_called()
-
-    def test_gate_after_refusal_warning_does_not_repeat_the_refusal_notice(self):
+    def test_refused_dev_run_that_finishes_posts_no_refusal_notice(self):
         gh = RecGH()
         gh.comments_by[105] = [self.dev_issue()]
         tick, _ = make_tick(gh)
+        run = {"task_id": "T1", "status": "failed", "auto_approve": False,
+               "task_details": [{"status": "failed", "title": "Build"}]}
         tick.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
-                             [], {"T1": self.refused()})
-        gh.comments_by[105].append({"body": gh.has("comment", 105)[0][2], "_trusted": True})
+                             [], {"T1": run})
+        tick.crew.cancel.assert_not_called()
+        notes = [e[2] for e in gh.has("comment", 105)]
+        self.assertFalse(any("auto-approve-refused" in note for note in notes))
+        self.assertFalse(any("auto-approval" in note for note in notes))
 
+    def test_refused_qa_run_without_a_gate_posts_no_refusal_notice(self):
+        gh = RecGH()
+        gh.comments_by[5] = [self.marker("qa", "Q1", sha="sha5")]
+        tick, _ = make_tick(gh)
+        for status in ("running", "running", "failed"):
+            run = {"task_id": "Q1", "status": status, "auto_approve": False,
+                   "task_details": [{"status": "in_progress" if status == "running"
+                                     else "failed", "title": "Review"}]}
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q1": run})
+        tick.crew.cancel.assert_not_called()
+        notes = [e[2] for e in gh.has("comment", 5)]
+        self.assertFalse(any("auto-approve-refused" in note for note in notes))
+        self.assertFalse(any("auto-approval" in note for note in notes))
+
+    def test_held_run_notice_names_the_step_once_over_several_ticks(self):
+        for field in ("requires_approval", "force_approval"):
+            with self.subTest(field=field):
+                gh = RecGH()
+                gh.comments_by[105] = [self.dev_issue()]
+                tick, _ = make_tick(gh)
+                run = {"task_id": "T1", "status": "running", "auto_approve": False,
+                       "task_details": [{"status": "passed", "title": "Plan"},
+                                        {"status": "in_progress", "title": "Deploy <it>",
+                                         field: True}]}
+                for _ in range(3):
+                    tick.finish_dev_runs(
+                        [issue(105, ["status:in-progress", "agent:backend-dev"])],
+                        [], {"T1": run})
+                    for e in gh.has("comment", 105):
+                        if {"body": e[2], "_trusted": True} not in gh.comments_by[105]:
+                            gh.comments_by[105].append({"body": e[2], "_trusted": True})
+                notes = [e[2] for e in gh.has("comment", 105)]
+                self.assertEqual(len(notes), 1)
+                self.assertIn('stopped at step "Deploy &lt;it&gt;", which requires approval',
+                              notes[0])
+                self.assertEqual(notes[0].count('"kind": "auto-approve-refused"'), 1)
+                self.assertEqual(notes[0].count('"kind": "paused-input"'), 1)
+                tick.crew.cancel.assert_called_once_with("T1")
+
+    def test_approval_step_title_falls_back_and_ignores_finished_runs(self):
+        held = {"status": "running", "auto_approve": False,
+                "task_details": [{"status": "in_progress", "force_approval": True}]}
+        self.assertTrue(d.approval_waiting(held))
+        self.assertEqual(d.approval_step_title(held), "(untitled step)")
+        self.assertEqual(d.approval_step_title({"status": "passed", "auto_approve": False}),
+                         "(untitled step)")
+        long = dict(held, task_details=[{"status": "in_progress", "requires_approval": True,
+                                         "title": "x" * 300 + "\nsecond line"}])
+        self.assertEqual(len(d.approval_step_title(long)), 120)
+        self.assertNotIn("\n", d.approval_step_title(long))
+
+    def test_gate_after_old_refusal_marker_does_not_repeat_the_refusal_marker(self):
+        gh = RecGH()
+        gh.comments_by[105] = [self.dev_issue(), self.marker("auto-approve-refused", "T1")]
         later, _ = make_tick(gh)
         later.finish_dev_runs([issue(105, ["status:in-progress", "agent:backend-dev"])],
                               [], {"T1": self.refused(gate=True)})
         notes = [e[2] for e in gh.has("comment", 105)]
-        self.assertEqual(len(notes), 2)
-        self.assertEqual(sum('"kind": "auto-approve-refused"' in note for note in notes), 1)
-        self.assertEqual(sum('"kind": "paused-input"' in note for note in notes), 1)
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn('"kind": "auto-approve-refused"', notes[0])
+        self.assertIn('"kind": "paused-input"', notes[0])
         self.assertIn("requires approval", notes[-1])
 
     def test_refused_run_at_approval_gate_blocks_with_one_combined_notice(self):
@@ -4347,20 +4396,22 @@ class AutoApproveRunFlow(unittest.TestCase):
         for _ in range(2):
             _, notes = self.run_tick(gh, crew)
             self.assertEqual(crew.cancelled, [])
-            self.assertEqual(len(self.marks(gh, 79, "auto-approve-refused")), 1)
+            self.assertEqual(self.marks(gh, 79, "auto-approve-refused"), [])
             self.assertEqual(self.marks(gh, 79, "paused-input"), [])
             self.assertIn(d.L_PROGRESS, gh.states[79]["labels"])
             self.assertEqual(notes, [])
 
-        run["task_details"] = [{"status": "in_progress", "requires_approval": True}]
+        run["task_details"] = [{"status": "in_progress", "requires_approval": True,
+                                "title": "Ship it"}]
         tick, notes = self.run_tick(gh, crew)
+        self.assertIn('stopped at step "Ship it"', gh.comments(79)[-1]["body"])
         self.assertEqual(crew.cancelled, [task_id])
         self.assertIn(task_id, tick.cancel_requested)
         self.assertIn(d.L_BLOCKED, gh.states[79]["labels"])
         self.assertNotIn(d.L_PROGRESS, gh.states[79]["labels"])
         self.assertEqual(len(self.marks(gh, 79, "auto-approve-refused")), 1)
         self.assertEqual([m["task_id"] for m in self.marks(gh, 79, "paused-input")], [task_id])
-        self.assertEqual(len(gh.comments(79)), 3)  # claim, refusal, stopped
+        self.assertEqual(len(gh.comments(79)), 2)  # claim, stopped
         self.assertTrue(any("auto-approval" in note for note in notes))
 
         # A failed status write replays the old label. The run is winding down,
@@ -4368,7 +4419,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         gh.states[79]["labels"] = {d.L_PROGRESS, "agent:backend-dev"}
         self.run_tick(gh, crew)
         self.assertEqual(crew.cancelled, [task_id])
-        self.assertEqual(len(gh.comments(79)), 3)
+        self.assertEqual(len(gh.comments(79)), 2)
         self.assertEqual([name for name, _ in crew.started], ["issue-79"])
 
         # Once Task Runner drops it, the same stopped outcome finishes without a
@@ -4376,7 +4427,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         del crew.run_list[task_id]
         self.run_tick(gh, crew)
         self.assertEqual(crew.cancelled, [task_id])
-        self.assertEqual(len(gh.comments(79)), 3)
+        self.assertEqual(len(gh.comments(79)), 2)
         self.assertEqual([name for name, _ in crew.started], ["issue-79"])
         self.assertIn(d.L_BLOCKED, gh.states[79]["labels"])
 
@@ -4396,7 +4447,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         for _ in range(2):
             self.run_tick(gh, crew)
             self.assertEqual(crew.cancelled, [])
-            self.assertEqual(len(self.marks(gh, 105, "auto-approve-refused")), 1)
+            self.assertEqual(self.marks(gh, 105, "auto-approve-refused"), [])
 
         run["task_details"] = [{"status": "in_progress", "requires_approval": True}]
         self.run_tick(gh, crew)
@@ -4406,7 +4457,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         self.assertEqual([m["task_id"] for m in self.marks(gh, 105, "paused-input")], [task_id])
         self.assertEqual(d.fix_attempts(gh.comments(105)), 1)
         self.assertEqual(self.marks(gh, 105, "dev-result"), [])
-        self.assertEqual(len(gh.comments(105)), 3)  # fix start, refusal, stopped
+        self.assertEqual(len(gh.comments(105)), 2)  # fix start, stopped
 
         # Replay both item labels with the cancelled run still reported. The
         # blocked issue prevents a replacement even after the run disappears.
@@ -4418,7 +4469,7 @@ class AutoApproveRunFlow(unittest.TestCase):
             self.run_tick(gh, crew)
             self.assertEqual(crew.cancelled, [task_id])
             self.assertEqual([name for name, _ in crew.started], ["fix-105"])
-            self.assertEqual(len(gh.comments(105)), 3)
+            self.assertEqual(len(gh.comments(105)), 2)
             if run_present:
                 self.assertIn(d.L_PROGRESS, gh.states[105]["labels"])
             else:
@@ -4440,7 +4491,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         for _ in range(2):
             self.run_tick(gh, crew)
             self.assertEqual(crew.cancelled, [])
-            self.assertEqual(len(self.marks(gh, 5, "auto-approve-refused")), 1)
+            self.assertEqual(self.marks(gh, 5, "auto-approve-refused"), [])
 
         run["task_details"] = [{"status": "in_progress", "requires_approval": True}]
         self.run_tick(gh, crew)
@@ -4449,7 +4500,7 @@ class AutoApproveRunFlow(unittest.TestCase):
         self.assertNotIn(d.L_QA_RUNNING, gh.states[5]["labels"])
         self.assertEqual(len(self.marks(gh, 5, "auto-approve-refused")), 1)
         self.assertEqual([m["task_id"] for m in self.marks(gh, 5, "paused-input")], [task_id])
-        self.assertEqual(len(gh.comments(5)), 3)  # QA start, refusal, stopped
+        self.assertEqual(len(gh.comments(5)), 2)  # QA start, stopped
 
         # Replay the old status: no duplicate stop. Then queue the replacement
         # while the cancelled run is still reported: no second live review.
@@ -4459,7 +4510,7 @@ class AutoApproveRunFlow(unittest.TestCase):
             self.run_tick(gh, crew)
             self.assertEqual(crew.cancelled, [task_id])
             self.assertEqual([name for name, _ in crew.started], ["qa-pr-5"])
-            self.assertEqual(len(gh.comments(5)), 3)
+            self.assertEqual(len(gh.comments(5)), 2)
             self.assertEqual(len(self.marks(gh, 5, "auto-approve-refused")), 1)
             self.assertEqual(len(self.marks(gh, 5, "paused-input")), 1)
 

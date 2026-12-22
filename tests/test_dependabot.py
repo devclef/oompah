@@ -1774,32 +1774,42 @@ class Finish(_FixCase):
         self.assertEqual(gh.has("label-"), [])
         self.assertEqual(self.git.calls, [])
 
-    def test_refused_run_gets_one_notice_and_keeps_running(self):
+    def test_refused_run_without_a_gate_posts_nothing_and_keeps_running(self):
         gh, tick, _ = self.make()
         run = refused_run()
-        self.finish(tick, {"task-1": run})
+        for _ in range(3):
+            self.finish(tick, {"task-1": run})
         tick.crew.cancel.assert_not_called()
         self.assertEqual(gh.has("status", 7), [])
-        comments = gh.has("comment", 7)
-        self.assertEqual(len(comments), 1)
-        note = comments[0][2]
-        self.assertIn("auto_approve: false", note)
-        self.assertIn('"kind": "auto-approve-refused"', note)
-        self.assertNotIn('"kind": "paused-input"', note)
+        self.assertEqual(gh.has("comment", 7), [])
         self.assertEqual(self.results(gh), [])
-        # The fake read-back means the next tick sees the marker: no second notice.
-        self.finish(tick, {"task-1": run})
-        self.assertEqual(len(gh.has("comment", 7)), 1)
-        tick.crew.cancel.assert_not_called()
 
-    def test_gate_after_refusal_warning_does_not_repeat_the_refusal_notice(self):
+    def test_refused_run_that_finishes_posts_no_refusal_notice(self):
         gh, tick, _ = self.make()
         self.finish(tick, {"task-1": refused_run()})
-        self.finish(tick, {"task-1": refused_run(gate=True)})
+        self.finish(tick, {"task-1": {"task_id": "task-1", "status": "failed",
+                                      "auto_approve": False,
+                                      "task_details": [{"status": "failed"}]}})
+        tick.crew.cancel.assert_not_called()
         notes = [e[2] for e in gh.has("comment", 7)]
-        self.assertEqual(sum('"kind": "auto-approve-refused"' in note for note in notes), 1)
-        self.assertEqual(sum('"kind": "dependabot-ask"' in note for note in notes), 1)
-        self.assertEqual([m["commits"] for m in self.results(gh)], [False])
+        self.assertFalse(any("auto-approve-refused" in note for note in notes))
+        self.assertFalse(any("auto-approval" in note for note in notes))
+
+    def test_gate_ask_names_the_step_for_both_approval_fields(self):
+        for field in ("requires_approval", "force_approval"):
+            with self.subTest(field=field):
+                gh, tick, _ = self.make()
+                run = {"task_id": "task-1", "status": "running", "auto_approve": False,
+                       "task_details": [{"status": "in_progress", "title": "Bump lockfile",
+                                         field: True}]}
+                for _ in range(3):
+                    self.finish(tick, {"task-1": run})
+                tick.crew.cancel.assert_called_once_with("task-1")
+                asks = [e[2] for e in gh.has("comment", 7) if '"kind": "dependabot-ask"' in e[2]]
+                self.assertEqual(len(asks), 1)
+                self.assertIn('stopped at step "Bump lockfile", which requires approval',
+                              asks[0])
+                self.assertEqual([m["commits"] for m in self.results(gh)], [False])
 
     def test_refused_run_at_approval_gate_is_cancelled_recorded_and_asked_once(self):
         gh, tick, notes = self.make()
@@ -1810,12 +1820,10 @@ class Finish(_FixCase):
                                              "sha": BOT_SHA, "commits": False}])
         self.assertEqual(gh.has("status", 7), [("status", 7, d.L_BLOCKED, (d.L_PROGRESS,))])
         comments = gh.has("comment", 7)
-        self.assertEqual(len(comments), 3)
-        refusal = [e[2] for e in comments if '"kind": "auto-approve-refused"' in e[2]]
+        self.assertEqual(len(comments), 2)
         asks = [e[2] for e in comments if '"kind": "dependabot-ask"' in e[2]]
-        self.assertEqual(len(refusal), 1)
         self.assertEqual(len(asks), 1)
-        self.assertIn("requires approval", asks[0])
+        self.assertIn('step "(untitled step)", which requires approval', asks[0])
         self.assertIn("Needs a human", asks[0])
         self.assertEqual(self.asks(gh), [{"kind": "dependabot-ask", "sha": BOT_SHA,
                                           "why": "run-failed"}])
@@ -1824,7 +1832,7 @@ class Finish(_FixCase):
         later = d.Tick(gh, mock.Mock(), "tok", notify=lambda m: None, cfg=fix_cfg(), me="local")
         later.pulls = dict(tick.pulls)
         self.finish(later, {"task-1": {"status": "cancelled", "auto_approve": False}})
-        self.assertEqual(len(gh.has("comment", 7)), 3)
+        self.assertEqual(len(gh.has("comment", 7)), 2)
         tick.crew.cancel.assert_called_once_with("task-1")
         self.assertEqual(gh.has("label-", 7), [("label-", 7, d.L_PROGRESS)])
 
@@ -1961,7 +1969,7 @@ class AutoApproveDependabotFlow(unittest.TestCase):
         for _ in range(2):
             self.tick(gh, crew)
             self.assertEqual(crew.cancelled, [])
-            self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+            self.assertEqual(self.marks(gh, "auto-approve-refused"), [])
             self.assertEqual(self.marks(gh, "dependabot-ask"), [])
             self.assertEqual(self.marks(gh, "dependabot-fix-result"), [])
 
@@ -1970,10 +1978,10 @@ class AutoApproveDependabotFlow(unittest.TestCase):
         self.assertEqual(crew.cancelled, [task_id])
         self.assertIn(d.L_BLOCKED, gh.label_states[7])
         self.assertNotIn(d.L_PROGRESS, gh.label_states[7])
-        self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+        self.assertEqual(self.marks(gh, "auto-approve-refused"), [])
         self.assertEqual(len(self.marks(gh, "dependabot-fix-result")), 1)
         self.assertEqual([m["why"] for m in self.marks(gh, "dependabot-ask")], ["run-failed"])
-        self.assertEqual(len(gh.comments(7)), 5)  # CI feedback, start, refusal, result, ask
+        self.assertEqual(len(gh.comments(7)), 4)  # CI feedback, start, result, ask
 
         # The failed label write puts the PR back in front of the dispatcher.
         # The result marker finishes only that write: no new ask or cancellation.
@@ -1983,8 +1991,8 @@ class AutoApproveDependabotFlow(unittest.TestCase):
         self.assertEqual([name for name, _ in crew.started], ["dependabot-7"])
         self.assertIn(d.L_BLOCKED, gh.label_states[7])
         self.assertNotIn(d.L_PROGRESS, gh.label_states[7])
-        self.assertEqual(len(gh.comments(7)), 5)
-        self.assertEqual(len(self.marks(gh, "auto-approve-refused")), 1)
+        self.assertEqual(len(gh.comments(7)), 4)
+        self.assertEqual(self.marks(gh, "auto-approve-refused"), [])
         self.assertEqual(len(self.marks(gh, "dependabot-ask")), 1)
 
         # Once the cancelled run is gone, the blocked PR starts nothing.
@@ -1992,7 +2000,7 @@ class AutoApproveDependabotFlow(unittest.TestCase):
         self.tick(gh, crew)
         self.assertEqual(crew.cancelled, [task_id])
         self.assertEqual([name for name, _ in crew.started], ["dependabot-7"])
-        self.assertEqual(len(gh.comments(7)), 5)
+        self.assertEqual(len(gh.comments(7)), 4)
 
 
 if __name__ == "__main__":

@@ -182,6 +182,7 @@ in `defaults.dependabot`. `check_routing` refuses a `dependabot` object under an
 | `fix` | `"off"`, `"opt-in"`, `"on"` | `"off"` | Start a fix run when its checks fail. |
 | `authors` | non-empty list of logins | `["dependabot[bot]"]` | Bot accounts whose PRs count as Dependabot PRs. |
 | `major` | `true`, `false` | `false` | Also merge and fix major-version bumps. |
+| `workflows` | `true`, `false` | `false` | Also merge plain action bumps in `.github/workflows/` (see below). |
 
 `merge` and `fix` are read separately: `merge: "on"` with `fix: "off"` merges
 green PRs and leaves red ones alone. A PR counts as a Dependabot PR only when
@@ -221,8 +222,20 @@ Example, matching `routing.example.json`:
 ```
 
 `explain` prints the merged settings for the repo, for example
-`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no`, or
+`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no, workflows no`, or
 `dependabot: off` when no layer has a `dependabot` object.
+
+### Action bumps in workflow files
+
+With `workflows: true`, a Dependabot PR that changes `.github/` is merged only
+when it is a plain action bump. Every changed `.github/` file must be a modified
+file under `.github/workflows/` with a patch from GitHub. Every removed and added
+line must be `uses: owner/repo[/path]@ref`, optionally a list item, with an
+optional `# version` comment. Removed and added lines pair one-to-one on the
+same action path, and only the ref and comment change. Anything else (another
+line, a new or removed action, a file outside `.github/workflows/`, a missing
+patch) makes the dispatcher ask a human, once per head commit. The verdict is
+cached per head SHA, so the patches are read once.
 
 ### When a Dependabot PR needs a human
 
@@ -230,8 +243,8 @@ The dispatcher adds `status:blocked` to a Dependabot PR (and removes
 `status:in-progress`) when it will not go on alone. That happens when:
 
 - a commit on the PR is not from a listed author, or is not verified;
-- the PR changes `.github/` and would be merged (the token cannot merge
-  workflow changes);
+- the PR changes `.github/` and would be merged, and `workflows` is false or
+  the change is not a plain action bump (the comment names the file or line);
 - only the `policy` check failed, so a fix run cannot help;
 - no single role owns every changed file, or a changed file is owner-only;
 - the PR does not merge cleanly with `main`, so a fix run cannot reproduce CI;
@@ -278,8 +291,9 @@ These need changes no role may make (`tools/pr_policy.py`, `.github/**` and
    Dependabot with a read-only token and no Actions secrets. A project whose
    `CI OK` needs secrets stays red until you change `.github/workflows`.
 4. **Check the token's permissions.** Merging a PR that changes
-   `.github/workflows` needs Workflows write on the token. The dispatcher
-   leaves such PRs to you instead.
+   `.github/workflows` needs Workflows write on the token. With
+   `workflows: false` (the default) the dispatcher leaves such PRs to you. Set
+   `workflows: true` only once the token has that permission.
 5. **Cut the release yourself.** `oompah_loader.py` needs no change. A release
    with this feature is cut by you (`__version__`, tag), not by a task.
 

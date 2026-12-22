@@ -2264,11 +2264,13 @@ APPROVALS = {  # the approval:<mode> label
     "review": {"review": True, "merge": "auto"},
     "human": {"merge": "human"},
 }
-# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool}
+# dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool,
+#               "workflows": bool}
 #              under defaults or projects.<repo>; never under roles.
 DEPENDABOT_MODES = ("off", "opt-in", "on")
-DEPENDABOT_KEYS = ("merge", "fix", "authors", "major")
-DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False}
+DEPENDABOT_KEYS = ("merge", "fix", "authors", "major", "workflows")
+DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False,
+                                      "workflows": False}
 
 
 def _policy_layer(layer: Any) -> dict:
@@ -5429,8 +5431,8 @@ def check_dependabot(where: str, value: Any) -> None:
         if key == "authors" and not (isinstance(item, list) and item
                                      and all(isinstance(login, str) and login for login in item)):
             raise ValueError(f"{where}.dependabot.authors must be a list of logins")
-        if key == "major" and not isinstance(item, bool):
-            raise ValueError(f"{where}.dependabot.major must be true or false")
+        if key in ("major", "workflows") and not isinstance(item, bool):
+            raise ValueError(f"{where}.dependabot.{key} must be true or false")
 
 
 def check_routing(cfg: Any) -> dict:
@@ -5808,7 +5810,8 @@ def _explain(argv: list[str]) -> int:
     bot = dependabot_settings(cfg, argv[1])
     print("dependabot: " + (
         f"merge {bot['merge']}, fix {bot['fix']}, authors {', '.join(bot['authors'])}, "
-        f"major {'yes' if bot['major'] is True else 'no'}" if bot is not None else "off"))
+        f"major {'yes' if bot['major'] is True else 'no'}, "
+        f"workflows {'yes' if bot['workflows'] is True else 'no'}" if bot is not None else "off"))
     print("limits:  " + "; ".join(
         f"{name}: max_runs {harness.get('max_runs', 1)}, "
         f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"

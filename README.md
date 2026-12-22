@@ -573,6 +573,23 @@ the path `args` names. The generated `qa` agent then lists the server under
 must not call: the generated agent gets a deny rule for `<server>/<tool>`
 right after that server's allow rule.
 
+A role can be given CI, check and prompt files, which are owner-only by
+default:
+
+- List the paths under the role in `roles`, for example
+  `.github/workflows/ci.yml`, `scripts/check.sh` or `.kiro/agents/prompts/**`.
+  The role's generated agent then may write them.
+- Some files are never given to any role: `NEVER_GRANTED` in
+  `tools/project.py`, which is `.github/agents.json`,
+  `.github/workflows/pr-policy.yml` and `.kiro/agents/*.json`. They are the
+  rules a PR is checked by and the agent files that carry the permissions.
+  `python3 tools/project.py` refuses any role or `shared` path that names or
+  covers one, so `.github/**`, `.kiro/**` and `.kiro/agents/**` are refused
+  too.
+- After a role changes a prompt, the owner runs
+  `python3 tools/project.py agents <project dir>` to regenerate
+  `.kiro/agents/*.json`, then `install-agents` on each Crew.
+
 Agents are installed as `<project>-<role>` so projects don't collide on a Crew.
 Every Crew runs one check command for all projects
 (`taskrunner.test_command`), so each project keeps it at `scripts/check.sh`,

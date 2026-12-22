@@ -125,9 +125,10 @@ stopped and cancels it. It posts one comment on the issue (dev and fix runs) or
 PR (QA and Dependabot fix runs) that names the step and carries the
 `paused-input` and `auto-approve-refused` markers.
 
-Auto-approval does not widen a role's permissions. The role rules in `.github/agents.json` still limit the run: path ownership, `shell`
-and `role_shell` commands, and MCP `deny` entries. The policy check still rejects
-a PR that changes a path outside the role.
+Auto-approval does not widen a role's permissions. The role rules in
+`.github/agents.json` still limit the run: path ownership, `shell` and
+`role_shell` commands, and MCP `deny` entries. The policy check still rejects a
+PR that changes a path outside the role.
 
 A run whose Task Runner status is `paused` and whose `task_details` contain a step
 error starting exactly `Waiting on input:` has stopped to ask a question. Only the

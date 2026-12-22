@@ -597,6 +597,12 @@ NEVER_STOP_TO_ASK_RULE = (
     "not chained together. If no allowed route exists, finish everything else "
     "and record that in the notes or verdict: name the blocker and what is left."
 )
+# Appended to the "## Steps" section of every spec the dispatcher writes.
+NO_APPROVAL_STEPS = (
+    "No step may set `requires_approval` or `force_approval`: this run is unattended "
+    "and nobody can approve it. The role's permission rules in `.github/agents.json` "
+    "already limit each step."
+)
 
 
 def activate(repo: str, project: dict | None = None) -> None:
@@ -1409,6 +1415,7 @@ def dev_spec(issue: dict, role: str, feedback: str | None = None,
         "output is a commit message (recording a run, quoting a result, listing "
         "findings): the Task Runner fails any step that leaves no diff. Fold that "
         "recording into the step whose code it is about.",
+        NO_APPROVAL_STEPS,
         "",
         "## Reading the spec",
         "- Read the \"Rules for every task\" section of the spec's `tasks.md`.",
@@ -1504,6 +1511,7 @@ def dependabot_spec(pr: dict, role: str, feedback: str, commits: list[dict],
         "Do not plan a step whose only output is a commit message (recording a run, "
         "quoting a result, listing findings): the Task Runner fails any step that "
         "leaves no diff. Fold that recording into the step whose code it is about.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
@@ -1552,6 +1560,7 @@ def spec_author_spec(issue: dict, role: str, feedback: str | None = None,
         "Plan 3 steps, one file each, in this order: `requirements.md`, `design.md`, "
         "`tasks.md`, all in one new folder `.kiro/specs/NN-short-name/` where NN is the "
         "next free number. Read the code the request touches before you write.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
@@ -1602,6 +1611,7 @@ def qa_spec(pr: dict, issue: dict, paths: list[str] | None = None) -> str:
         "check each acceptance criterion, then write and commit "
         "`.qa/verdict.json` in this worktree. Do not run the check script and do not plan a "
         "step for it. CI already ran it on this commit and it is green.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Change no files except `.qa/verdict.json`.",
@@ -1746,20 +1756,18 @@ def auto_approve_refused(run: dict | None) -> bool:
     return isinstance(run, dict) and run.get("auto_approve") is False
 
 
-def approval_waiting(run: dict | None) -> bool:
-    """True for a refused run held at its current ``requires_approval`` step.
+def _needs_approval(step: dict) -> bool:
+    """True for a step marked ``requires_approval`` or ``force_approval``."""
+    return step.get("requires_approval") is True or step.get("force_approval") is True
 
-    A run started with auto-approve refused can still be given a plan with a
-    step marked ``requires_approval``. While that gate is the current
-    in-progress step the run waits for an approval nobody will give; after a
-    refusal Task Runner leaves the same step pending on a paused run. Future
-    approval steps do not count, and neither does a run paused by hand: its
-    current step is still in progress."""
+
+def _approval_gate_step(run: dict | None) -> dict | None:
+    """The approval step a refused run is held at, or None (see approval_waiting)."""
     if not auto_approve_refused(run):
-        return False
+        return None
     steps = run.get("task_details")
     if not isinstance(steps, list):
-        return False
+        return None
     status = str(run.get("status", "")).lower()
     if status == "paused":
         # Approval denial puts the gate back to pending; a hand pause leaves
@@ -1771,14 +1779,38 @@ def approval_waiting(run: dict | None) -> bool:
             state = str(step.get("status", "")).lower()
             if state in ("passed", "skipped", "cancelled"):
                 continue
-            return state == "pending" and step.get("requires_approval") is True
-        return False
+            return step if state == "pending" and _needs_approval(step) else None
+        return None
     if status == "running" or run.get("running") is True:
-        return any(isinstance(step, dict)
-                   and str(step.get("status", "")).lower() == "in_progress"
-                   and step.get("requires_approval") is True
-                   for step in steps)
-    return False
+        return next((step for step in steps
+                     if isinstance(step, dict)
+                     and str(step.get("status", "")).lower() == "in_progress"
+                     and _needs_approval(step)), None)
+    return None
+
+
+def approval_waiting(run: dict | None) -> bool:
+    """True for a refused run held at its current approval step.
+
+    A run started with auto-approve refused can still be given a plan with a
+    step marked ``requires_approval`` or ``force_approval``. While that gate is
+    the current in-progress step the run waits for an approval nobody will
+    give; after a refusal Task Runner leaves the same step pending on a paused
+    run. Future approval steps do not count, and neither does a run paused by
+    hand: its current step is still in progress."""
+    return _approval_gate_step(run) is not None
+
+
+def approval_step_title(run: dict | None) -> str:
+    """The title of the approval step a refused run is held at, safe to quote
+    in a comment: one line, at most 120 characters, and no ``<``/``>`` so a
+    step title cannot write a marker into the dispatcher's own comment."""
+    step = _approval_gate_step(run) or {}
+    title = " ".join(str(step.get("title") or "").split())
+    title = title.replace("<", "&lt;").replace(">", "&gt;").replace('"', "'")
+    if len(title) > 120:
+        title = title[:119] + "…"
+    return title or "(untitled step)"
 
 
 # Crew resumes a run after a gateway restart as a new run named "<id>~2", "<id>~3", and so on.
@@ -3534,46 +3566,31 @@ class Tick:
         return any(m.get("task_id") == task_id
                    for m in all_markers(comments, "auto-approve-refused"))
 
-    def _note_auto_approve_refused(self, number: int, task_id: str) -> bool:
-        """Post the one auto-approve-refused comment for a run.
-
-        A refusal does not stop a run by itself: the run may have no approval
-        step. If it reaches one, the stopped-run path posts the combined notice.
-        Returns True when this call posted the comment, False when the run's
-        marker was already there."""
-        if self._auto_approve_refused_seen(self.gh.comments(number), task_id):
-            return False
-        self.gh.comment(number, f"Task Runner refused auto-approval for run `{task_id}`: "
-                                "the run record has `auto_approve: false`. The dispatcher "
-                                "asked for `auto_approve: true`, so a step that requires "
-                                "approval cannot be approved here. The run continues unless "
-                                "it reaches such a step; then the dispatcher cancels it.\n\n"
-                                + make_marker({"kind": "auto-approve-refused",
-                                               "task_id": task_id, "crew": self.me}))
-        return True
-
     def _note_paused_input(self, number: int, task_id: str, question: str,
-                           *, refused: bool = False, approval_gate: bool = False) -> bool:
+                           *, refused: bool = False, approval_gate: bool = False,
+                           step_title: str = "") -> bool:
         """Post the one stopped-run comment for a task.
 
-        It quotes a paused-on-input question, describes an approval gate, or
-        both. When auto-approval was refused, the same comment also carries the
-        auto-approve-refused marker, so the two notices are never posted apart.
+        It quotes a paused-on-input question, names the approval step a refused
+        run is held at, or both. A refusal alone posts nothing: a run with no
+        approval step finishes normally. When auto-approval was refused, this
+        comment also carries the auto-approve-refused marker, once per task.
         Returns True when this call posted it, False when the task's
         paused-input marker was already there."""
         comments = self.gh.comments(number)
         if self._paused_input_seen(comments, task_id):
             return False
         shown = question.strip() or "(no question text)"
+        step = step_title or "(untitled step)"
         if question:
             body = f"Run `{task_id}` stopped to ask a question instead of finishing:\n\n> {shown}"
         elif approval_gate:
-            body = f"Run `{task_id}` stopped at a step that requires approval."
+            body = f"Run `{task_id}` stopped at step \"{step}\", which requires approval."
         else:
             body = f"Run `{task_id}` stopped before it could finish."
         if approval_gate:
-            body += ("\n\nTask Runner refused the dispatcher's request for auto-approval, "
-                     "so this `requires_approval` step cannot be approved here.")
+            body += (f"\n\nTask Runner refused the dispatcher's request for auto-approval, "
+                     f"so step \"{step}\" cannot be approved here.")
         elif refused:
             body += ("\n\nTask Runner also refused the dispatcher's request for auto-approval, "
                      "so this run cannot finish unattended.")
@@ -3787,8 +3804,6 @@ class Tick:
                     continue  # cancellation is under way; finish it before re-queueing
                 self._stop_dev_run(issue, marker, run or {}, runs)
                 continue
-            if auto_approve_refused(run):
-                self._note_auto_approve_refused(issue["number"], marker["task_id"])
             state = run_state(run)
             if state == "running":
                 continue
@@ -4063,7 +4078,8 @@ class Tick:
         refused = auto_approve_refused(run)
         self._cancel_task(runs, marker["task_id"])
         posted = self._note_paused_input(n, marker["task_id"], question,
-                                         refused=refused, approval_gate=gate)
+                                         refused=refused, approval_gate=gate,
+                                         step_title=approval_step_title(run) if gate else "")
         self.paused_items.add(n)
         self.gh.set_status(n, L_BLOCKED, L_PROGRESS)
         self._cache_status(n, L_BLOCKED, L_PROGRESS)
@@ -4090,7 +4106,8 @@ class Tick:
         refused = auto_approve_refused(run)
         comments = self.gh.comments(n)
         self._cancel_task(runs, task_id)
-        self._note_paused_input(n, task_id, question, refused=refused, approval_gate=gate)
+        self._note_paused_input(n, task_id, question, refused=refused, approval_gate=gate,
+                                step_title=approval_step_title(run) if gate else "")
         self.paused_items.add(n)
         stopped = {m.get("task_id") for m in all_markers(comments, "paused-input")
                    if m.get("task_id")}
@@ -4149,8 +4166,6 @@ class Tick:
                     continue  # cancellation is under way; finish it before re-queueing
                 self._stop_qa_run(pr, marker, run or {}, runs)
                 continue
-            if auto_approve_refused(run):
-                self._note_auto_approve_refused(pr["number"], marker["task_id"])
             state = run_state(run)
             if state == "running":
                 continue
@@ -4531,8 +4546,6 @@ class Tick:
             # Already recorded on an earlier tick whose label change failed: finish that only.
             self.gh.remove_label(n, L_PROGRESS)
             return
-        if auto_approve_refused(run):
-            self._note_auto_approve_refused(n, task_id)
         if approval_waiting(run):
             # A refused run at its current requires_approval step is waiting for
             # somebody who is not there. Cancel it, record the attempt and ask
@@ -4542,7 +4555,8 @@ class Tick:
             self._dependabot_result(n, marker, False)
             self.ask_dependabot(
                 pr, sha, "run-failed",
-                f"The Dependabot fix run `{task_id}` stopped at a step that requires "
+                f"The Dependabot fix run `{task_id}` stopped at step "
+                f"\"{approval_step_title(run)}\", which requires "
                 "approval. Task Runner refused the dispatcher's request for "
                 "auto-approval, so this step cannot be approved here.")
             self._cache_status(n, L_BLOCKED, L_PROGRESS)

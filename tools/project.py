@@ -31,6 +31,14 @@ from pathlib import Path
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 OWNER_ONLY = [".kiro/**", ".github/**", "scripts/check.sh", "CLAUDE.md", "AGENTS.md"]
+# Never given to any role, whatever agents.json says: .github/agents.json and
+# .github/workflows/pr-policy.yml are the rules a PR is checked by, and
+# .kiro/agents/*.json are the generated agent files that carry the permission
+# rules. tools/pr_policy.py may import this list.
+NEVER_GRANTED = [".github/agents.json", ".github/workflows/pr-policy.yml", ".kiro/agents/*.json"]
+# A sample name for each NEVER_GRANTED pattern, so a role pattern such as
+# .kiro/agents/** is caught even though it does not match "*.json" itself.
+NEVER_GRANTED_SAMPLES = [".kiro/agents/dev.json"]
 GIT_SHELL = [
     "git status*", "git diff*", "git log*", "git show*", "git add *", "git commit *",
     "git merge*", "git rev-parse*", "git ls-files*", "ls*", "mkdir *", "pwd",
@@ -44,12 +52,31 @@ DENY_SHELL = [
 ROLE_MAPS = ("mcp", "hooks", "role_shell")
 
 
+def never_granted_hit(pattern: str) -> str | None:
+    """The NEVER_GRANTED path a role pattern would match, or None."""
+    # Imported here so tools/pr_policy.py can later import this module back.
+    from pr_policy import glob_to_regex
+
+    regex = glob_to_regex(pattern)
+    for path in NEVER_GRANTED + NEVER_GRANTED_SAMPLES:
+        if path == pattern or regex.match(path):
+            return path
+    return None
+
+
 def validate(ownership: dict) -> None:
     """Reject per-role maps that name an unknown role or an unusable MCP server.
 
     `qa` is implicit: agents.json need not list it under `roles`.
     """
     known = set(ownership.get("roles") or {}) | {"qa"}
+    granted = [("shared", p) for p in ownership.get("shared") or []]
+    for role, paths in (ownership.get("roles") or {}).items():
+        granted += [(role, p) for p in paths or []]
+    for role, pattern in granted:
+        hit = never_granted_hit(pattern)
+        if hit:
+            raise ValueError(f"roles: {role!r} path {pattern!r} covers {hit!r}, which no role may be given")
     for key in ROLE_MAPS:
         value = ownership.get(key)
         if value is None:

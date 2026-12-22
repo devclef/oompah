@@ -619,6 +619,56 @@ class ReadmeAgentsExample(unittest.TestCase):
             self.assertNotIn(pattern, dev_shell)
 
 
+class NeverGranted(unittest.TestCase):
+    """No role, qa or shared may be given a path in project.NEVER_GRANTED."""
+
+    def assert_rejected(self, ownership, pattern):
+        with self.assertRaises(ValueError) as caught:
+            project.validate(ownership)
+        self.assertIn(pattern, str(caught.exception))
+
+    def test_the_list_names_the_policy_rules_and_agent_files(self):
+        self.assertEqual(project.NEVER_GRANTED, [
+            ".github/agents.json", ".github/workflows/pr-policy.yml", ".kiro/agents/*.json"])
+
+    def test_agents_json_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": ["src/**", ".github/agents.json"]}},
+                             ".github/agents.json")
+
+    def test_the_pr_policy_workflow_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/workflows/pr-policy.yml"]}},
+                             ".github/workflows/pr-policy.yml")
+
+    def test_the_agent_files_pattern_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/*.json"]}}, ".kiro/agents/*.json")
+
+    def test_github_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/**"]}}, ".github/**")
+
+    def test_workflows_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/workflows/**"]}}, ".github/workflows/**")
+
+    def test_kiro_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/**"]}}, ".kiro/**")
+
+    def test_kiro_agents_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/**"]}}, ".kiro/agents/**")
+
+    def test_one_agent_file_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/dev.json"]}}, ".kiro/agents/dev.json")
+
+    def test_qa_and_shared_are_checked_too(self):
+        self.assert_rejected({"roles": {"dev": ["src/**"], "qa": [".github/**"]}}, ".github/**")
+        self.assert_rejected({"shared": [".kiro/**"], "roles": {"dev": ["src/**"]}}, ".kiro/**")
+
+    def test_ci_check_script_and_prompts_may_be_granted(self):
+        project.validate({
+            "shared": ["README.md"],
+            "roles": {"dev": ["src/**", ".github/workflows/ci.yml", "scripts/check.sh",
+                              ".kiro/agents/prompts/**", ".kiro/specs/**"]},
+        })
+
+
 def run_agents(root, check):
     output = io.StringIO()
     with contextlib.redirect_stdout(output):

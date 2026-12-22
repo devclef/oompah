@@ -115,14 +115,17 @@ projects. A run starts only when both allow it. `explain` prints both.
 
 ### Runs that stop to ask
 
-Every start asks Task Runner for `auto_approve: true`. When the run record says
-`auto_approve: false`, the dispatcher posts one `auto-approve-refused` marker
-comment on the issue (dev and fix runs) or PR (QA and Dependabot fix runs).
-The run may continue: it is only refused the approval prompt, and it may have
-no step that needs one.
-If it reaches its current `requires_approval` step, the dispatcher treats it as
-stopped and cancels it. Auto-approval does not widen a role's permissions. The
-role rules in `.github/agents.json` still limit the run: path ownership, `shell`
+Every start asks Task Runner for `auto_approve: true`. Crew refuses auto-approval
+for runs started by its cron, so every run comes back with `auto_approve: false`.
+The dispatcher therefore tells each spec it writes that no step may set
+`requires_approval` or `force_approval`. A refused run with no such step
+finishes normally, and nothing is posted for the refusal alone.
+If a refused run is still held at such a step, the dispatcher treats it as
+stopped and cancels it. It posts one comment on the issue (dev and fix runs) or
+PR (QA and Dependabot fix runs) that names the step and carries the
+`paused-input` and `auto-approve-refused` markers.
+
+Auto-approval does not widen a role's permissions. The role rules in `.github/agents.json` still limit the run: path ownership, `shell`
 and `role_shell` commands, and MCP `deny` entries. The policy check still rejects
 a PR that changes a path outside the role.
 

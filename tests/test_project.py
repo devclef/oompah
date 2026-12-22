@@ -165,6 +165,21 @@ class PromptTemplates(unittest.TestCase):
                 for phrase in NEVER_STOP_PHRASES:
                     self.assertIn(phrase, prompt)
 
+    def test_common_prompt_names_every_never_granted_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        with contextlib.redirect_stdout(io.StringIO()):
+            project.init(root, "demo", "GUIDE.md")
+        texts = {"template": (PROMPTS / "common.md").read_text(),
+                 "rendered": (root / ".kiro" / "agents" / "prompts" / "common.md").read_text()}
+        for where, text in texts.items():
+            with self.subTest(prompt=where):
+                for path in project.NEVER_GRANTED:
+                    self.assertIn(f"`{path}`", text)
+                self.assertIn("unless `.github/agents.json` gives that path to your role", text)
+                self.assertIn("even if your role is given them", text)
+
 
 class PausedRunDocs(unittest.TestCase):
     def test_readme_documents_cancellation_slots_retry_and_attempts(self):
@@ -617,6 +632,105 @@ class ReadmeAgentsExample(unittest.TestCase):
         for pattern in self.example["role_shell"]["qa"]:
             self.assertIn(pattern, qa_shell)
             self.assertNotIn(pattern, dev_shell)
+
+
+class NeverGranted(unittest.TestCase):
+    """No role, qa or shared may be given a path in project.NEVER_GRANTED."""
+
+    def assert_rejected(self, ownership, pattern):
+        with self.assertRaises(ValueError) as caught:
+            project.validate(ownership)
+        self.assertIn(pattern, str(caught.exception))
+
+    def test_the_list_names_the_policy_rules_and_agent_files(self):
+        self.assertEqual(project.NEVER_GRANTED, [
+            ".github/agents.json", ".github/workflows/pr-policy.yml", ".kiro/agents/*.json"])
+
+    def test_agents_json_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": ["src/**", ".github/agents.json"]}},
+                             ".github/agents.json")
+
+    def test_the_pr_policy_workflow_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/workflows/pr-policy.yml"]}},
+                             ".github/workflows/pr-policy.yml")
+
+    def test_the_agent_files_pattern_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/*.json"]}}, ".kiro/agents/*.json")
+
+    def test_github_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/**"]}}, ".github/**")
+
+    def test_workflows_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".github/workflows/**"]}}, ".github/workflows/**")
+
+    def test_kiro_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/**"]}}, ".kiro/**")
+
+    def test_kiro_agents_folder_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/**"]}}, ".kiro/agents/**")
+
+    def test_one_agent_file_is_rejected(self):
+        self.assert_rejected({"roles": {"dev": [".kiro/agents/dev.json"]}}, ".kiro/agents/dev.json")
+
+    def test_qa_and_shared_are_checked_too(self):
+        self.assert_rejected({"roles": {"dev": ["src/**"], "qa": [".github/**"]}}, ".github/**")
+        self.assert_rejected({"shared": [".kiro/**"], "roles": {"dev": ["src/**"]}}, ".kiro/**")
+
+    def test_ci_check_script_and_prompts_may_be_granted(self):
+        project.validate({
+            "shared": ["README.md"],
+            "roles": {"dev": ["src/**", ".github/workflows/ci.yml", "scripts/check.sh",
+                              ".kiro/agents/prompts/**", ".kiro/specs/**"]},
+        })
+
+
+LEGACY_AGENTS = Path(__file__).resolve().parent / "fixtures" / "legacy_agents"
+
+
+class GrantedOwnerOnlyDeny(unittest.TestCase):
+    """A role given a path under an OWNER_ONLY entry keeps only NEVER_GRANTED denied."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        prompts = self.root / ".kiro/agents/prompts"
+        prompts.mkdir(parents=True)
+        for role in ("dev", "qa", "spec-author"):
+            (prompts / f"{role}.md").write_text(role.upper() + "\n")
+        (prompts / "common.md").write_text("COMMON\n")
+        self.data = {
+            "shared": ["README.md"],
+            "roles": {"dev": ["src/**"], "spec-author": [".kiro/specs/**"]},
+            "owner_only": ["tools/pr_policy.py"],
+        }
+
+    def deny(self, paths):
+        data = dict(self.data, roles={"dev": paths})
+        return project.build(self.root, "dev", data)["permissions"]["rules"][2]["match"]
+
+    def test_ci_and_check_script_grants_deny_only_the_policy_rules(self):
+        deny = self.deny(["src/**", ".github/workflows/ci.yml", "scripts/check.sh"])
+        self.assertNotIn(".github/**", deny)
+        self.assertNotIn("scripts/check.sh", deny)
+        self.assertIn(".github/agents.json", deny)
+        self.assertIn(".github/workflows/pr-policy.yml", deny)
+        self.assertEqual(deny, [
+            ".kiro/**", ".github/agents.json", ".github/workflows/pr-policy.yml",
+            "CLAUDE.md", "AGENTS.md", "tools/pr_policy.py"])
+
+    def test_a_prompts_grant_denies_only_the_agent_files(self):
+        deny = self.deny(["src/**", ".kiro/agents/prompts/**"])
+        self.assertIn(".kiro/agents/*.json", deny)
+        self.assertNotIn(".kiro/agents/**", deny)
+        self.assertNotIn(".kiro/**", deny)
+        self.assertIn("tools/pr_policy.py", deny)
+
+    def test_ungranted_roles_and_qa_render_the_legacy_bytes(self):
+        for role in ("dev", "qa", "spec-author"):
+            with self.subTest(role=role):
+                expected = (LEGACY_AGENTS / f"{role}.json").read_text()
+                self.assertEqual(project.render(self.root, role, self.data), expected)
+                self.assertEqual(json.dumps(project.build(self.root, role, self.data), indent=2)
+                                 + "\n", expected)
 
 
 def run_agents(root, check):

@@ -234,8 +234,10 @@ line must be `uses: owner/repo[/path]@ref`, optionally a list item, with an
 optional `# version` comment. Removed and added lines pair one-to-one on the
 same action path, and only the ref and comment change. Anything else (another
 line, a new or removed action, a file outside `.github/workflows/`, a missing
-patch) makes the dispatcher ask a human, once per head commit. The verdict is
-cached per head SHA, so the patches are read once.
+patch) makes the dispatcher ask a human, once per head commit: a
+`dependabot-ask` comment with why `workflows` that names the file or line. The
+verdict is cached per head SHA, so the patches are read once. The dispatcher's
+token needs Workflows read and write for these merges.
 
 ### When a Dependabot PR needs a human
 
@@ -291,7 +293,7 @@ These need changes no role may make (`tools/pr_policy.py`, `.github/**` and
    Dependabot with a read-only token and no Actions secrets. A project whose
    `CI OK` needs secrets stays red until you change `.github/workflows`.
 4. **Check the token's permissions.** Merging a PR that changes
-   `.github/workflows` needs Workflows write on the token. With
+   `.github/workflows` needs Workflows read and write on the token. With
    `workflows: false` (the default) the dispatcher leaves such PRs to you. Set
    `workflows: true` only once the token has that permission.
 5. **Cut the release yourself.** `oompah_loader.py` needs no change. A release

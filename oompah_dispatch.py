@@ -13,7 +13,8 @@ Each tick, for each project, it:
      them without a review, where the policy says so)
   5. starts fix runs on PRs with changes requested, on the harness the
      escalation chain names for that attempt
-  6. claims one ready, unblocked issue routed to this Crew and starts a run
+  6. claims one ready, unblocked issue routed to this Crew and starts a run,
+     unless the CI gate failed on main (then only a `fixes-main` ticket)
 
 All GitHub writes happen here, with a token granted to this script only.
 Role agents never see the token.
@@ -558,6 +559,8 @@ L_READY, L_PROGRESS, L_REVIEW, L_BLOCKED = (
 L_NEEDS_QA, L_QA_RUNNING, L_QA_PASSED, L_CHANGES = (
     "needs-qa", "status:qa-running", "status:qa-passed", "status:changes-requested")
 L_RELEASE = "release"
+# A ticket that fixes a red main is claimed even while main is red (see Tick.claim).
+L_FIXES_MAIN = "fixes-main"
 L_DEP_AUTO, L_DEP_SKIP = "dependabot:auto", "dependabot:skip"
 
 
@@ -2793,6 +2796,11 @@ class GitHub:
         if "failure" in states:
             return "failure"
         return "pending" if "pending" in states else "success"
+
+    def main_ci_state(self) -> tuple[str, str]:
+        """The head commit of main and the state of the CI gate check on it."""
+        sha = self.call("GET", self.r("/git/ref/heads/main"))["object"]["sha"]
+        return sha, self.ci_state(sha, (CI_CHECK,))
 
     def check_states(self, sha: str) -> dict[str, str]:
         """The state of each required check on a commit, keyed by check name.
@@ -5204,6 +5212,14 @@ class Tick:
         issue = pick_next_issue(issues, closed, set(), mine)
         if issue is None:
             return False
+        red = self.red_main()
+        if red and L_FIXES_MAIN not in self.labels_for(issue):
+            fixer = pick_next_issue(issues, closed, set(),
+                                    lambda i: mine(i) and L_FIXES_MAIN in self.labels_for(i))
+            if fixer is None:
+                self._note_red_main(issue, red)
+                return False
+            issue = fixer
         n, role = issue["number"], issue_role(issue)
         assert role
         try:
@@ -5232,6 +5248,39 @@ class Tick:
             return False  # the cause may be shared; don't block the rest of the queue
         self.say(f"#{n}: claimed by {role}")
         return True
+
+    def red_main(self) -> str | None:
+        """The head commit of main when its CI gate check failed, else None.
+
+        A dev run starts from main, and the Task Runner runs the project's check
+        command after every step, so on a red main every step fails on tests the
+        ticket never touched and the run spends itself fixing them. Pending (CI
+        still running after a merge, or no CI at all) does not hold. A read error
+        does not hold either: the hold is a guard, not a new way to stop the queue."""
+        try:
+            sha, state = self.gh.main_ci_state()
+        except RuntimeError as exc:
+            self.say(f"main's CI state could not be read ({http_reason(exc)}); claiming as usual")
+            return None
+        return sha if state == "failure" else None
+
+    def _note_red_main(self, issue: dict, sha: str) -> None:
+        """Tell the next ticket in line, once per main commit, why it is not claimed."""
+        n = issue["number"]
+        self.say(f"#{n}: not claimed, `{CI_CHECK}` failed on main at {sha[:7]}")
+        try:
+            if any(m.get("sha") == sha for m in all_markers(self.gh.comments(n), "red-main")):
+                return
+            self.gh.comment(n, f"Not started yet: `{CI_CHECK}` failed on `main` at `{sha[:7]}`, "
+                               "and a run that starts from a red main fails on tests this ticket "
+                               "never touched. New dev runs wait until main is green again; fix "
+                               "and review runs on open PRs carry on. A ticket that fixes main "
+                               f"can go first: give it the `{L_FIXES_MAIN}` label.\n\n"
+                            + make_marker({"kind": "red-main", "sha": sha, "crew": self.me}))
+        except RuntimeError as exc:
+            self.transient(f"#{n}: red-main note", exc)
+            return
+        self.notify(f"{NAME}: {CI_CHECK} failed on main at {sha[:7]}; new dev runs wait")
 
     def _speaks(self) -> bool:
         """One Crew speaks for a harness that is down, since its own Crew may be the one

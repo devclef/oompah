@@ -61,8 +61,18 @@ Labels that override the policy for one ticket (put them on the issue):
 | `dependabot:skip` | On a Dependabot PR: the dispatcher leaves it alone. |
 | `escalate:<name>` / `escalate:none` | Escalate to this harness only / never escalate. |
 | `fallback:<name>` / `fallback:none` | Let this harness take over when the routed one is down / wait and tell me. |
+| `fixes-main` | Claim this ticket even while main is red (see below). |
 
 A label that names an unknown harness or mode is ignored.
+
+**A red main holds new tickets.** Before claiming a ticket, the dispatcher reads
+the CI gate check (`ci_check`) on main's head commit. When it failed, no new dev
+run starts, because the Task Runner runs the check command after every step and
+each step would fail on tests the ticket never touched. The ticket next in line
+gets one comment per main commit saying why, and you are told once. Fix and
+review runs on open PRs carry on, so a PR that repairs main can still land. A
+ready ticket labelled `fixes-main` is claimed anyway (its dependencies still
+apply). A pending check (CI still running) or a failed read does not hold.
 
 To see what a ticket would do without creating it:
 

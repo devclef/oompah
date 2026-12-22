@@ -254,6 +254,32 @@ class Specs(unittest.TestCase):
                 ):
                     self.assertIn(phrase, spec)
 
+    def assert_no_approval_line_in_steps(self, spec):
+        self.assertIn("`requires_approval` or `force_approval`", d.NO_APPROVAL_STEPS)
+        self.assertEqual(spec.count(d.NO_APPROVAL_STEPS), 1)
+        steps = spec.index("\n## Steps\n")
+        after = spec.find("\n## ", steps + 1)
+        line = spec.index(d.NO_APPROVAL_STEPS)
+        self.assertLess(steps, line)
+        self.assertLess(line, after)
+
+    def test_every_run_spec_forbids_approval_steps(self):
+        pr = {"number": 7, "title": "Bump", "body": ""}
+        specs = {
+            "dev": d.dev_spec(issue(3, []), "backend-dev", paths=[]),
+            "fix": d.dev_spec(issue(3, []), "backend-dev", "- blocker", paths=[]),
+            "conflict": d.dev_spec(issue(3, []), "backend-dev", "- conflict",
+                                   paths=[], conflict=True),
+            "qa": d.qa_spec({"number": 7, "title": "t"}, issue(3, []), paths=[]),
+            "spec-author": d.spec_author_spec(issue(3, []), "spec-author", paths=[]),
+            "spec-author-fix": d.spec_author_spec(issue(3, []), "spec-author",
+                                                  "- blocker", paths=[]),
+            "dependabot": d.dependabot_spec(pr, "backend-dev", "- feedback", [], paths=[]),
+        }
+        for name, spec in specs.items():
+            with self.subTest(spec=name):
+                self.assert_no_approval_line_in_steps(spec)
+
 
 class RunState(unittest.TestCase):
     def test_states(self):

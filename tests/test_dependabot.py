@@ -480,6 +480,15 @@ class Spec(unittest.TestCase):
         self.assertIn("As `backend-dev` you may create or change files only in: "
                       "`docs/**`.", spec)
 
+    def test_steps_section_forbids_approval_steps(self):
+        spec = d.dependabot_spec(self.pr(), "backend-dev", self.FEEDBACK,
+                                 self.commits(), paths=[])
+        self.assertEqual(spec.count(d.NO_APPROVAL_STEPS), 1)
+        steps = spec.index("\n## Steps\n")
+        line = spec.index(d.NO_APPROVAL_STEPS)
+        self.assertLess(steps, line)
+        self.assertLess(line, spec.index("\n## Requirements\n"))
+
     def test_missing_commit_messages_are_still_inside_the_one_data_fence(self):
         spec = d.dependabot_spec(self.pr(), "backend-dev", self.FEEDBACK, [], paths=[])
         fences = self.fences(spec)

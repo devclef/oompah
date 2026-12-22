@@ -597,6 +597,12 @@ NEVER_STOP_TO_ASK_RULE = (
     "not chained together. If no allowed route exists, finish everything else "
     "and record that in the notes or verdict: name the blocker and what is left."
 )
+# Appended to the "## Steps" section of every spec the dispatcher writes.
+NO_APPROVAL_STEPS = (
+    "No step may set `requires_approval` or `force_approval`: this run is unattended "
+    "and nobody can approve it. The role's permission rules in `.github/agents.json` "
+    "already limit each step."
+)
 
 
 def activate(repo: str, project: dict | None = None) -> None:
@@ -1409,6 +1415,7 @@ def dev_spec(issue: dict, role: str, feedback: str | None = None,
         "output is a commit message (recording a run, quoting a result, listing "
         "findings): the Task Runner fails any step that leaves no diff. Fold that "
         "recording into the step whose code it is about.",
+        NO_APPROVAL_STEPS,
         "",
         "## Reading the spec",
         "- Read the \"Rules for every task\" section of the spec's `tasks.md`.",
@@ -1504,6 +1511,7 @@ def dependabot_spec(pr: dict, role: str, feedback: str, commits: list[dict],
         "Do not plan a step whose only output is a commit message (recording a run, "
         "quoting a result, listing findings): the Task Runner fails any step that "
         "leaves no diff. Fold that recording into the step whose code it is about.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
@@ -1552,6 +1560,7 @@ def spec_author_spec(issue: dict, role: str, feedback: str | None = None,
         "Plan 3 steps, one file each, in this order: `requirements.md`, `design.md`, "
         "`tasks.md`, all in one new folder `.kiro/specs/NN-short-name/` where NN is the "
         "next free number. Read the code the request touches before you write.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Do not push, open PRs, or call GitHub. Commit your work locally.",
@@ -1602,6 +1611,7 @@ def qa_spec(pr: dict, issue: dict, paths: list[str] | None = None) -> str:
         "check each acceptance criterion, then write and commit "
         "`.qa/verdict.json` in this worktree. Do not run the check script and do not plan a "
         "step for it. CI already ran it on this commit and it is green.",
+        NO_APPROVAL_STEPS,
         "",
         "## Requirements",
         "- Change no files except `.qa/verdict.json`.",

@@ -21,7 +21,7 @@ You are one agent in {{project}}'s agent loop, run by the Kiro Crew Task Runner 
 ## Never
 
 - Never push, open PRs, create releases, or call the GitHub API or `gh`. The dispatcher does all GitHub work.
-- Never edit `.kiro/**`, `.github/**`, `scripts/check.sh`, `CLAUDE.md` or `AGENTS.md`, or any path listed under `owner_only` in `.github/agents.json`. These are owner-only.
+- Never edit `.kiro/**`, `.github/**`, `scripts/check.sh`, `CLAUDE.md` or `AGENTS.md`, or any path listed under `owner_only` in `.github/agents.json`, unless `.github/agents.json` gives that path to your role. These are owner-only. Never edit `.github/agents.json`, `.github/workflows/pr-policy.yml` or `.kiro/agents/*.json`, even if your role is given them.
 - Never add secrets, tokens or real personal data. Test data is clearly fake.
 - Never weaken a test or a lint to make a check pass.
 

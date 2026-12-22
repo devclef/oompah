@@ -165,6 +165,21 @@ class PromptTemplates(unittest.TestCase):
                 for phrase in NEVER_STOP_PHRASES:
                     self.assertIn(phrase, prompt)
 
+    def test_common_prompt_names_every_never_granted_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        with contextlib.redirect_stdout(io.StringIO()):
+            project.init(root, "demo", "GUIDE.md")
+        texts = {"template": (PROMPTS / "common.md").read_text(),
+                 "rendered": (root / ".kiro" / "agents" / "prompts" / "common.md").read_text()}
+        for where, text in texts.items():
+            with self.subTest(prompt=where):
+                for path in project.NEVER_GRANTED:
+                    self.assertIn(f"`{path}`", text)
+                self.assertIn("unless `.github/agents.json` gives that path to your role", text)
+                self.assertIn("even if your role is given them", text)
+
 
 class PausedRunDocs(unittest.TestCase):
     def test_readme_documents_cancellation_slots_retry_and_attempts(self):

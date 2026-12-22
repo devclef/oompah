@@ -33,6 +33,7 @@ LOOP = [
     ("status:changes-requested", "e99695", "QA or CI failed; a fix run is working on it"),
     ("status:qa-passed", "0e8a16", "QA approved; merges when the required checks are green"),
     ("owner", "000000", "Owner change; exempt from agent path policy"),
+    ("fixes-main", "b60205", "Fixes a red main; claimed even while main's CI gate fails"),
 ]
 
 RELEASE = [

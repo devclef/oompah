@@ -1158,6 +1158,15 @@ class RecGH:
     def failed_checks(self, sha):
         return self.failed
 
+    # The CI gate on main's head commit; a test sets main_state to "failure" for a red main.
+    main_state = "success"
+
+    def main_ci_state(self):
+        self.events.append(("main-ci", self.main_state))
+        if isinstance(self.main_state, Exception):
+            raise self.main_state
+        return "mainsha0123456789", self.main_state
+
     def add_labels(self, n, *labels):
         self.events.append(("label+", n, labels))
 
@@ -1186,6 +1195,81 @@ def pr_item(n, *labels):
     """An open PR the dispatcher opened for issue n + 100, as the /pulls list gives it."""
     role = next((l.split(":", 1)[1] for l in labels if l.startswith("agent:")), "backend-dev")
     return {**fake_pr(n, role), "title": f"PR {n}", "labels": [{"name": l} for l in labels]}
+
+
+class RedMain(unittest.TestCase):
+    """New dev runs wait while the CI gate failed on main's head commit."""
+
+    def setUp(self):
+        from unittest import mock
+        self.gh = RecGH()
+        self.tick, self.notes = make_tick(self.gh)
+        for p in (mock.patch.object(d, "checkout_base", lambda *a: None),
+                  mock.patch.object(d, "dev_spec", lambda *a: "s")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def started(self):
+        return [c.kwargs["name"] for c in self.tick.crew.start.call_args_list]
+
+    def test_red_main_holds_the_next_ticket_and_says_why_once(self):
+        self.gh.main_state = "failure"
+        ready = [issue(11, ["status:ready", "agent:frontend-dev"])]
+        self.assertFalse(self.tick.claim(ready, []))
+        self.assertEqual(self.started(), [])
+        notes = self.gh.has("comment", 11)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("`fixes-main`", notes[0][2])
+        self.assertIn("mainsha", notes[0][2])
+        self.assertEqual(len(self.notes), 1)
+        self.assertEqual(self.gh.has("status", 11), [])
+
+        # The next tick on the same commit holds again but says nothing new.
+        self.gh.comments_by[11] = [{"body": notes[0][2]}]
+        self.assertFalse(self.tick.claim(ready, []))
+        self.assertEqual(len(self.gh.has("comment", 11)), 1)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_a_fixes_main_ticket_goes_first_on_a_red_main(self):
+        self.gh.main_state = "failure"
+        ready = [issue(11, ["status:ready", "agent:frontend-dev"]),
+                 issue(36, ["status:ready", "agent:backend-dev", "fixes-main"])]
+        self.assertTrue(self.tick.claim(ready, []))
+        self.assertEqual(self.started(), ["issue-36"])
+        self.assertEqual(self.gh.has("comment", 11), [])
+
+    def test_a_fixes_main_ticket_still_waits_for_its_dependencies(self):
+        self.gh.main_state = "failure"
+        ready = [issue(11, ["status:ready", "agent:frontend-dev"]),
+                 issue(36, ["status:ready", "agent:backend-dev", "fixes-main"], "**Depends on:** #7")]
+        self.assertFalse(self.tick.claim(ready, []))
+        self.assertEqual(self.started(), [])
+
+    def test_green_or_pending_main_claims_as_usual(self):
+        for state in ("success", "pending"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.gh.main_state = state
+                self.assertTrue(self.tick.claim([issue(11, ["status:ready", "agent:frontend-dev"])], []))
+                self.assertEqual(self.started(), ["issue-11"])
+
+    def test_an_unreadable_main_state_does_not_hold(self):
+        self.gh.main_state = RuntimeError("GitHub 502")
+        self.assertTrue(self.tick.claim([issue(11, ["status:ready", "agent:frontend-dev"])], []))
+        self.assertEqual(self.started(), ["issue-11"])
+
+    def test_no_ready_ticket_reads_nothing_about_main(self):
+        self.assertFalse(self.tick.claim([], []))
+        self.assertEqual(self.gh.has("main-ci"), [])
+
+    def test_main_ci_state_reads_the_gate_check_on_mains_head(self):
+        from unittest import mock
+        gh = d.GitHub("tok", "o/r")
+        seen = []
+        with mock.patch.object(gh, "call", return_value={"object": {"sha": "abc"}}), \
+                mock.patch.object(gh, "ci_state", lambda sha, names=None: seen.append((sha, names)) or "failure"):
+            self.assertEqual(gh.main_ci_state(), ("abc", "failure"))
+        self.assertEqual(seen, [("abc", (d.CI_CHECK,))])
 
 
 class Claim(unittest.TestCase):

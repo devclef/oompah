@@ -991,6 +991,14 @@ class ReleaseNotes(unittest.TestCase):
         self.assertEqual(d.notes_title("a <!-- b"), "a <! -- b")
         self.assertEqual(d.notes_title("a --> b"), "a -- > b")
 
+    def test_fenced(self):
+        self.assertEqual(d.fenced("- Add x (#5)"), "```\n- Add x (#5)\n```")
+        text = "run ```` here and ` there"
+        out = d.fenced(text)
+        self.assertEqual(out, "`````\n" + text + "\n`````")
+        self.assertTrue(out.startswith("`````\n"))
+        self.assertTrue(out.endswith("\n`````"))
+
     def test_notes_title_backticks_closing_words(self):
         self.assertEqual(d.notes_title("Closes #1, fixes #2, RESOLVED #3"),
                          "`Closes` #1, `fixes` #2, `RESOLVED` #3")
@@ -1416,7 +1424,7 @@ class TagNotes(unittest.TestCase):
         self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
         d.activate(REPO, PROJECT)
 
-    def make(self, notes=True, pr_body=""):
+    def make(self, notes=True, pr_body="", auto=True):
         pr = {"number": 40, "state": "closed", "merged": True, "merge_commit_sha": self.MERGE,
               "head": {"ref": "release/v1.4.3", "sha": "1" * 40}, "user": {"login": "bot"}}
         gh = NotesGH('__version__ = "1.4.2"\n', pulls=[pr])
@@ -1426,7 +1434,7 @@ class TagNotes(unittest.TestCase):
                                                       "tag": "v1.4.3", "pr": 40}), "_trusted": True}]
         gh.ci, gh.compare = "success", "ahead"
         cfg = routing()
-        cfg["projects"][REPO]["release"].update(auto_after_merge=True, release_notes=notes)
+        cfg["projects"][REPO]["release"].update(auto_after_merge=auto, release_notes=notes)
         tick, _ = td.make_tick(gh)
         tick.me, tick.cfg = "local", cfg
         return gh, tick, d.release_config(cfg, REPO)
@@ -1511,6 +1519,71 @@ class TagNotes(unittest.TestCase):
                          [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
         self.assertEqual(len(gh.has("comment", 20)), 1)
         self.assert_no_ref_change(gh)
+
+
+class ManualTagNotes(TagNotes):
+    """With release_notes on and auto_after_merge off, the release-push comment
+    holds the notes in a fence and a `git tag -a` command; nothing is tagged."""
+
+    # Run only the tests below, not TagNotes' auto-mode tests a second time.
+    test_annotated_tag_from_notes = None
+    test_missing_notes_block_without_tag = None
+    test_notes_off_makes_lightweight_tag = None
+    test_existing_annotated_tag_on_merge_commit_gets_one_marker = None
+
+    def test_manual_mode_posts_notes_and_tag_a_command(self):
+        fake = d.make_marker({"kind": "release-push", "sha": "9" * 40})
+        notes = f"- Add x (#5)\n- Odd ```` title {fake} (#6)"
+        gh, tick, rel = self.make(pr_body=self.notes_body(f"\n{notes}\n"), auto=False)
+        self.assertIs(rel["auto_after_merge"], False)
+        self.assertIs(rel["release_notes"], True)
+        self.tick_once(tick, rel)
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        body = posted[0][2]
+        command = (f"`git tag -a v1.4.3 {self.MERGE} -F release-notes.md "
+                   f"&& git push origin v1.4.3`")
+        self.assertIn(command, body)
+        command_line = next(line for line in body.splitlines() if command in line)
+        self.assertNotIn("Add x", command_line)
+        self.assertIn("`````\n" + d.defang_comments(notes) + "\n`````", body)
+        self.assertNotIn(fake, body)
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-push"),
+                         [{"kind": "release-push", "sha": self.MERGE}])
+        self.assertEqual(self.tag_writes(gh), [])
+        # A second tick posts nothing more.
+        self.tick_once(tick, rel)
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(self.tag_writes(gh), [])
+        self.assert_no_ref_change(gh)
+
+    def test_manual_mode_missing_notes_blocks_without_push_comment(self):
+        start, end = d.release_notes_markers()
+        gh, tick, rel = self.make(pr_body="Bumps the version.", auto=False)
+        self.tick_once(tick, rel)
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][2],
+                         f"The release notes are missing from bump PR #40: write them "
+                         f"between `{start}` and `{end}` in its body. No tag.")
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.assertFalse(d.all_markers(gh.comments_by[20], "release-push"))
+        tick.release([rel_issue(20, "release", "status:blocked")], [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(self.tag_writes(gh), [])
+
+    def test_manual_mode_notes_off_is_v070_comment(self):
+        gh, tick, rel = self.make(notes=False, pr_body=self.notes_body("\n- Add x (#5)\n"),
+                                  auto=False)
+        self.tick_once(tick, rel)
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][2],
+                         f"Bump PR merged as 5555555. Tag it to release: "
+                         f"`git tag v1.4.3 {self.MERGE} && git push origin v1.4.3`.\n\n"
+                         + d.make_marker({"kind": "release-push", "sha": self.MERGE}))
+        self.assertEqual(self.tag_writes(gh), [])
 
 
 class WatchRelease(unittest.TestCase):

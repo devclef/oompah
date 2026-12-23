@@ -1274,6 +1274,21 @@ class ReleaseRouting(unittest.TestCase):
         self.refused(self.routing({"lock_file": "uv.lock"}), f"projects.{REPO}.release.lock_package")
         self.refused(self.routing({"lock_package": "pkg"}), f"projects.{REPO}.release.lock_file")
 
+    def test_check_refuses_null_lock_keys_and_odd_paths(self):
+        where = f"projects.{REPO}.release"
+        with self.subTest(case="null lock_file"):
+            self.refused(self.routing({"lock_file": None, "lock_package": "pkg"}), f"{where}.lock_file")
+        with self.subTest(case="null lock_package"):
+            self.refused(self.routing({"lock_file": "uv.lock", "lock_package": None}), f"{where}.lock_package")
+        with self.subTest(case="nested relative path"):
+            d.check_routing(self.routing({"lock_file": "sub/dir/uv.lock", "lock_package": "pkg"}))
+        default = d.RELEASE_DEFAULTS["version_file"]
+        with self.subTest(case="lock_file is the default version_file"):
+            self.refused(self.routing({"lock_file": default, "lock_package": "pkg"}), f"{where}.lock_file")
+        with self.subTest(case="version_file names another file"):
+            d.check_routing(self.routing({"version_file": "other/version.py", "lock_file": default,
+                                          "lock_package": "pkg"}))
+
     def test_check_refuses_non_bool_release_notes(self):
         for bad in ("yes", 1, None):
             with self.subTest(bad=bad):

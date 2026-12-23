@@ -948,6 +948,43 @@ class ReleaseNotes(unittest.TestCase):
         self.assertEqual(d.draft_notes([{"number": 5, "title": "Add x"}], "v1.4.2", False),
                          "No previous tag v1.4.2 was found, so no pull requests are listed.")
 
+    def notes_body(self, inner):
+        start, end = d.release_notes_markers()
+        return f"Bump.\n{start}{inner}{end}\nafter"
+
+    def test_notes_text_finds_and_strips(self):
+        self.set_marker("oompah")
+        self.assertEqual(d.release_notes_text(self.notes_body("\n  - Add x (#5)\n- Fix y (#6)\n\n")),
+                         "- Add x (#5)\n- Fix y (#6)")
+
+    def test_notes_text_ignores_end_before_start(self):
+        self.set_marker("oompah")
+        start, end = d.release_notes_markers()
+        body = f"{end}\nearly\n{start}\n- Add x (#5)\n{end}\n{start}\nsecond\n{end}"
+        self.assertEqual(d.release_notes_text(body), "- Add x (#5)")
+
+    def test_notes_text_none_without_start_or_end(self):
+        self.set_marker("oompah")
+        start, end = d.release_notes_markers()
+        self.assertIsNone(d.release_notes_text("no markers here"))
+        self.assertIsNone(d.release_notes_text(f"text\n{end}"))
+        self.assertIsNone(d.release_notes_text(f"{start}\n- Add x (#5)\n"))
+        self.assertIsNone(d.release_notes_text(f"{end}\n{start}\n- Add x (#5)\n"))
+
+    def test_notes_text_none_when_empty(self):
+        self.set_marker("oompah")
+        for inner in ("", "   ", "\n\t\n"):
+            with self.subTest(inner=inner):
+                self.assertIsNone(d.release_notes_text(self.notes_body(inner)))
+
+    def test_notes_text_follows_marker(self):
+        self.set_marker("fakecrew")
+        body = self.notes_body("\n- Add x (#5)\n")
+        self.assertIn("<!-- fakecrew-release-notes -->", body)
+        self.assertEqual(d.release_notes_text(body), "- Add x (#5)")
+        self.assertIsNone(d.release_notes_text(
+            "<!-- oompah-release-notes -->\n- Add x (#5)\n<!-- /oompah-release-notes -->"))
+
 
 class WatchBumpPR(unittest.TestCase):
     """_watch_bump_pr announces a green or failed bump PR once per head commit."""
@@ -1272,6 +1309,142 @@ class TagRelease(unittest.TestCase):
                 self.assertFalse([b for b in gh.bodies if b[1] == "/git/refs"])
                 self.assertEqual(gh.refs["tags/v1.4.3"]["object"], target)
                 self.assertFalse(d.all_markers(gh.comments_by[20], "release-tag"))
+
+
+class NotesGH(LockGH):
+    """LockGH that answers POST /git/tags with a tag object, a POST /git/refs
+    naming that object with an annotated tag ref, and GET /pulls/<n> with the
+    body in `pr_body`."""
+
+    TAG_OBJECT = "6" * 40
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.pr_body = ""
+
+    def call(self, method, path, body=None):
+        if method == "POST" and path == "/git/tags":
+            self.events.append((method, path))
+            self.bodies.append((method, path, body))
+            self.tag_objects[self.TAG_OBJECT] = {"object": {"type": body["type"],
+                                                            "sha": body["object"]}}
+            return {"sha": self.TAG_OBJECT}
+        if method == "POST" and path == "/git/refs" and body["sha"] in self.tag_objects:
+            self.events.append((method, path))
+            self.bodies.append((method, path, body))
+            name = body["ref"].removeprefix("refs/")
+            self.refs[name] = {"ref": body["ref"], "object": {"type": "tag", "sha": body["sha"]}}
+            return self.refs[name]
+        if method == "GET" and re.fullmatch(r"/pulls/\d+", path):
+            return {**super().call(method, path, body), "body": self.pr_body}
+        return super().call(method, path, body)
+
+
+class TagNotes(unittest.TestCase):
+    """With release_notes on, _tag_release makes an annotated tag from the notes
+    in the bump PR's body, and blocks once when they are missing."""
+
+    MERGE = "5" * 40
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+
+    def make(self, notes=True, pr_body=""):
+        pr = {"number": 40, "state": "closed", "merged": True, "merge_commit_sha": self.MERGE,
+              "head": {"ref": "release/v1.4.3", "sha": "1" * 40}, "user": {"login": "bot"}}
+        gh = NotesGH('__version__ = "1.4.2"\n', pulls=[pr])
+        gh.pr_body = pr_body
+        gh.files[("oompah_dispatch.py", self.MERGE)] = b'__version__ = "1.4.3"\n'
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "version": "1.4.3",
+                                                      "tag": "v1.4.3", "pr": 40}), "_trusted": True}]
+        gh.ci, gh.compare = "success", "ahead"
+        cfg = routing()
+        cfg["projects"][REPO]["release"].update(auto_after_merge=True, release_notes=notes)
+        tick, _ = td.make_tick(gh)
+        tick.me, tick.cfg = "local", cfg
+        return gh, tick, d.release_config(cfg, REPO)
+
+    def tick_once(self, tick, rel):
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+
+    def tag_writes(self, gh):
+        return [b for b in gh.bodies if b[1] in ("/git/tags", "/git/refs")]
+
+    def assert_no_ref_change(self, gh):
+        self.assertFalse([e for e in gh.events
+                          if e[0] in ("PATCH", "DELETE") and "/git/refs" in str(e[1])])
+
+    def notes_body(self, inner):
+        start, end = d.release_notes_markers()
+        return f"Bumps the version.\n\n{start}{inner}{end}"
+
+    def test_annotated_tag_from_notes(self):
+        gh, tick, rel = self.make(pr_body=self.notes_body("\n- Add x (#5)\n- Fix y (#6)\n"))
+        self.tick_once(tick, rel)
+        self.assertIn(("GET", "/pulls/40"), gh.events)
+        self.assertEqual(self.tag_writes(gh), [
+            ("POST", "/git/tags", {"tag": "v1.4.3", "message": "- Add x (#5)\n- Fix y (#6)\n",
+                                   "object": self.MERGE, "type": "commit"}),
+            ("POST", "/git/refs", {"ref": "refs/tags/v1.4.3", "sha": NotesGH.TAG_OBJECT})])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][2].startswith("Tagged v1.4.3 on 5555555."))
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-tag"),
+                         [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
+        writes = len(gh.bodies)
+        self.tick_once(tick, rel)
+        self.assertEqual(len(gh.bodies), writes)
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assert_no_ref_change(gh)
+
+    def test_missing_notes_block_without_tag(self):
+        start, end = d.release_notes_markers()
+        cases = {"no start": f"Bump.\n- Add x (#5)\n{end}",
+                 "no end": f"Bump.\n{start}\n- Add x (#5)\n",
+                 "empty": self.notes_body("\n  \n")}
+        for name, body in cases.items():
+            with self.subTest(name):
+                gh, tick, rel = self.make(pr_body=body)
+                self.tick_once(tick, rel)
+                posted = gh.has("comment", 20)
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(posted[0][2],
+                                 f"The release notes are missing from bump PR #40: write them "
+                                 f"between `{start}` and `{end}` in its body. No tag.")
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:in-progress",))])
+                self.assertEqual(self.tag_writes(gh), [])
+                # The next tick sees status:blocked and posts nothing more.
+                tick.release([rel_issue(20, "release", "status:blocked")], [])
+                self.assertEqual(len(gh.has("comment", 20)), 1)
+                self.assertEqual(len(gh.has("status", 20)), 1)
+                self.assertEqual(self.tag_writes(gh), [])
+                self.assertFalse(d.all_markers(gh.comments_by[20], "release-tag"))
+                self.assert_no_ref_change(gh)
+
+    def test_notes_off_makes_lightweight_tag(self):
+        gh, tick, rel = self.make(notes=False, pr_body=self.notes_body("\n- Add x (#5)\n"))
+        self.assertIs(rel["release_notes"], False)
+        self.tick_once(tick, rel)
+        self.assertEqual(self.tag_writes(gh),
+                         [("POST", "/git/refs", {"ref": "refs/tags/v1.4.3", "sha": self.MERGE})])
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release-tag")), 1)
+        self.assert_no_ref_change(gh)
+
+    def test_existing_annotated_tag_on_merge_commit_gets_one_marker(self):
+        gh, tick, rel = self.make(pr_body=self.notes_body("\n- Add x (#5)\n"))
+        gh.tag_objects["8" * 40] = {"object": {"type": "commit", "sha": self.MERGE}}
+        gh.refs["tags/v1.4.3"] = {"ref": "refs/tags/v1.4.3",
+                                  "object": {"type": "tag", "sha": "8" * 40}}
+        self.tick_once(tick, rel)
+        self.tick_once(tick, rel)
+        self.assertIn(("GET", "/git/tags/" + "8" * 40), gh.events)
+        self.assertEqual(self.tag_writes(gh), [])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-tag"),
+                         [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assert_no_ref_change(gh)
 
 
 class WatchRelease(unittest.TestCase):

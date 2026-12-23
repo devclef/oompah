@@ -2401,6 +2401,20 @@ def release_notes_markers() -> tuple[str, str]:
     return f"<!-- {MARKER}-release-notes -->", f"<!-- /{MARKER}-release-notes -->"
 
 
+def release_notes_text(body: str) -> str | None:
+    """The stripped text between the first start notes marker and the first end
+    marker after it, or None when either is missing or the text is empty."""
+    start, end = release_notes_markers()
+    i = body.find(start)
+    if i < 0:
+        return None
+    i += len(start)
+    j = body.find(end, i)
+    if j < 0:
+        return None
+    return body[i:j].strip() or None
+
+
 _CLOSING_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
 
 
@@ -5042,6 +5056,19 @@ class Tick:
             obj = self.gh.call("GET", self.gh.r(f"/git/tags/{obj['sha']}")).get("object") or {}
         return obj.get("sha")
 
+    def _notes_or_block(self, issue: dict, marker: dict) -> str | None:
+        """The release notes in bump PR marker['pr']'s body, read fresh (not from
+        this tick's cache), or None after blocking the request once."""
+        n, pr = issue["number"], marker["pr"]
+        body = self.gh.call("GET", self.gh.r(f"/pulls/{pr}")).get("body") or ""
+        notes = release_notes_text(body)
+        if notes is None:
+            start, end = release_notes_markers()
+            self.block(n, f"The release notes are missing from bump PR #{pr}: write them "
+                          f"between `{start}` and `{end}` in its body. No tag.",
+                       self.labels_for(issue))
+        return notes
+
     def _tag_release(self, issue: dict, marker: dict, rel: dict, merge_sha: str) -> None:
         """Tag the merged bump commit (design R4). A tag already on merge_sha gets
         one `release-tag` marker; a tag on another commit blocks once and is never
@@ -5050,8 +5077,12 @@ class Tick:
         main contains merge_sha, CI_CHECK is green on it, its version file holds
         the planned version and, when lock_file is set, the lock file has exactly
         one block for lock_package at that version (design R3); otherwise it
-        blocks once. Then one POST /git/refs, never PATCH or DELETE. The marker
-        check and the ref read before the POST keep it to one tag and one notice."""
+        blocks once. With release_notes on, the notes between the markers in the
+        bump PR's body become an annotated tag: one POST /git/tags, then one POST
+        /git/refs naming the tag object; missing notes block once with no tag.
+        With it off, one POST /git/refs on merge_sha. Never PATCH or DELETE. The
+        marker check and the ref read before any POST keep it to one tag and one
+        notice; a 422 on a POST returns so the next tick reads the tag."""
         n, tag, sha7 = issue["number"], marker["tag"], merge_sha[:7]
         tagged = all_markers(self.gh.comments(n), "release-tag")
         if tagged:
@@ -5099,8 +5130,21 @@ class Tick:
                           f"{found or 'no version'} for {rel['lock_package']}, "
                           f"not {marker.get('version')}; no tag.", self.labels_for(issue))
             return
+        notes = None
+        if rel.get("release_notes") is True:
+            notes = self._notes_or_block(issue, marker)
+            if notes is None:
+                return
         try:
-            self.gh.call("POST", self.gh.r("/git/refs"), {"ref": f"refs/tags/{tag}", "sha": merge_sha})
+            if notes is None:
+                self.gh.call("POST", self.gh.r("/git/refs"),
+                             {"ref": f"refs/tags/{tag}", "sha": merge_sha})
+            else:
+                obj = self.gh.call("POST", self.gh.r("/git/tags"),
+                                   {"tag": tag, "message": notes + "\n",
+                                    "object": merge_sha, "type": "commit"})
+                self.gh.call("POST", self.gh.r("/git/refs"),
+                             {"ref": f"refs/tags/{tag}", "sha": obj["sha"]})
         except RuntimeError as exc:
             if "-> 422" not in str(exc):
                 raise

@@ -94,7 +94,7 @@
     - New tests: class `ReleaseNotes` (markers, `defang_comments`, `notes_title`, `draft_notes`, `bump_pr_body` with `notes`), `test_draft_notes_list_merged_prs_oldest_first`, `test_draft_notes_without_previous_tag`, `test_found_bump_pr_body_is_not_rewritten`.
   - _Requirements: R4.1, R4.2, R4.3, R4.4, R4.5, R4.6, R4.7_
 
-- [ ] 6. Tag with an annotated tag from the release notes
+- [x] 6. Tag with an annotated tag from the release notes
   - Agent: `dev` · Depends on: 4, 5
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R5 The notes become an annotated tag"; "Tests" (annotated tag tests)

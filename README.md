@@ -431,6 +431,9 @@ no release call and adds no release label.
 | `tag_format` | string | `v{version}` | The tag name. Contains `{version}` exactly once. |
 | `auto_after_merge` | bool | `false` | `true`: the dispatcher creates the tag. `false`: it tells you the `git tag` and `git push` commands. |
 | `rollout` | bool | `false` | `true`: open the rollout PR on the deployment repository. Only for the oompah repo (`oompah.repo`, default `devclef/oompah`), with `tag_format` `v{version}`. |
+| `lock_file` | path | none | A Cargo lock file whose `[[package]]` block for `lock_package` holds the same version. The bump PR changes that one `version` line too. Set it with `lock_package`. |
+| `lock_package` | string | none | The package name in `lock_file` (letters, digits, `_`, `-`). Set it with `lock_file`. |
+| `release_notes` | bool | `false` | `true`: the bump PR body holds draft notes from the PRs merged since the previous tag, and the tag is annotated with them. |
 
 Any other key is refused by `check`. `routing.example.json` shows the block,
 turned off.
@@ -462,12 +465,22 @@ From request to rollout PR:
    and works out the new one. A version it can't read, or a tag that already
    exists, blocks the request.
 3. It opens the bump PR from `release/<tag>`, changing only the version, and
-   comments when its checks go green or fail.
+   comments when its checks go green or fail. With `lock_file` set, the bump
+   PR also updates the version in the lock file, with no `cargo` run. A lock
+   file without exactly one block for the package at the current version
+   blocks the request. With `release_notes` on, the bump PR body lists the
+   merged PRs between `<!-- oompah-release-notes -->` and
+   `<!-- /oompah-release-notes -->`. Edit the text there before merging.
 4. A human merges the bump PR.
 5. The dispatcher tags the merge commit only when `main` contains it, the CI
    check is green on it and its version file holds the new version
    (`auto_after_merge` on). Otherwise it posts the commands and waits for
-   you to push the tag. It never moves or deletes a tag.
+   you to push the tag. It never moves or deletes a tag. With `release_notes`
+   on, the tag is annotated with that text (`auto_after_merge` on).
+   Otherwise the comment gives the notes and a
+   `git tag -a ... -F release-notes.md` command. Missing notes block the
+   request. With `lock_file` set, the tag also waits for the lock file at
+   the merge commit to hold the new version.
 6. The project's `Release` workflow runs on the tag and publishes the
    release.
 7. With `rollout` off, the dispatcher comments `Released <tag>: <url>` and

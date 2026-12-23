@@ -1217,6 +1217,28 @@ class ReleaseRouting(unittest.TestCase):
             d.release_line(custom, REPO),
             "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: yes)")
 
+    def test_old_blocks_unchanged_by_new_keys(self):
+        oompah = d.DEFAULT_RELEASE_REPO
+        cases = (
+            (REPO, {"allowed": True},
+             "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: no)"),
+            (REPO, {"allowed": True, "version_file": "Cargo.toml",
+                    "version_pattern": "^version = \"(\\d+\\.\\d+\\.\\d+)\"$", "tag_format": "release-{version}"},
+             "release: on (version in Cargo.toml, tag release-{version}, tag after merge: no, rollout: no)"),
+            (REPO, {"allowed": True, "auto_after_merge": True},
+             "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: yes, rollout: no)"),
+            (oompah, {"allowed": True, "rollout": True},
+             "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: yes)"),
+        )
+        for repo, block, line in cases:
+            with self.subTest(block=block):
+                cfg = self.routing(block, repo=repo)
+                d.check_routing(cfg)
+                self.assertEqual(d.release_line(cfg, repo), line)
+        self.refused(self.routing({"allowed": True, "lock_file": "Cargo.lock", "lock_package": "oxidize",
+                                   "release_notes": True, "lock_files": ["Cargo.lock"]}),
+                     f"projects.{REPO}.release.lock_files")
+
     def test_new_keys_default_off(self):
         self.assertEqual(d.RELEASE_KEYS[-3:], ("lock_file", "lock_package", "release_notes"))
         self.assertIsNone(d.RELEASE_DEFAULTS["lock_file"])

@@ -5364,7 +5364,11 @@ class Tick:
                               "content": base64.b64encode(new.encode()).decode(),
                               "sha": blob["sha"], "branch": branch})
             elif len(lock_version_spans(text, rel["lock_package"], version)) != 1:
-                self.block(n, f"Release refused: {lock} on {branch}: {reason}", names)
+                why = f"Release refused: {lock} on {branch}: {reason}"
+                # A tick that already posted this refusal posts and writes nothing.
+                if not any(c.get("_trusted") and c.get("body") == why
+                           for c in self.gh.comments(n)):
+                    self.block(n, why, names)
                 return
         owner = REPO.split("/", 1)[0]
         found = self.gh.call("GET", self.gh.r(f"/pulls?state=all&head={owner}:{branch}")) or []

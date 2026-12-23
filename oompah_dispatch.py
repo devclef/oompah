@@ -2393,9 +2393,40 @@ def replace_lock_version(text: str, package: str, current: str,
     return text[:s] + new + text[e:], None
 
 
+def release_notes_markers() -> tuple[str, str]:
+    """The start and end notes markers for the active project's MARKER."""
+    return f"<!-- {MARKER}-release-notes -->", f"<!-- /{MARKER}-release-notes -->"
+
+
+_CLOSING_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
+
+
+def defang_comments(text: str) -> str:
+    """`text` with each "<!--" replaced by "<! --" and then each "-->" by "-- >"."""
+    return text.replace("<!--", "<! --").replace("-->", "-- >")
+
+
+def notes_title(title: str) -> str:
+    """A PR title made safe for the notes: whitespace runs become one space,
+    defang_comments is applied, and each closing keyword is put in backticks."""
+    return _CLOSING_RE.sub(r"`\1`", defang_comments(" ".join(title.split())))
+
+
+def draft_notes(pulls: list[dict], previous_tag: str, found: bool) -> str:
+    """The draft notes: one `- <notes_title(title)> (#<number>)` line per pull
+    request, in the order given. With found False, the single line
+    `No previous tag <previous_tag> was found, so no pull requests are listed.`
+    With found True and no pull requests, `No pull requests were merged since <previous_tag>.`"""
+    if not found:
+        return f"No previous tag {previous_tag} was found, so no pull requests are listed."
+    if not pulls:
+        return f"No pull requests were merged since {previous_tag}."
+    return "\n".join(f"- {notes_title(p.get('title') or '')} (#{p['number']})" for p in pulls)
+
+
 def bump_pr_body(version_file: str, version: str, n: int, *,
                  lock: tuple[str, str] | None = None,
-                 notes: str | None = None, tag: str | None = None) -> str:
+                 notes: str | None = None, tag: str = "") -> str:
     """The bump PR body. `lock` is (lock_file, lock_package); `notes` is the
     draft from draft_notes. With both None it is the v0.7.0 body."""
     body = f"Bumps the version in {version_file} to {version}."
@@ -2403,9 +2434,10 @@ def bump_pr_body(version_file: str, version: str, n: int, *,
         body += f"\nUpdates the version of {lock[1]} in {lock[0]} to {version}."
     body += f"\n\nPart of #{n}"
     if notes is not None:
-        body += (f"\n\nRelease notes for {tag or ''}. Edit them between the markers before "
+        start, end = release_notes_markers()
+        body += (f"\n\nRelease notes for {tag}. Edit them between the markers before "
                  "you merge; the tag gets this text.\n\n"
-                 f"<!-- oompah-release-notes -->\n{notes}\n<!-- /oompah-release-notes -->")
+                 f"{start}\n{notes}\n{end}")
     return body
 
 

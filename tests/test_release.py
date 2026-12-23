@@ -2,6 +2,7 @@
 and rollout_routing, which sets only oompah.version and oompah.sha256."""
 import base64
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -788,6 +789,78 @@ class BumpPRBody(unittest.TestCase):
         self.assertEqual(d.bump_pr_body("Cargo.toml", "1.4.3", 7, lock=("Cargo.lock", "oxidize")),
                          "Bumps the version in Cargo.toml to 1.4.3.\n"
                          "Updates the version of oxidize in Cargo.lock to 1.4.3.\n\nPart of #7")
+
+    def test_notes_none_is_old_body(self):
+        self.assertEqual(d.bump_pr_body("Cargo.toml", "1.4.3", 7, notes=None, tag="v1.4.3"),
+                         d.bump_pr_body("Cargo.toml", "1.4.3", 7))
+
+    def test_notes_between_markers_after_part_of(self):
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        d.MARKER = "oompah"
+        body = d.bump_pr_body("Cargo.toml", "1.4.3", 7, notes="- Add x (#3)", tag="v1.4.3")
+        self.assertEqual(body,
+                         "Bumps the version in Cargo.toml to 1.4.3.\n\nPart of #7\n\n"
+                         "Release notes for v1.4.3. Edit them between the markers before you "
+                         "merge; the tag gets this text.\n\n"
+                         "<!-- oompah-release-notes -->\n- Add x (#3)\n<!-- /oompah-release-notes -->")
+
+
+class ReleaseNotes(unittest.TestCase):
+    def set_marker(self, value):
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        d.MARKER = value
+
+    def test_markers_follow_marker(self):
+        self.set_marker("oompah")
+        self.assertEqual(d.release_notes_markers(),
+                         ("<!-- oompah-release-notes -->", "<!-- /oompah-release-notes -->"))
+        d.MARKER = "fakecrew"
+        self.assertEqual(d.release_notes_markers(),
+                         ("<!-- fakecrew-release-notes -->", "<!-- /fakecrew-release-notes -->"))
+
+    def test_marker_re_never_matches_start_marker(self):
+        self.set_marker("oompah")
+        self.addCleanup(setattr, d, "_MARKER_RE", d._MARKER_RE)
+        d._MARKER_RE = re.compile(r"<!--\s*oompah\s+(\{.*?\})\s*-->", re.S)
+        start, end = d.release_notes_markers()
+        self.assertIsNone(d._MARKER_RE.search(start + "\n" + end))
+
+    def test_defang_comments(self):
+        self.assertEqual(d.defang_comments("a <!-- b --> c"), "a <! -- b -- > c")
+        self.assertEqual(d.defang_comments("plain"), "plain")
+
+    def test_notes_title_defangs_markers(self):
+        self.addCleanup(setattr, d, "_MARKER_RE", d._MARKER_RE)
+        d._MARKER_RE = re.compile(r"<!--\s*oompah\s+(\{.*?\})\s*-->", re.S)
+        title = d.notes_title('Add <!-- oompah {"kind": "release"} --> thing')
+        self.assertNotIn("<!--", title)
+        self.assertNotIn("-->", title)
+        self.assertIsNone(d._MARKER_RE.search(title))
+        self.assertEqual(d.notes_title("a <!-- b"), "a <! -- b")
+        self.assertEqual(d.notes_title("a --> b"), "a -- > b")
+
+    def test_notes_title_backticks_closing_words(self):
+        self.assertEqual(d.notes_title("Closes #1, fixes #2, RESOLVED #3"),
+                         "`Closes` #1, `fixes` #2, `RESOLVED` #3")
+        self.assertEqual(d.notes_title("close fix resolve fixed"),
+                         "`close` `fix` `resolve` `fixed`")
+        self.assertEqual(d.notes_title("prefix closet"), "prefix closet")
+
+    def test_notes_title_folds_whitespace(self):
+        self.assertEqual(d.notes_title("  Add\t a \n\n thing  "), "Add a thing")
+
+    def test_draft_lists_pulls_in_order(self):
+        pulls = [{"number": 5, "title": "Add x"}, {"number": 3, "title": "Fixes  bug"}]
+        self.assertEqual(d.draft_notes(pulls, "v1.4.2", True),
+                         "- Add x (#5)\n- `Fixes` bug (#3)")
+
+    def test_draft_no_pulls(self):
+        self.assertEqual(d.draft_notes([], "v1.4.2", True),
+                         "No pull requests were merged since v1.4.2.")
+
+    def test_draft_no_previous_tag(self):
+        self.assertEqual(d.draft_notes([{"number": 5, "title": "Add x"}], "v1.4.2", False),
+                         "No previous tag v1.4.2 was found, so no pull requests are listed.")
 
 
 class WatchBumpPR(unittest.TestCase):

@@ -68,7 +68,7 @@
     - New double `LockGH(ReleaseGH)` and tests `test_lock_refusals_block_with_one_comment`, `test_accepted_request_commits_version_and_lock_file`, `test_second_tick_makes_no_second_lock_commit`; existing release tests pass unchanged.
   - _Requirements: R1.5, R2.1, R2.2, R2.3, R2.5, R2.6_
 
-- [ ] 4. Check the lock file on the merge commit before tagging
+- [x] 4. Check the lock file on the merge commit before tagging
   - Agent: `dev` · Depends on: 3
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R3 The lock file is checked before tagging"; "Tests" (`test_tag_waits_for_lock_file_on_merge_commit`)

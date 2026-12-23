@@ -242,6 +242,38 @@ class LockFile(unittest.TestCase):
         self.assertEqual(d.lock_versions(text, "other"), ["1.4.2"])
         self.assertEqual(d.lock_versions(text, "missing"), [])
 
+    def test_dependency_mention_is_not_a_match(self):
+        text = LOCK_HEAD + LOCK_OTHER + LOCK_META
+        self.assertIn(' "oxidize 1.4.2",', text)
+        self.assertEqual(d.lock_version_spans(text, "oxidize", "1.4.2"), [])
+        self.assertEqual(d.lock_versions(text, "oxidize"), [])
+        out, why = d.replace_lock_version(text, "oxidize", "1.4.2", "1.5.0")
+        self.assertIsNone(out)
+        self.assertTrue(why.startswith("0 "), why)
+
+    def test_replace_other_bytes_equal(self):
+        third = '[[package]]\nname = "third"\nversion = "1.4.2"\n\n'
+        base = LOCK_HEAD + LOCK_OXIDIZE + LOCK_OTHER + third + LOCK_META
+        for label, text in (("lf", base), ("crlf", base.replace("\n", "\r\n"))):
+            with self.subTest(label):
+                [(s, e)] = d.lock_version_spans(text, "oxidize", "1.4.2")
+                out, why = d.replace_lock_version(
+                    text, "oxidize", "1.4.2", "1.5.0")
+                self.assertIsNone(why)
+                self.assertEqual(out[:s], text[:s])
+                self.assertEqual(out[s:s + len("1.5.0")], "1.5.0")
+                self.assertEqual(out[s + len("1.5.0"):], text[e:])
+                self.assertEqual(d.lock_versions(out, "oxidize"), ["1.5.0"])
+                self.assertEqual(d.lock_versions(out, "other"), ["1.4.2"])
+                self.assertEqual(d.lock_versions(out, "third"), ["1.4.2"])
+                nl = "\r\n" if label == "crlf" else "\n"
+                self.assertIn(' "oxidize 1.4.2",' + nl, out)
+                self.assertTrue(
+                    out.endswith(LOCK_META.replace("\n", nl)))
+                self.assertEqual(out.count("\r\n"), text.count("\r\n"))
+                if label == "crlf":
+                    self.assertNotIn("\n", out.replace("\r\n", ""))
+
 
 class ReleaseTag(unittest.TestCase):
     def test_placeholder_replaced(self):

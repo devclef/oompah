@@ -487,8 +487,9 @@ From request to rollout PR:
    closes the request. With `rollout` on, it checks the SHA-256 of
    `oompah_dispatch.py` at the tag against the release asset, then opens
    one rollout PR from `oompah/rollout-<tag>` on the deployment repository.
-   It sets `oompah.version` and `oompah.sha256` in `routing.json`, which
-   must pass `check` first. Then it closes the request.
+   It changes only the values of `oompah.version` and `oompah.sha256` in
+   `routing.json`, every other byte stays, and the result must pass `check`
+   first. Then it closes the request.
 
 When the `Release` workflow fails, the dispatcher re-runs its failed jobs
 once. If that run fails too, it blocks the request with each failed job's
@@ -496,6 +497,14 @@ step and log tail. The tag stays.
 
 The dispatcher never merges the bump PR or the rollout PR. A human always
 merges both.
+
+The bump PR carries the labels `release` and `owner`. The rollout PR carries
+`owner` on the deployment repository. Their bodies say `Part of #n` or
+`Request: owner/repo#n` on purpose, so the request stays open until the
+dispatcher closes it. Without `Closes`, `tools/pr_policy.py` passes them only
+with `owner` from a trusted author. The dispatcher adds `owner` only to PRs
+its own login opened, also on a later tick if a run stopped before the label
+was added. It still never merges them.
 
 `rollout` needs the token to have Contents RW and Pull requests RW on the
 deployment repository.
@@ -551,9 +560,12 @@ deployment repository.
      SHA-256 of `oompah_dispatch.py` at the tag matches the release asset of
      that name, then opens one rollout PR on the control repository
      (`OOMPAH_CONTROL_REPO` or `~/kiro/oompah/control`) from `oompah/rollout-<tag>`. The PR sets
-     `oompah.version` and `oompah.sha256` in its `routing.json`, which must
-     pass `check_routing` first. A missing or differing asset or a failing
-     check blocks the request and writes nothing. The dispatcher never
+     `oompah.version` and `oompah.sha256` in its `routing.json` by editing
+     those two string values in place, and the result must pass
+     `check_routing` first. A missing or differing asset, a file where the
+     two values cannot be replaced safely (no top-level `oompah` object, a
+     key missing or repeated in it, a value that is not a string) or a
+     failing check blocks the request and writes nothing. The dispatcher never
      merges the rollout PR; a human does. It opens it at most once: a
      `release-rollout` marker on the request, or an existing branch or PR,
      means it only records it and closes the request.

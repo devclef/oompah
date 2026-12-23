@@ -293,11 +293,11 @@ class RolloutRouting(unittest.TestCase):
                                          "note": "Grüße, café ✓"}},
             "defaults": {"harness": "local"},
         }
-        text = json.dumps(cfg, indent=2)
+        text = json.dumps(cfg, indent=2, ensure_ascii=False)
 
         out = d.rollout_routing(text, "v0.2.0", "b" * 64)
 
-        self.assertTrue(out.endswith("\n"))
+        self.assertEqual(out, text.replace('"v0.1.0"', '"v0.2.0"').replace("a" * 64, "b" * 64))
         got = json.loads(out)
         self.assertEqual(got["oompah"]["version"], "v0.2.0")
         self.assertEqual(got["oompah"]["sha256"], "b" * 64)
@@ -319,6 +319,67 @@ class RolloutRouting(unittest.TestCase):
         not_object = json.dumps({"oompah": "v0.1.0", "projects": {}}, indent=2)
         with self.assertRaises(ValueError):
             d.rollout_routing(not_object, "v0.2.0", "b" * 64)
+
+    OLD_SHA = "a" * 64
+    NEW_SHA = "b" * 64
+
+    def test_compact_one_line_oompah_keeps_every_other_byte(self):
+        head = '{\n  "harnesses": {"local": {}, "kiro": {}},\n  "oompah": {"version": '
+        mid = ', "sha256": '
+        tail = (', "crews": {"kiro": {"version": "v0.0.9", "sha256": "' + "c" * 64 + '"}}},\n'
+                '  "projects": {"example/app": {"labels": {"dev": "agent:dev"}}}\n}\n')
+        text = head + '"v0.1.0"' + mid + f'"{self.OLD_SHA}"' + tail
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + '"v0.2.0"' + mid + f'"{self.NEW_SHA}"' + tail)
+
+    def test_multi_line_oompah_keeps_every_other_byte(self):
+        head = '{\r\n\t"oompah" :\r\n\t{\r\n\t\t"sha256"  :  '
+        mid = ' ,\r\n\t\t"repo": "example/oompah",\r\n\t\t"version":'
+        tail = '\r\n\t},\r\n\t"harnesses": {"local": {}},\r\n\t"projects": {}\r\n}'
+        text = head + f'"{self.OLD_SHA}"' + mid + '"v0.1.0"' + tail
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + f'"{self.NEW_SHA}"' + mid + '"v0.2.0"' + tail)
+
+    def test_version_and_sha256_elsewhere_stay_unchanged(self):
+        project = '{"version": "v0.1.0", "sha256": "' + self.OLD_SHA + '", "harness": "local"}'
+        head = ('{"projects": {"example/app": ' + project + '}, "note": {"oompah": '
+                '{"version": "v0.1.0", "sha256": "' + self.OLD_SHA + '"}}, "oompah": {"version": ')
+        text = head + '"v0.1.0", "sha256": "' + self.OLD_SHA + '"}, "harnesses": {"local": {}}}'
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + '"v0.2.0", "sha256": "' + self.NEW_SHA + '"}, "harnesses": {"local": {}}}')
+        got = json.loads(out)
+        self.assertEqual(got["projects"]["example/app"]["version"], "v0.1.0")
+        self.assertEqual(got["note"]["oompah"]["sha256"], self.OLD_SHA)
+
+    def test_unsafe_input_raises_with_the_reason(self):
+        sha = f'"{self.OLD_SHA}"'
+        cases = {
+            "no oompah": ('{"projects": {"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}}}',
+                          "no single top-level oompah object"),
+            "two oompah": ('{"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}, '
+                           '"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}}',
+                           "no single top-level oompah object"),
+            "version missing": ('{"oompah": {"sha256": ' + sha + '}}',
+                                "oompah.version must appear exactly once, found 0"),
+            "version twice": ('{"oompah": {"version": "v0.1.0", "version": "v0.1.1", "sha256": ' + sha + '}}',
+                              "oompah.version must appear exactly once, found 2"),
+            "sha256 not a string": ('{"oompah": {"version": "v0.1.0", "sha256": 5}}',
+                                    "oompah.sha256 is not a string"),
+            "version null": ('{"oompah": {"version": null, "sha256": ' + sha + '}}',
+                             "oompah.version is not a string"),
+            "not JSON": ('{"oompah": {"version": "v0.1.0",}}', "not valid JSON"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as caught:
+                    d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+                self.assertIn(reason, str(caught.exception))
 
 
 REPO = "devclef/relapp"
@@ -621,7 +682,7 @@ class ReleaseOne(unittest.TestCase):
             ("PUT", "/contents/oompah_dispatch.py"),
             ("GET", "/pulls?state=all&head=devclef:release/v1.5.0"),
             ("POST", "/pulls"),
-            ("label+", 40, ("release",)),
+            ("label+", 40, ("release", "owner")),
             ("comment", 20, gh.events[10][2]),
             ("status", 20, "status:in-progress", ("status:ready",)),
         ])
@@ -688,10 +749,47 @@ class ReleaseOne(unittest.TestCase):
         self.assertEqual(len(d.all_markers(gh.comments_by[20], "release")), 1)
 
     def test_half_done_with_own_pr_only_adds_the_marker(self):
-        own = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "bot"}}
+        own = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "bot"},
+               "labels": [{"name": "release"}, {"name": "owner"}]}
         gh, writes = self.half_done(pulls=[own])
         self.assertEqual([e[:2] for e in writes], [("comment", 20), ("status", 20)])
         self.assertEqual(d.all_markers(gh.comments_by[20], "release")[0]["pr"], 41)
+
+    def test_new_bump_pr_gets_release_and_owner_in_one_call(self):
+        gh, writes = self.half_done()
+        self.assertEqual(gh.has("label+"), [("label+", 40, ("release", "owner"))])
+        [body] = [b["body"] for m, p, b in gh.bodies if (m, p) == ("POST", "/pulls")]
+        self.assertNotIn("Closes", body)
+        self.assertTrue(body.endswith("Part of #20"))
+
+    def test_own_pr_left_unlabelled_gets_missing_labels_next_tick(self):
+        for have, missing in (([], ("release", "owner")), (["release"], ("owner",)),
+                              (["owner"], ("release",))):
+            with self.subTest(have=have):
+                own = {"number": 41, "head": {"ref": "release/v1.4.3"},
+                       "user": {"login": "bot"}, "labels": [{"name": n} for n in have]}
+                gh, writes = self.half_done(pulls=[own])
+                self.assertEqual(gh.has("label+"), [("label+", 41, missing)])
+                self.assertEqual([e[:2] for e in writes],
+                                 [("label+", 41), ("comment", 20), ("status", 20)])
+                self.assertNotIn(("POST", "/pulls"), gh.events)
+
+    def test_found_bump_pr_by_another_author_gets_no_label(self):
+        other = {"number": 41, "head": {"ref": "release/v1.4.3"}, "user": {"login": "someone"},
+                 "labels": []}
+        gh, writes = self.half_done(pulls=[other])
+        self.assertEqual(gh.has("label+"), [])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release"), [])
+
+    def test_second_tick_on_labelled_pr_adds_nothing_and_posts_no_notice(self):
+        gh, _ = self.half_done()
+        gh.pull_list[0]["labels"] = [{"name": "release"}, {"name": "owner"}]
+        tick, _ = td.make_tick(gh)
+        first = len(gh.events)
+        tick._release_one({**rel_issue(20, "release", "status:in-progress"),
+                           "title": "Cut a release"}, self.rel, [])
+        self.assertEqual([e for e in gh.events[first:] if e[0] in self.WRITES], [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
 
     def test_issue_text_is_never_used_as_a_command(self):
         import os
@@ -1787,6 +1885,17 @@ class ControlGH:
         self.branches = set()  # branches made by POST /git/refs
         self.pulls = []  # PRs made by POST /pulls
 
+    LOGIN = "oompah-bot"
+
+    def login(self):
+        return self.LOGIN
+
+    def add_labels(self, number, *labels):
+        self.events.append(("labels", number, labels))
+        for p in self.pulls:
+            if p["number"] == number:
+                p.setdefault("labels", []).extend({"name": lbl} for lbl in labels)
+
     def r(self, p):
         return f"/repos/{self.repo}{p}"
 
@@ -1803,13 +1912,20 @@ class ControlGH:
         if method == "GET" and path.startswith(self.r("/pulls?state=all&head=devclef:")):
             head = path.partition("&head=devclef:")[2]
             return [p for p in self.pulls if p["head"]["ref"] == head]
+        if method == "GET" and path.startswith(self.r("/pulls/")):
+            number = int(path.rpartition("/")[2])
+            found = [p for p in self.pulls if p["number"] == number]
+            if not found:
+                raise RuntimeError(f"GitHub GET {path} -> 404: Not Found")
+            return found[0]
         if method == "POST" and path == self.r("/git/refs"):
             self.branches.add(body["ref"].removeprefix("refs/heads/"))
             return {"ref": body["ref"]}
         if method == "PUT" and path == self.r("/contents/routing.json"):
             return {"commit": {"sha": "f" * 40}}
         if method == "POST" and path == self.r("/pulls"):
-            self.pulls.append({"number": 9 + len(self.pulls), "head": {"ref": body["head"]}})
+            self.pulls.append({"number": 9 + len(self.pulls), "head": {"ref": body["head"]},
+                               "user": {"login": self.LOGIN}, "labels": [], "body": body["body"]})
             return self.pulls[-1]
         raise AssertionError(f"unexpected control call {method} {path}")
 
@@ -1876,7 +1992,9 @@ class Rollout(unittest.TestCase):
         self.assertEqual([w[:2] for w in writes],
                          [("POST", "/repos/devclef/deploy/git/refs"),
                           ("PUT", "/repos/devclef/deploy/contents/routing.json"),
-                          ("POST", "/repos/devclef/deploy/pulls")])
+                          ("POST", "/repos/devclef/deploy/pulls"),
+                          ("labels", 9)])
+        self.assertEqual(writes[3], ("labels", 9, ("owner",)))
         self.assertEqual(writes[0][2], {"ref": f"refs/heads/oompah/rollout-{self.TAG}", "sha": "e" * 40})
         put = writes[1][2]
         self.assertEqual((put["branch"], put["sha"]), (f"oompah/rollout-{self.TAG}", "routing-blob"))
@@ -1890,6 +2008,7 @@ class Rollout(unittest.TestCase):
                          (f"oompah/rollout-{self.TAG}", "main", f"Run oompah {self.TAG} on every Crew"))
         self.assertIn(f"Release: {self.URL}", pr["body"])
         self.assertIn(f"Request: {REPO}#20", pr["body"])
+        self.assertNotIn("Closes", pr["body"])
         self.assertIn(sha, pr["body"])
         posted = gh.has("comment", 20)
         self.assertEqual(len(posted), 1)
@@ -1948,6 +2067,63 @@ class Rollout(unittest.TestCase):
         self.assertEqual(posts, {"/pulls": 1, "/git/refs": 1})
         self.assertEqual(comments, 2)  # the branch-found marker and the one real opening
 
+    def found_pull(self, login, labels=()):
+        branch = f"oompah/rollout-{self.TAG}"
+        self.control.branches.add(branch)
+        self.control.pulls.append({"number": 12, "head": {"ref": branch}, "user": {"login": login},
+                                   "labels": [{"name": lbl} for lbl in labels],
+                                   "body": f"Request: {REPO}#20"})
+
+    def assert_no_merge(self, gh):
+        every = [e[1] for e in self.control.events if len(e) > 1] + [e[1] for e in gh.events if len(e) > 1]
+        self.assertFalse([p for p in every if "/merge" in str(p)])
+
+    def test_rollout_pr_stopped_before_label_gets_owner_next_tick(self):
+        # Open stopped after POST /pulls: the PR exists, no label, no marker yet.
+        self.found_pull(ControlGH.LOGIN)
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        self.assertEqual(self.control.writes(), [("labels", 12, ("owner",))])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release-rollout")), 1)
+        self.tick_once(tick)  # the marker is there now: only closes again
+        self.assertEqual(self.control.writes(), [("labels", 12, ("owner",))])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assert_no_merge(gh)
+        self.assertEqual(notes, [])
+
+    def test_rollout_pr_with_owner_or_by_another_author_gets_no_label(self):
+        for name, (login, labels) in {"other author": ("someone-else", ()),
+                                      "already labelled": (ControlGH.LOGIN, ("owner",))}.items():
+            with self.subTest(name):
+                self.control = ControlGH(self.control.routing.decode())
+                self.found_pull(login, labels)
+                gh, tick, notes = self.make()
+                self.tick_once(tick)
+                self.assertEqual(self.control.writes(), [])
+                self.assertEqual(len(gh.has("comment", 20)), 1)
+                self.assert_no_merge(gh)
+
+    def test_marker_path_labels_only_the_dispatchers_pr(self):
+        marker = d.make_marker({"kind": "release-rollout", "tag": self.TAG, "pr": 12})
+        cases = {"own, unlabelled": (ControlGH.LOGIN, [("labels", 12, ("owner",))]),
+                 "other author": ("someone-else", []),
+                 "PR gone": (None, [])}
+        for name, (login, want) in cases.items():
+            with self.subTest(name):
+                self.control = ControlGH(self.control.routing.decode())
+                if login:
+                    self.found_pull(login)
+                gh, tick, notes = self.make()
+                gh.comments_by[20].append({"body": marker, "_trusted": True})
+                self.tick_once(tick)
+                self.assertEqual(self.control.writes(), want)
+                self.assertEqual(gh.has("comment", 20), [])
+                self.assertIn(("PATCH", "/issues/20", {"state": "closed", "state_reason": "completed"}),
+                              gh.bodies)
+                self.assertNotIn(("asset", 31), gh.events)
+                self.assert_no_merge(gh)
+
     def test_rollout_refused_when_new_routing_fails_check(self):
         bad = json.loads(self.control.routing)
         bad["oompah"]["crews"] = {"ghost": {"version": "v0.2.0", "sha256": "0" * 64}}
@@ -1956,6 +2132,39 @@ class Rollout(unittest.TestCase):
         self.tick_once(tick)
         self.assert_refused(gh, notes, "The new routing.json does not pass check: "
                                        "oompah.crews names unknown harness ghost. No rollout PR.")
+
+    def test_rollout_refused_when_compact_routing_fails_check(self):
+        sha = "0" * 64
+        self.control.routing = ('{"harnesses": {"local": {}},\n"oompah": {"version": "v0.2.0", '
+                                f'"sha256": "{sha}"}},\n"projects": {{"devclef/app": '
+                                '{"harness": "ghost"}}}\n').encode()
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        self.assert_refused(gh, notes, "The new routing.json does not pass check: ")
+        self.assertNotIn("cannot be updated safely", gh.has("comment", 20)[0][2])
+
+    def test_rollout_refused_when_values_cannot_be_replaced_safely(self):
+        sha = '"' + "0" * 64 + '"'
+        rest = '"harnesses": {"local": {}}, "projects": {}'
+        cases = {
+            "oompah missing": ("{" + rest + "}", "no single top-level oompah object"),
+            "version twice": ('{"oompah": {"version": "v0.2.0", "version": "v0.2.1", "sha256": '
+                              + sha + "}, " + rest + "}",
+                              "oompah.version must appear exactly once, found 2"),
+            "sha256 not a string": ('{"oompah": {"version": "v0.2.0", "sha256": 7}, ' + rest + "}",
+                                    "oompah.sha256 is not a string"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                self.control = ControlGH(text)
+                gh, tick, notes = self.make()
+                self.tick_once(tick)
+                self.assert_refused(gh, notes, f"routing.json cannot be updated safely: {reason}. "
+                                               "No rollout PR.")
+                self.assertEqual([e[:2] for e in self.control.events if e[0] not in ("ref",)],
+                                 [("GET", self.control.r("/pulls?state=all&head=devclef:"
+                                                         f"oompah/rollout-{self.TAG}")),
+                                  ("GET", self.control.r("/contents/routing.json?ref=main"))])
 
 
 class MergeGuard(unittest.TestCase):
@@ -1983,6 +2192,32 @@ class MergeGuard(unittest.TestCase):
                     tick._merge_one(pr, {})
                 self.assertEqual(gh.events, [("GET", "/pulls/1")])  # no merge, no write
                 self.assertEqual(notes, [])
+
+    def test_merge_ready_skips_owner_labelled_release_pr(self):
+        """The bump PR carries "owner"; with qa:passed too, merge_ready still never merges it."""
+        from unittest import mock
+        gh = td.RecGH()
+        real = gh.call
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                gh.events.append((method, path))
+                pr = td.fake_pr(1)
+                return {**pr, "state": "open", "user": {"login": "bot"},
+                        "head": {**pr["head"], "ref": "release/v1.2.3"}}
+            return real(method, path, body)
+
+        gh.call = call
+        tick, notes = td.make_tick(gh)
+        pr = td.pr_item(1, "status:qa-passed", "owner", "release")
+        with mock.patch.object(d, "AUTO_MERGE", True), \
+                mock.patch.object(tick, "pr_policy", return_value={}), \
+                mock.patch.object(tick, "approver", return_value="kiro"), \
+                mock.patch.object(tick, "takes", return_value=True), \
+                mock.patch.object(tick, "own_ticket_issue", return_value={"number": 101}):
+            tick.merge_ready([pr])
+        self.assertEqual(gh.events, [("GET", "/pulls/1")])  # no merge, no write
+        self.assertEqual(notes, [])
 
 
 def wf_run(run_id, created, name=d.RELEASE_WORKFLOW, branch="v1.2.3", event="push"):

@@ -5235,17 +5235,31 @@ class Tick:
         loses status:in-progress and is closed as completed. At most once per tag
         (R6.6): before any SHA or write work, a trusted marker only closes the
         request, and an existing branch or PR gets the marker and the close but
-        no new ref, file or PR."""
+        no new ref, file or PR. The rollout PR carries "owner" (its body has no
+        "Closes"); a found PR the dispatcher's login opened gets it if missing."""
         n, names, tag = issue["number"], self.labels_for(issue), release["tag_name"]
-        if all_markers(self.gh.comments(n), "release-rollout"):
-            self._close_request(issue)
-            return
         control = GitHub(self.token, control_repo())
         share_request_counts(control, self.request_counts)
+        markers = all_markers(self.gh.comments(n), "release-rollout")
+        if markers:
+            # A tick may have stopped between POST /pulls and the label write.
+            if isinstance(markers[-1].get("pr"), int):
+                try:
+                    pull = control.call("GET", control.r(f"/pulls/{markers[-1]['pr']}"))
+                except RuntimeError as exc:
+                    if "-> 404" not in str(exc):
+                        raise
+                    pull = None
+                if pull:
+                    self._label_rollout_owner(control, pull)
+            self._close_request(issue)
+            return
         branch = f"oompah/rollout-{tag}"
         owner = control.repo.split("/")[0]
         pulls = control.call("GET", control.r(f"/pulls?state=all&head={owner}:{branch}")) or []
         if pulls or control.ref(f"heads/{branch}") is not None:
+            if pulls:
+                self._label_rollout_owner(control, pulls[0])
             pr = pulls[0]["number"] if pulls else None
             where = f"{control.repo}#{pr}" if pr else f"branch {branch} on {control.repo}"
             self.gh.comment(n, f"Rollout PR already exists: {where}\n\n"
@@ -5267,6 +5281,10 @@ class Tick:
         got = control.call("GET", control.r("/contents/routing.json?ref=main"))
         try:
             new = rollout_routing(base64.b64decode(got["content"]).decode(), tag, sha)
+        except ValueError as exc:
+            self.block(n, f"routing.json cannot be updated safely: {exc}. No rollout PR.", names)
+            return
+        try:
             check_routing(json.loads(new))
         except ValueError as exc:
             self.block(n, f"The new routing.json does not pass check: {exc}. No rollout PR.", names)
@@ -5282,11 +5300,21 @@ class Tick:
                 "Merge it yourself; the dispatcher never merges this PR.")
         pr = control.call("POST", control.r("/pulls"),
                           {"title": title, "head": branch, "base": "main", "body": body})
+        # The body has no "Closes", so tools/pr_policy.py passes it only with "owner".
+        control.add_labels(pr["number"], "owner")
         self.gh.comment(n, f"Rollout PR: {control.repo}#{pr['number']}\n\n"
                            + make_marker({"kind": "release-rollout", "tag": tag,
                                           "sha256": sha, "pr": pr["number"]}))
         self.say(f"#{n}: rollout PR {control.repo}#{pr['number']} opened for {tag}")
         self._close_request(issue)
+
+    @staticmethod
+    def _label_rollout_owner(control: "GitHub", pull: dict) -> None:
+        """Add "owner" to a rollout PR that lacks it, only when the dispatcher's own
+        login opened it. A PR by anyone else is left alone."""
+        if ((pull.get("user") or {}).get("login") == control.login()
+                and "owner" not in label_names(pull)):
+            control.add_labels(pull["number"], "owner")
 
     def _close_request(self, issue: dict) -> None:
         """Drop status:in-progress if present and close the request as completed
@@ -5380,6 +5408,13 @@ class Tick:
             return
         if found:
             pr = found[0]["number"]
+            # A tick that stopped between POST /pulls and the label write left the
+            # PR short of a label. Only the dispatcher's own PR (foreign blocked above).
+            if (found[0].get("user") or {}).get("login") == me:
+                missing = [lbl for lbl in (L_RELEASE, "owner")
+                           if lbl not in label_names(found[0])]
+                if missing:
+                    self.gh.add_labels(pr, *missing)
         else:
             draft = None
             if rel["release_notes"] is True:
@@ -5393,7 +5428,9 @@ class Tick:
                                                     lock=(lock, rel["lock_package"]) if lock else None,
                                                     notes=draft, tag=tag)}
                               )["number"]
-            self.gh.add_labels(pr, L_RELEASE)
+            # The bump PR has no "Closes #n", so tools/pr_policy.py exempts it only
+            # through the "owner" label. A human still merges it (see _merge_one).
+            self.gh.add_labels(pr, L_RELEASE, "owner")
         self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "
                            "Merge it when it is green.\n\n"
                            + make_marker({"kind": "release", "version": version, "tag": tag,
@@ -5808,21 +5845,76 @@ def check_pin(where: str, pin: Any) -> None:
         raise ValueError(f"{where}.repo must be owner/repo")
 
 
+def _json_members(text: str, start: int) -> list[tuple[str, int, int]]:
+    """(key, value start, value end) of each direct member of the JSON object whose
+    `{` is at text[start], in order. Raises ValueError on text that is not JSON."""
+    ws = " \t\r\n"
+    decoder = json.JSONDecoder()
+
+    def skip(i: int) -> int:
+        while i < len(text) and text[i] in ws:
+            i += 1
+        return i
+
+    members: list[tuple[str, int, int]] = []
+    i = skip(start + 1)
+    if text[i:i + 1] == "}":
+        return members
+    while True:
+        if text[i:i + 1] != '"':
+            raise ValueError(f"expected a key at offset {i}")
+        key, i = json.decoder.scanstring(text, i + 1)
+        i = skip(i)
+        if text[i:i + 1] != ":":
+            raise ValueError(f"expected ':' at offset {i}")
+        begin = skip(i + 1)
+        try:
+            _, end = decoder.raw_decode(text, begin)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"bad value at offset {begin}") from exc
+        members.append((key, begin, end))
+        i = skip(end)
+        if text[i:i + 1] == "}":
+            return members
+        if text[i:i + 1] != ",":
+            raise ValueError(f"expected ',' or '}}' at offset {i}")
+        i = skip(i + 1)
+
+
 def rollout_routing(text: str, tag: str, sha256: str) -> str:
-    """routing.json text with oompah.version and oompah.sha256 set; every other key and
-    value as it was. Raises ValueError when there is no `oompah` object."""
-    cfg = json.loads(text)
-    if not isinstance(cfg, dict) or not isinstance(cfg.get("oompah"), dict):
-        raise ValueError("routing.json has no top-level oompah object")
-    original = json.loads(text)
-    cfg["oompah"]["version"] = tag
-    cfg["oompah"]["sha256"] = sha256
-    new = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
-    expected = original
+    """routing.json text with the string values of oompah.version and oompah.sha256
+    replaced in place; every other byte as it was. Raises ValueError with the reason
+    when that cannot be done safely: no top-level oompah object, either key missing
+    or repeated in it, a value that is not a string, or a result that differs from
+    the old file in more than those two values."""
+    try:
+        old = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"not valid JSON: {exc}") from exc
+    start = len(text) - len(text.lstrip(" \t\r\n"))
+    if not isinstance(old, dict) or text[start:start + 1] != "{":
+        raise ValueError("not a JSON object")
+    tops = [m for m in _json_members(text, start) if m[0] == "oompah"]
+    if len(tops) != 1 or text[tops[0][1]] != "{":
+        raise ValueError("no single top-level oompah object")
+    spans = []
+    members = _json_members(text, tops[0][1])
+    for key, value in (("version", tag), ("sha256", sha256)):
+        found = [m for m in members if m[0] == key]
+        if len(found) != 1:
+            raise ValueError(f"oompah.{key} must appear exactly once, found {len(found)}")
+        _, begin, end = found[0]
+        if text[begin] != '"':
+            raise ValueError(f"oompah.{key} is not a string")
+        spans.append((begin, end, json.dumps(value, ensure_ascii=False)))
+    new = text
+    for begin, end, value in sorted(spans, reverse=True):
+        new = new[:begin] + value + new[end:]
+    expected = json.loads(text)
     expected["oompah"]["version"] = tag
     expected["oompah"]["sha256"] = sha256
     if json.loads(new) != expected:
-        raise ValueError("rollout changed routing.json beyond oompah.version and oompah.sha256")
+        raise ValueError("the edit would change more than oompah.version and oompah.sha256")
     return new
 
 

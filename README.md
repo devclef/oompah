@@ -323,7 +323,20 @@ how many GETs returned 200 and how many returned 304 (not modified), so the
 conditional-request cache's savings are visible. A harness counts as down when
 its Crew has been silent for longer than `fallback.after_minutes`, or when a run
 of its failed with an out-of-credits or rate-limit error; that Crew then stands
-down for an hour, and the run does not count as an attempt.
+down for an hour (`COOLDOWN`), and the run does not count as an attempt. A Claude
+Task Runner error carrying `'errorKind': 'rate_limit'` counts as such an error.
+
+A Claude usage limit can also show up only as a planning failure ("Failed to
+decompose spec into tasks"). A QA run that fails this way without writing a
+verdict does not request changes: the PR goes back to `needs-qa`, up to
+`MAX_RUN_RETRIES` (2) times per head commit, each with one `qa-retry` marker per
+run. After that the PR is blocked for a human. Each Crew also keeps a planning
+failure streak in its local state file, across all its projects. Two planning
+failures in a row, with no run getting past planning between them, count as an
+unavailable harness: the ticket or review is queued again, the Crew stands down
+for `COOLDOWN`, `down_until` is set, and `fallback` applies. The notice says
+planning failed twice in a row on this Crew, likely a usage limit (none was
+confirmed).
 
 ### GitHub rate limit
 

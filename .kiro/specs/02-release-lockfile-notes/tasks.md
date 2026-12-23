@@ -80,7 +80,7 @@
     - New test: `test_tag_waits_for_lock_file_on_merge_commit`.
   - _Requirements: R3.1, R3.2, R3.3_
 
-- [ ] 5. Draft release notes in the bump PR body
+- [x] 5. Draft release notes in the bump PR body
   - Agent: `dev` · Depends on: 1, 3
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R4 Draft notes in the bump PR body"; "R2 The bump PR also updates the lock file" > "The PR body"; "Tests" (`ReleaseNotes`, the draft notes tick tests)

@@ -5384,6 +5384,13 @@ class Tick:
             return
         if found:
             pr = found[0]["number"]
+            # A tick that stopped between POST /pulls and the label write left the
+            # PR short of a label. Only the dispatcher's own PR (foreign blocked above).
+            if (found[0].get("user") or {}).get("login") == me:
+                missing = [lbl for lbl in (L_RELEASE, "owner")
+                           if lbl not in label_names(found[0])]
+                if missing:
+                    self.gh.add_labels(pr, *missing)
         else:
             draft = None
             if rel["release_notes"] is True:
@@ -5397,7 +5404,9 @@ class Tick:
                                                     lock=(lock, rel["lock_package"]) if lock else None,
                                                     notes=draft, tag=tag)}
                               )["number"]
-            self.gh.add_labels(pr, L_RELEASE)
+            # The bump PR has no "Closes #n", so tools/pr_policy.py exempts it only
+            # through the "owner" label. A human still merges it (see _merge_one).
+            self.gh.add_labels(pr, L_RELEASE, "owner")
         self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "
                            "Merge it when it is green.\n\n"
                            + make_marker({"kind": "release", "version": version, "tag": tag,

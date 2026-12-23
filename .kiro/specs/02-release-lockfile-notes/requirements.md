@@ -121,6 +121,9 @@ Terms (as in spec 01, plus):
   notes marker, and a title is never run or put in a command.
 - R4.6 The draft notes are made once, when the bump PR is opened. A later
   tick that finds the bump PR does not rewrite its body.
+- R4.7 A closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`,
+  `fixed`, `resolve`, `resolves`, `resolved`, any case) in a copied title is
+  put in backticks, so merging the bump PR closes no issue a title names.
 
 ## R5 The notes become an annotated tag
 
@@ -159,6 +162,9 @@ Terms (as in spec 01, plus):
   R5.3 and no `release-push` comment is posted.
 - R6.4 With `release_notes` false the `release-push` comment is the same as in
   v0.7.0.
+- R6.5 In that comment each `<!--` and `-->` of the notes is replaced as in
+  R4.5, so the notes can never add a marker to the dispatcher's comment, and
+  the fence is longer than any run of backticks in the notes.
 
 ## R7 Documentation and the example
 

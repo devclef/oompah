@@ -652,6 +652,144 @@ class ReleaseOne(unittest.TestCase):
                 self.assertNotIn("`id`", sent)
 
 
+class LockGH(ReleaseGH):
+    """ReleaseGH that also serves Cargo.lock from memory at each ref. `lock_text`
+    None makes the read of the lock file at main's sha a 404."""
+
+    def __init__(self, version_text, lock_text=LOCK, **kw):
+        super().__init__(version_text, **kw)
+        self.lock_missing = lock_text is None
+        if lock_text is not None:
+            self.files[("Cargo.lock", self.main_sha)] = lock_text.encode()
+
+    def call(self, method, path, body=None):
+        if method == "POST" and path == "/git/refs" and ("Cargo.lock", body["sha"]) in self.files:
+            self.files[("Cargo.lock", body["ref"].removeprefix("refs/heads/"))] = \
+                self.files[("Cargo.lock", body["sha"])]
+        if method == "GET" and path.startswith("/contents/Cargo.lock?ref="):
+            self.events.append((method, path))
+            data = self.files[("Cargo.lock", path.partition("?ref=")[2])]
+            return {"sha": f"lock-{len(data)}", "content": base64.encodebytes(data).decode()}
+        if method == "PUT" and path == "/contents/Cargo.lock":
+            self.events.append((method, path))
+            self.bodies.append((method, path, body))
+            self.files[("Cargo.lock", body["branch"])] = base64.b64decode(body["content"])
+            return {"commit": {"sha": "f" * 40}}
+        return super().call(method, path, body)
+
+    def raw(self, path):
+        if path.startswith("/contents/Cargo.lock?") and self.lock_missing:
+            self.events.append(("raw", path))
+            raise RuntimeError(f"GitHub GET {path} -> 404: Not Found")
+        return super().raw(path)
+
+
+class LockRelease(unittest.TestCase):
+    """With lock_file set, _release_one checks the lock file and the bump PR
+    commits it after the version file."""
+
+    VERSION = '__version__ = "1.4.2"\n'
+    WRITES = ReleaseOne.WRITES
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        cfg = routing()
+        cfg["projects"][REPO]["release"].update(lock_file="Cargo.lock", lock_package="oxidize")
+        self.rel = d.release_config(cfg, REPO)
+
+    def tick(self, gh):
+        tick, _ = td.make_tick(gh)
+        tick.me = "local"
+        return tick
+
+    def issue(self):
+        return {**rel_issue(20, "release", "status:ready"), "title": "Cut a release"}
+
+    def test_lock_refusals_block_with_one_comment(self):
+        cases = {
+            "no match": (LOCK_HEAD + LOCK_OTHER + LOCK_META, "0 [[package]] blocks"),
+            "two blocks": (LOCK_HEAD + LOCK_OXIDIZE + LOCK_OXIDIZE + LOCK_META, "2 [[package]] blocks"),
+            "404": (None, "could not be read at aaaaaaa"),
+        }
+        for name, (lock_text, why) in cases.items():
+            with self.subTest(name):
+                gh = LockGH(self.VERSION, lock_text)
+                tick = self.tick(gh)
+                tick._release_one(self.issue(), self.rel, [])
+                comments = gh.has("comment", 20)
+                self.assertEqual(len(comments), 1)
+                text = comments[0][2]
+                self.assertTrue(text.startswith("Release refused: The lock file Cargo.lock "))
+                self.assertIn(why, text)
+                self.assertIn("oxidize 1.4.2", text)
+                self.assertEqual(gh.has("status", 20),
+                                 [("status", 20, "status:blocked", ("status:ready",))])
+                self.assertEqual([e for e in gh.events if e[0] in ("POST", "PUT", "PATCH", "DELETE")],
+                                 [])
+                self.assertEqual(gh.has("label+"), [])
+
+    def test_accepted_request_commits_version_and_lock_file(self):
+        gh = LockGH(self.VERSION)
+        self.tick(gh)._release_one(self.issue(), self.rel, [])
+        self.assertIn(("raw", f"/contents/Cargo.lock?ref={gh.main_sha}"), gh.events)
+        writes = [(m, p) for m, p, _ in gh.bodies]
+        self.assertEqual(writes, [("POST", "/git/refs"), ("PUT", "/contents/oompah_dispatch.py"),
+                                  ("PUT", "/contents/Cargo.lock"), ("POST", "/pulls")])
+        put = gh.bodies[2][2]
+        [(s, e)] = d.lock_version_spans(LOCK, "oxidize", "1.4.2")
+        self.assertEqual(put, {"message": "chore: update Cargo.lock for v1.4.3",
+                               "content": base64.b64encode(
+                                   (LOCK[:s] + "1.4.3" + LOCK[e:]).encode()).decode(),
+                               "sha": f"lock-{len(LOCK)}", "branch": "release/v1.4.3"})
+        self.assertEqual(gh.bodies[3][2]["body"],
+                         "Bumps the version in oompah_dispatch.py to 1.4.3.\n"
+                         "Updates the version of oxidize in Cargo.lock to 1.4.3.\n\nPart of #20")
+
+    def test_second_tick_makes_no_second_lock_commit(self):
+        gh = LockGH(self.VERSION)
+        tick = self.tick(gh)
+        tick._release_one(self.issue(), self.rel, [])
+        first = len(gh.events)
+        tick._release_one(self.issue(), self.rel, [])
+        self.assertEqual([e for e in gh.events[first:] if e[0] in self.WRITES], [])
+        self.assertEqual(len([b for b in gh.bodies if b[1] == "/contents/Cargo.lock"]), 1)
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+
+    def test_half_done_branch_with_bumped_lock_makes_no_lock_commit(self):
+        gh = LockGH(self.VERSION, refs=("heads/release/v1.4.3",))
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        gh.files[("Cargo.lock", "release/v1.4.3")] = LOCK.replace(
+            'name = "oxidize"\nversion = "1.4.2"', 'name = "oxidize"\nversion = "1.4.3"').encode()
+        self.tick(gh)._release_one(self.issue(), self.rel, [])
+        self.assertEqual([(m, p) for m, p, _ in gh.bodies], [("POST", "/pulls")])
+
+    def test_lock_off_never_checks_lock_file(self):
+        rel = d.release_config(routing(), REPO)
+        self.assertIsNone(rel["lock_file"])
+        gh = LockGH(self.VERSION)
+        tick = self.tick(gh)
+        calls = []
+        tick._lock_problem = lambda *a: calls.append(a)
+        tick._release_one(self.issue(), rel, [])
+        self.assertEqual(calls, [])
+        self.assertFalse([e for e in gh.events if "Cargo.lock" in str(e[1])])
+        self.assertEqual([(m, p) for m, p, _ in gh.bodies],
+                         [("POST", "/git/refs"), ("PUT", "/contents/oompah_dispatch.py"),
+                          ("POST", "/pulls")])
+
+
+class BumpPRBody(unittest.TestCase):
+    def test_off_is_v070_body(self):
+        self.assertEqual(d.bump_pr_body("Cargo.toml", "1.4.3", 7),
+                         "Bumps the version in Cargo.toml to 1.4.3.\n\nPart of #7")
+
+    def test_lock_line_after_version_line(self):
+        self.assertEqual(d.bump_pr_body("Cargo.toml", "1.4.3", 7, lock=("Cargo.lock", "oxidize")),
+                         "Bumps the version in Cargo.toml to 1.4.3.\n"
+                         "Updates the version of oxidize in Cargo.lock to 1.4.3.\n\nPart of #7")
+
+
 class WatchBumpPR(unittest.TestCase):
     """_watch_bump_pr announces a green or failed bump PR once per head commit."""
 

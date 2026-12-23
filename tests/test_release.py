@@ -764,6 +764,20 @@ class LockRelease(unittest.TestCase):
         self.tick(gh)._release_one(self.issue(), self.rel, [])
         self.assertEqual([(m, p) for m, p, _ in gh.bodies], [("POST", "/pulls")])
 
+    def test_lock_off_never_checks_lock_file(self):
+        rel = d.release_config(routing(), REPO)
+        self.assertIsNone(rel["lock_file"])
+        gh = LockGH(self.VERSION)
+        tick = self.tick(gh)
+        calls = []
+        tick._lock_problem = lambda *a: calls.append(a)
+        tick._release_one(self.issue(), rel, [])
+        self.assertEqual(calls, [])
+        self.assertFalse([e for e in gh.events if "Cargo.lock" in e[1]])
+        self.assertEqual([(m, p) for m, p, _ in gh.bodies],
+                         [("POST", "/git/refs"), ("PUT", "/contents/oompah_dispatch.py"),
+                          ("POST", "/pulls")])
+
 
 class BumpPRBody(unittest.TestCase):
     def test_off_is_v070_body(self):

@@ -1160,6 +1160,72 @@ def untrusted_commits(commits: list[dict], authors: list[str], trusted: set[str]
     return out
 
 
+# ── Dependabot alerts without a pull request ─────────────────────────────────
+#
+# Repositories whose alerts call answered 403 or 404 in this dispatcher run, so
+# the reason is logged once per repo, not every tick. Tests reset it.
+ALERTS_UNAVAILABLE: set[str] = set()
+ALERTS_EVERY = timedelta(hours=1)
+ALERTS_STATE_KEY = "dependabot_alerts_checked"  # {repo: time of the last alerts read}
+
+
+def alert_severity(alert: dict) -> str:
+    """The alert's severity, from the vulnerability or else the advisory; "" if none."""
+    for key in ("security_vulnerability", "security_advisory"):
+        value = (alert.get(key) or {}).get("severity") if isinstance(alert.get(key), dict) else None
+        if isinstance(value, str) and value:
+            return value.lower()
+    return ""
+
+
+def alerts_at_least(alerts: list[dict], minimum: str) -> list[dict]:
+    """Alerts whose severity ranks at or above `minimum`; unknown severities are dropped."""
+    floor = ALERT_SEVERITIES.index(minimum) if minimum in ALERT_SEVERITIES else 0
+    return [a for a in alerts if alert_severity(a) in ALERT_SEVERITIES
+            and ALERT_SEVERITIES.index(alert_severity(a)) >= floor]
+
+
+def alerts_past_grace(alerts: list[dict], grace_hours: int, now: datetime) -> list[dict]:
+    """Alerts open for at least `grace_hours`, which gives Dependabot time to open
+    its own PR. An alert with no readable `created_at` waits."""
+    cutoff = now - timedelta(hours=grace_hours)
+    out = []
+    for a in alerts:
+        created = parse_github_time(a.get("created_at"))
+        if created is not None and created <= cutoff:
+            out.append(a)
+    return out
+
+
+def alert_package(alert: dict) -> tuple[str, str, str]:
+    """(ecosystem, package, manifest path) of an alert; missing parts are ""."""
+    dep = alert.get("dependency") if isinstance(alert.get("dependency"), dict) else {}
+    pkg = dep.get("package") if isinstance(dep.get("package"), dict) else None
+    if pkg is None:
+        vuln = alert.get("security_vulnerability")
+        pkg = (vuln.get("package") if isinstance(vuln, dict) else None) or {}
+        pkg = pkg if isinstance(pkg, dict) else {}
+    manifest = dep.get("manifest_path")
+    return (str(pkg.get("ecosystem") or ""), str(pkg.get("name") or ""),
+            manifest if isinstance(manifest, str) else "")
+
+
+def alerts_without_pr(alerts: list[dict], covered: set[str]) -> list[dict]:
+    """Alerts whose manifest no open Dependabot PR changes (`covered` holds those paths)."""
+    return [a for a in alerts if alert_package(a)[2] not in covered]
+
+
+def group_alerts(alerts: list[dict]) -> list[dict]:
+    """One group per (ecosystem, package, manifest path), in key order, each with
+    its alerts by number."""
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for a in alerts:
+        groups.setdefault(alert_package(a), []).append(a)
+    return [{"ecosystem": key[0], "package": key[1], "manifest": key[2],
+             "alerts": sorted(items, key=lambda a: a.get("number") or 0)}
+            for key, items in sorted(groups.items())]
+
+
 def trusted_fix_shas(comments: list[dict]) -> set[str]:
     """SHAs pushed by this dispatcher's own fix runs, from trusted
     `dependabot-fix-result` markers with `commits: true`. A comment whose
@@ -3046,6 +3112,17 @@ class GitHub:
     def pr_files(self, n: int) -> list[str]:
         return [f["filename"] for f in self.list(self.r(f"/pulls/{n}/files"))]
 
+    def dependabot_alerts(self) -> list[dict] | None:
+        """Every open Dependabot alert, all pages. None when GitHub answers 403 or
+        404: alerts are off for the repo or the token cannot read them."""
+        try:
+            items = self.list(self.r("/dependabot/alerts?state=open"))
+        except RuntimeError as exc:
+            if "-> 403" in str(exc) or "-> 404" in str(exc):
+                return None
+            raise
+        return [a for a in items or [] if isinstance(a, dict)]
+
     def pr_file_patches(self, n: int) -> list[dict]:
         """PR files API entries: `filename`, `status` and `patch` (GitHub leaves
         `patch` out for large or binary files)."""
@@ -3995,6 +4072,11 @@ class Tick:
         self.finish_dependabot_runs(prs, runs)
         self.merge_ready(prs)
         self.merge_dependabot(prs)
+        try:
+            self.dependabot_alert_groups(prs)
+        except RuntimeError as exc:
+            if not self.transient("Dependabot alerts", exc):
+                self.say(f"Dependabot alerts: read failed: {http_reason(exc)}")
         self.close_human_merged(issues, prs)
         self.release(issues, prs)
         if self.standing_down or self.stand_down:
@@ -4676,6 +4758,44 @@ class Tick:
                     continue
                 self.ask_dependabot(pr, sha, "error",
                                     f"The dispatcher could not merge this Dependabot PR: {http_reason(exc)}.")
+
+    def dependabot_alert_groups(self, prs: list[dict]) -> list[dict] | None:
+        """Open Dependabot alerts that need a ticket, grouped by (ecosystem, package,
+        manifest path). None when nothing was read: alerts are off, another Crew
+        handles this project, the hourly throttle holds, or GitHub refused the read.
+        Only the Crew routing sends the project's work to reads alerts, at most once
+        an hour per repo, so two Crews never act on the same alert."""
+        bot = dependabot_settings(self.cfg, REPO)
+        if not bot or bot.get("alerts", "off") != "on":
+            return None
+        policy = resolve_policy(self.cfg, REPO, None, set())
+        if not self.takes(policy["harness"], policy):
+            return None
+        state = self.crew_state if self.crew_state is not None else {}
+        checked = state.get(ALERTS_STATE_KEY)
+        checked = checked if isinstance(checked, dict) else {}
+        now = _now()
+        last = parse_github_time(checked.get(REPO))
+        if last is not None and now - last < ALERTS_EVERY:
+            return None
+        alerts = self.gh.dependabot_alerts()
+        state[ALERTS_STATE_KEY] = {**checked, REPO: now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if self.crew_state is not None:
+            write_state(self.crew_state)
+        if alerts is None:
+            if REPO not in ALERTS_UNAVAILABLE:
+                ALERTS_UNAVAILABLE.add(REPO)
+                self.say("Dependabot alerts: GitHub refused the read (403 or 404); give the "
+                         "token Dependabot alerts read access or turn alerts on for the repo")
+            return None
+        alerts = alerts_at_least(alerts, bot["alerts_min_severity"])
+        alerts = alerts_past_grace(alerts, int(bot["alerts_grace_hours"]), now)
+        authors = list(bot.get("authors") or [])
+        covered: set[str] = set()
+        for pr in list(self.pulls.values()) or prs:
+            if is_dependabot_pr(pr, REPO, authors):
+                covered.update(self._dep_files(pr, pr))
+        return group_alerts(alerts_without_pr(alerts, covered))
 
     def _merge_dependabot_one(self, pr: dict, bot: dict) -> None:
         """Squash-merge one Dependabot PR when the required checks are green on its

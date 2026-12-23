@@ -2250,5 +2250,195 @@ class AutoApproveDependabotFlow(unittest.TestCase):
         self.assertEqual(len(gh.comments(7)), 4)
 
 
+def alert(n, package="react-router", severity="high", created="2026-01-01T00:00:00Z",
+          manifest="package-lock.json", ecosystem="npm"):
+    """An open Dependabot alert as GitHub's alerts list gives it (fake data)."""
+    return {"number": n, "state": "open", "created_at": created,
+            "dependency": {"package": {"ecosystem": ecosystem, "name": package},
+                           "manifest_path": manifest},
+            "security_advisory": {"ghsa_id": f"GHSA-fake-{n:04d}", "severity": severity},
+            "security_vulnerability": {"package": {"ecosystem": ecosystem, "name": package},
+                                       "severity": severity,
+                                       "vulnerable_version_range": "< 7.5.2",
+                                       "first_patched_version": {"identifier": "7.5.2"}}}
+
+
+class AlertsGH(MergeGH):
+    """MergeGH that answers the alerts list, or raises `alerts_error` for it."""
+
+    dependabot_alerts = d.GitHub.dependabot_alerts
+
+    def __init__(self, alerts=(), alerts_error=None, prs=(), files=("requirements.txt",)):
+        super().__init__()
+        self.alert_list, self.alerts_error = list(alerts), alerts_error
+        self.open_list, self.file_list = list(prs), list(files)
+
+    def open_pulls(self):
+        return list(self.open_list)
+
+    def pr_files(self, n):
+        self.events.append(("files", n))
+        return list(self.file_list)
+
+    def call(self, method, path, body=None):
+        if method == "GET" and path.startswith("/dependabot/alerts"):
+            self.events.append((method, path))
+            if self.alerts_error:
+                raise RuntimeError(self.alerts_error)
+            return list(self.alert_list)
+        return super().call(method, path, body)
+
+    def alert_reads(self):
+        return [e for e in self.events if e[1].startswith("/dependabot/alerts")]
+
+
+def alerts_cfg(**bot):
+    return {"defaults": {"dependabot": {"alerts": "on", **bot}}}
+
+
+class AlertHelpers(unittest.TestCase):
+    def test_severity_floor(self):
+        alerts = [alert(1, severity="low"), alert(2, severity="medium"),
+                  alert(3, severity="high"), alert(4, severity="critical"), alert(5, severity="odd")]
+        self.assertEqual([a["number"] for a in d.alerts_at_least(alerts, "medium")], [2, 3, 4])
+        self.assertEqual([a["number"] for a in d.alerts_at_least(alerts, "critical")], [4])
+        self.assertEqual([a["number"] for a in d.alerts_at_least(alerts, "low")], [1, 2, 3, 4])
+
+    def test_grace_uses_created_at(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+        alerts = [alert(1, created="2026-01-01T12:00:00Z"), alert(2, created="2026-01-01T12:00:01Z"),
+                  alert(3, created=None)]
+        self.assertEqual([a["number"] for a in d.alerts_past_grace(alerts, 24, now)], [1])
+        self.assertEqual([a["number"] for a in d.alerts_past_grace(alerts, 0, now)], [1, 2])
+
+    def test_six_react_router_alerts_make_one_group(self):
+        alerts = [alert(n) for n in (6, 2, 5, 1, 4, 3)] + [alert(9, package="lodash")]
+        groups = d.group_alerts(alerts)
+        self.assertEqual([(g["ecosystem"], g["package"], g["manifest"]) for g in groups],
+                         [("npm", "lodash", "package-lock.json"),
+                          ("npm", "react-router", "package-lock.json")])
+        self.assertEqual([a["number"] for a in groups[1]["alerts"]], [1, 2, 3, 4, 5, 6])
+
+    def test_other_manifest_is_its_own_group(self):
+        groups = d.group_alerts([alert(1), alert(2, manifest="web/package-lock.json")])
+        self.assertEqual([g["manifest"] for g in groups], ["package-lock.json", "web/package-lock.json"])
+
+    def test_client_pages_and_maps_403_and_404_to_none(self):
+        gh = d.GitHub("tok", REPO, cache=mock.Mock())
+        pages = [[{"number": n} for n in range(100)], [{"number": 100}]]
+        with mock.patch.object(gh, "call", side_effect=pages) as call:
+            self.assertEqual(len(gh.dependabot_alerts()), 101)
+        self.assertEqual([c.args[1] for c in call.call_args_list],
+                         [f"/repos/{REPO}/dependabot/alerts?state=open&per_page=100&page={p}"
+                          for p in (1, 2)])
+        for code in (403, 404):
+            err = RuntimeError(f"GitHub GET /x -> {code}: no")
+            with mock.patch.object(gh, "call", side_effect=err):
+                self.assertIsNone(gh.dependabot_alerts())
+        with mock.patch.object(gh, "call", side_effect=RuntimeError("GitHub GET /x -> 401: no")):
+            with self.assertRaises(RuntimeError):
+                gh.dependabot_alerts()
+
+
+class AlertGroups(_MergeCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        super().setUp()
+        self.now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        for patch in (mock.patch.object(d, "_now", lambda: self.now),
+                      mock.patch.object(d, "write_state"),
+                      mock.patch.object(d, "ALERTS_UNAVAILABLE", set())):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.state = {}
+
+    def tick(self, gh, cfg):
+        tick = d.Tick(gh, mock.Mock(), "tok", cfg=cfg, crew_state=self.state)
+        tick.pulls = {p["number"]: p for p in gh.open_list}
+        return tick
+
+    def groups(self, gh, cfg):
+        return self.tick(gh, cfg).dependabot_alert_groups(list(gh.open_list))
+
+    def test_off_or_missing_object_makes_no_call(self):
+        for cfg in ({}, {"defaults": {"dependabot": {"merge": "on"}}}, alerts_cfg(alerts="off")):
+            with self.subTest(cfg=cfg):
+                gh = AlertsGH([alert(1)])
+                self.assertIsNone(self.groups(gh, cfg))
+                self.assertEqual(gh.events, [])
+                self.assertEqual(self.state, {})
+
+    def test_severity_and_grace_are_applied(self):
+        gh = AlertsGH([alert(1, severity="low"), alert(2, severity="high"),
+                       alert(3, severity="critical", created="2026-01-05T00:00:00Z")])
+        groups = self.groups(gh, alerts_cfg(alerts_min_severity="medium", alerts_grace_hours=24))
+        self.assertEqual([[a["number"] for a in g["alerts"]] for g in groups], [[2]])
+        self.assertEqual(gh.alert_reads(), [("GET", "/dependabot/alerts?state=open")])
+
+    def test_alert_with_an_open_dependabot_pr_is_skipped(self):
+        gh = AlertsGH([alert(1), alert(2, package="lodash", manifest="web/package-lock.json")],
+                      prs=[bot_pr(7)], files=["package.json", "package-lock.json"])
+        groups = self.groups(gh, alerts_cfg())
+        self.assertEqual([g["package"] for g in groups], ["lodash"])
+        self.assertIn(("files", 7), gh.events)
+
+    def test_pr_from_an_unlisted_author_does_not_cover_an_alert(self):
+        pr = {**bot_pr(7), "user": {"login": "someone", "type": "User"}}
+        gh = AlertsGH([alert(1)], prs=[pr], files=["package-lock.json"])
+        groups = self.groups(gh, alerts_cfg())
+        self.assertEqual([g["package"] for g in groups], ["react-router"])
+        self.assertNotIn(("files", 7), gh.events)
+
+    def test_six_alerts_for_one_package_are_one_group(self):
+        gh = AlertsGH([alert(n) for n in range(1, 7)])
+        groups = self.groups(gh, alerts_cfg())
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]["alerts"]), 6)
+
+    def test_read_at_most_once_an_hour_per_repo(self):
+        from datetime import timedelta
+        gh = AlertsGH([alert(1)])
+        self.assertIsNotNone(self.groups(gh, alerts_cfg()))
+        self.assertEqual(self.state[d.ALERTS_STATE_KEY], {REPO: "2026-01-05T12:00:00Z"})
+        d.write_state.assert_called_with(self.state)
+        self.now += timedelta(minutes=59)
+        self.assertIsNone(self.groups(gh, alerts_cfg()))
+        self.assertEqual(len(gh.alert_reads()), 1)
+        with mock.patch.object(d, "REPO", "example-org/other-repo"):
+            self.tick(gh, alerts_cfg()).dependabot_alert_groups([])
+        self.assertEqual(len(gh.alert_reads()), 2)
+        self.now += timedelta(minutes=1)
+        self.assertIsNotNone(self.groups(gh, alerts_cfg()))
+        self.assertEqual(len(gh.alert_reads()), 3)
+
+    def test_another_crew_does_not_read(self):
+        gh = AlertsGH([alert(1)])
+        tick = d.Tick(gh, mock.Mock(), "tok", cfg=alerts_cfg(), me="other-crew", crew_state=self.state)
+        self.assertIsNone(tick.dependabot_alert_groups([]))
+        self.assertEqual(gh.events, [])
+
+    def test_403_is_logged_once_and_does_not_fail_the_tick(self):
+        from datetime import timedelta
+        gh = AlertsGH(alerts_error="GitHub GET /dependabot/alerts -> 403: forbidden")
+        logs = []
+        for _ in range(2):
+            tick = self.tick(gh, alerts_cfg())
+            for name in ("recover", "finish_dev_runs", "finish_qa_runs", "finish_dependabot_runs",
+                         "merge_ready", "merge_dependabot", "close_human_merged", "release",
+                         "start_qa", "start_fixes", "claim", "start_dependabot_fix"):
+                setattr(tick, name, lambda *a, **k: False)
+            with mock.patch.object(d, "ensure_clone"), \
+                    mock.patch.object(d, "global_agents_warning", return_value=None), \
+                    mock.patch.object(d, "ROLES", ("dev",)):
+                tick.crew.runs.return_value = {}
+                tick.run()
+            logs += [line for line in tick.log if "Dependabot alerts" in line]
+            self.now += timedelta(hours=1)
+        self.assertEqual(len(gh.alert_reads()), 2)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("403 or 404", logs[0])
+
+
 if __name__ == "__main__":
     unittest.main()

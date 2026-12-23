@@ -773,6 +773,7 @@ class LockRelease(unittest.TestCase):
         d.activate(REPO, PROJECT)
         cfg = routing()
         cfg["projects"][REPO]["release"].update(lock_file="Cargo.lock", lock_package="oxidize")
+        self.cfg = cfg
         self.rel = d.release_config(cfg, REPO)
 
     def tick(self, gh):
@@ -840,6 +841,29 @@ class LockRelease(unittest.TestCase):
             'name = "oxidize"\nversion = "1.4.2"', 'name = "oxidize"\nversion = "1.4.3"').encode()
         self.tick(gh)._release_one(self.issue(), self.rel, [])
         self.assertEqual([(m, p) for m, p, _ in gh.bodies], [("POST", "/pulls")])
+
+    def test_half_done_branch_with_foreign_lock_blocks_with_one_comment(self):
+        gh = LockGH(self.VERSION, refs=("heads/release/v1.4.3",))
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        gh.files[("Cargo.lock", "release/v1.4.3")] = LOCK.replace(
+            'name = "oxidize"\nversion = "1.4.2"', 'name = "oxidize"\nversion = "9.9.9"').encode()
+        tick = self.tick(gh)
+        tick._release_one(self.issue(), self.rel, [])
+        comments = gh.has("comment", 20)
+        self.assertEqual(len(comments), 1)
+        self.assertTrue(comments[0][2].startswith("Release refused: Cargo.lock on release/v1.4.3"))
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:ready",))])
+        self.assertEqual([(m, p) for m, p, _ in gh.bodies
+                          if (m, p) in (("PUT", "/contents/Cargo.lock"), ("POST", "/pulls"))], [])
+        # The next tick sees the request as GitHub now shows it, blocked, and
+        # release() hands it to _release_one no more: no comment, no write.
+        first, writes = len(gh.events), len(gh.bodies)
+        tick.cfg = self.cfg
+        tick.release([{**self.issue(), **rel_issue(20, "release", "status:blocked")}], [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(len(gh.bodies), writes)
+        self.assertEqual([e for e in gh.events[first:] if e[0] in self.WRITES], [])
 
     def test_lock_off_never_checks_lock_file(self):
         rel = d.release_config(routing(), REPO)

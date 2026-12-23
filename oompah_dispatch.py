@@ -2393,6 +2393,22 @@ def replace_lock_version(text: str, package: str, current: str,
     return text[:s] + new + text[e:], None
 
 
+def bump_pr_body(version_file: str, version: str, n: int, *,
+                 lock: tuple[str, str] | None = None,
+                 notes: str | None = None, tag: str | None = None) -> str:
+    """The bump PR body. `lock` is (lock_file, lock_package); `notes` is the
+    draft from draft_notes. With both None it is the v0.7.0 body."""
+    body = f"Bumps the version in {version_file} to {version}."
+    if lock is not None:
+        body += f"\nUpdates the version of {lock[1]} in {lock[0]} to {version}."
+    body += f"\n\nPart of #{n}"
+    if notes is not None:
+        body += (f"\n\nRelease notes for {tag or ''}. Edit them between the markers before "
+                 "you merge; the tag gets this text.\n\n"
+                 f"<!-- oompah-release-notes -->\n{notes}\n<!-- /oompah-release-notes -->")
+    return body
+
+
 # ── Routing (pure; unit tested) ──────────────────────────────────────────────
 #
 # A policy says how one ticket is handled. It is built from layers, each
@@ -4909,7 +4925,29 @@ class Tick:
         if self.gh.ref(f"tags/{tag}") is not None:
             self.block(n, f"Release refused: Tag {tag} already exists.", names)
             return None
+        if rel["lock_file"] is not None:
+            reason = self._lock_problem(rel, main_sha, current)
+            if reason is not None:
+                self.block(n, f"Release refused: {reason}", names)
+                return None
         self._open_bump_pr(issue, rel, main_sha, current, version, tag)
+        return None
+
+    def _lock_problem(self, rel: dict, ref: str, version: str) -> str | None:
+        """Why the lock file at `ref` does not have exactly one lock block for
+        rel["lock_package"] at `version`, or None. A 404 is a reason; any other
+        error is raised."""
+        lock, package = rel["lock_file"], rel["lock_package"]
+        try:
+            text = self.gh.raw(self.gh.r(f"/contents/{urllib.parse.quote(lock)}?ref={ref}")).decode()
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return f"The lock file {lock} could not be read at {ref[:7]}."
+        k = len(lock_version_spans(text, package, version))
+        if k != 1:
+            return (f"The lock file {lock} has {k} [[package]] blocks for {package} {version}; "
+                    "it must have exactly one.")
         return None
 
     def _watch_bump_pr(self, issue: dict, marker: dict, rel: dict) -> None:
@@ -5162,6 +5200,20 @@ class Tick:
                          {"message": f"chore: release {tag}",
                           "content": base64.b64encode(new.encode()).decode(),
                           "sha": blob["sha"], "branch": branch})
+        lock = rel["lock_file"]
+        if lock is not None:
+            lpath = urllib.parse.quote(lock)
+            blob = self.gh.call("GET", self.gh.r(f"/contents/{lpath}?ref={urllib.parse.quote(branch)}"))
+            text = base64.b64decode(blob["content"]).decode()
+            new, reason = replace_lock_version(text, rel["lock_package"], current, version)
+            if new is not None:
+                self.gh.call("PUT", self.gh.r(f"/contents/{lpath}"),
+                             {"message": f"chore: update {lock} for {tag}",
+                              "content": base64.b64encode(new.encode()).decode(),
+                              "sha": blob["sha"], "branch": branch})
+            elif len(lock_version_spans(text, rel["lock_package"], version)) != 1:
+                self.block(n, f"Release refused: {lock} on {branch}: {reason}", names)
+                return
         owner = REPO.split("/", 1)[0]
         found = self.gh.call("GET", self.gh.r(f"/pulls?state=all&head={owner}:{branch}")) or []
         me = self.gh.login()
@@ -5175,7 +5227,9 @@ class Tick:
         else:
             pr = self.gh.call("POST", self.gh.r("/pulls"),
                               {"title": f"Release {tag}", "head": branch, "base": "main",
-                               "body": f"Bumps the version in {vfile} to {version}.\n\nPart of #{n}"}
+                               "body": bump_pr_body(vfile, version, n,
+                                                    lock=(lock, rel["lock_package"]) if lock else None,
+                                                    tag=tag)}
                               )["number"]
             self.gh.add_labels(pr, L_RELEASE)
         self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "

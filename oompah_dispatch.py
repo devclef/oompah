@@ -4463,6 +4463,9 @@ class Tick:
                 self.notify(f"{NAME} PR #{n}: harness {self.me} is out of credits or over its limit; standing down")
                 self.say(f"PR #{n}: harness `{self.me}` unavailable, review queued again")
                 continue
+            if text is None and state == "failed" and transient_run_failure(run):
+                self._requeue_qa(pr, marker, run, comments)
+                continue
             if text is None:
                 verdict = {"verdict": "fail", "findings": [],
                            "summary": f"QA run ended as {state} without writing .qa/verdict.json."}
@@ -4480,6 +4483,30 @@ class Tick:
                 self.gh.comment(n, f"**QA requested changes.**\n\n{body}\n\n"
                                    + make_marker({"kind": "feedback", "source": "qa", "sha": marker["sha"]}))
             self.say(f"PR #{n}: QA {verdict['verdict']}")
+
+    def _requeue_qa(self, pr: dict, marker: dict, run: dict | None, comments: list[dict]) -> None:
+        """A QA run that failed inside the Task Runner (planning) is queued for review
+        again, up to MAX_RUN_RETRIES times per head commit, instead of requesting changes."""
+        n = pr["number"]
+        sha, task_id = marker["sha"], marker["task_id"]
+        err = str((run or {}).get("error") or "")
+        trusted = [c for c in comments if c.get("_trusted")]
+        earlier = [m for m in all_markers(trusted, "qa-retry") if m.get("sha") == sha]
+        # A retry after a failed label write finds its own marker and does not post again.
+        if any(m.get("task_id") == task_id for m in earlier):
+            self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
+            return
+        if len(earlier) >= MAX_RUN_RETRIES:
+            self.block_pr(pr, f"The review run `{task_id}` failed in the Task Runner: {err}. "
+                              f"It was already queued again {len(earlier)} times for this commit. "
+                              "A human needs to look at it in the Crew dashboard.")
+            self.say(f"PR #{n}: blocked, QA run failed after {len(earlier)} retries")
+            return
+        self.gh.comment(n, f"The review run `{task_id}` failed in the Task Runner: {err}. "
+                           f"Queued for review again ({len(earlier) + 1} of {MAX_RUN_RETRIES}).\n\n"
+                        + make_marker({"kind": "qa-retry", "sha": sha, "task_id": task_id}))
+        self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
+        self.say(f"PR #{n}: QA run failed in planning, review queued again")
 
     # 3 ─ merge
     def merge_ready(self, prs: list[dict]) -> None:

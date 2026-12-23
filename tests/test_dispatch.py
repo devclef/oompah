@@ -2820,6 +2820,65 @@ class ResumedRuns(unittest.TestCase):
         self.assertIn(("status", 5, "status:blocked", ("status:qa-running",)), gh.events)
 
 
+class QAPlanningRetry(unittest.TestCase):
+    """A QA run that fails in planning is queued again, not turned into a fail verdict."""
+
+    RUN = {"status": "failed", "error": "Failed to decompose spec into tasks"}
+
+    def finish(self, *retry_shas, task_id="Q9"):
+        from unittest import mock
+        gh = RecGH(pulls={})
+        retries = [{"body": d.make_marker({"kind": "qa-retry", "sha": s, "task_id": f"R{i}"}),
+                    "_trusted": True} for i, s in enumerate(retry_shas)]
+        gh.comments_by[5] = retries + [
+            {"body": d.make_marker({"kind": "qa", "task_id": task_id, "sha": "sha5"}), "_trusted": True}]
+        tick, _ = make_tick(gh)
+        with mock.patch.object(d, "read_verdict", lambda *a: None):
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {task_id: dict(self.RUN)})
+        return gh
+
+    def assert_requeued(self, gh):
+        self.assertEqual(gh.has("status", 5), [("status", 5, "needs-qa", ("status:qa-running",))])
+        [comment] = gh.has("comment", 5)
+        self.assertIn('"kind": "qa-retry"', comment[2])
+        self.assertIn('"sha": "sha5"', comment[2])
+        self.assertNotIn('"kind": "feedback"', comment[2])
+        self.assertNotIn("QA requested changes", comment[2])
+        self.assertFalse([e for e in gh.events if e[0] == "status" and e[2] == "status:changes-requested"])
+
+    def test_planning_failure_is_queued_for_review_again(self):
+        self.assert_requeued(self.finish())
+
+    def test_blocks_after_max_retries_on_the_same_sha(self):
+        gh = self.finish(*["sha5"] * d.MAX_RUN_RETRIES)
+        self.assertIn(("status", 5, "status:blocked", ("status:qa-running",)), gh.events)
+        body = " ".join(e[2] for e in gh.has("comment", 5))
+        self.assertIn("Q9", body)
+        self.assertIn("Failed to decompose spec into tasks", body)
+        self.assertIn(f"{d.MAX_RUN_RETRIES} times", body)
+        self.assertNotIn('"kind": "qa-retry"', body)
+
+    def test_retries_on_an_older_sha_do_not_count(self):
+        self.assert_requeued(self.finish(*["old"] * d.MAX_RUN_RETRIES))
+
+    def test_untrusted_retry_markers_do_not_count(self):
+        from unittest import mock
+        gh = RecGH(pulls={})
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "qa-retry", "sha": "sha5", "task_id": f"R{i}"})}
+                             for i in range(d.MAX_RUN_RETRIES)]
+        gh.comments_by[5].append(
+            {"body": d.make_marker({"kind": "qa", "task_id": "Q9", "sha": "sha5"}), "_trusted": True})
+        tick, _ = make_tick(gh)
+        with mock.patch.object(d, "read_verdict", lambda *a: None):
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q9": dict(self.RUN)})
+        self.assert_requeued(gh)
+
+    def test_second_pass_for_the_same_run_posts_no_second_comment(self):
+        gh = self.finish("sha5", task_id="R0")
+        self.assertEqual(gh.has("comment", 5), [])
+        self.assertEqual(gh.has("status", 5), [("status", 5, "needs-qa", ("status:qa-running",))])
+
+
 
 class ScopeAwareSpecs(unittest.TestCase):
     """#169: QA asked backend-dev for paths it doesn't own, and the agent stopped to ask

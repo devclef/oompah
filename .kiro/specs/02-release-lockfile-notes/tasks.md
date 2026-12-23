@@ -107,7 +107,7 @@
     - New tests: `release_notes_text` cases in `ReleaseNotes`, `test_annotated_tag_from_notes`, `test_missing_notes_block_without_tag`, `test_notes_off_makes_lightweight_tag`, `test_existing_annotated_tag_on_merge_commit_gets_one_marker`.
   - _Requirements: R5.1, R5.2, R5.3, R5.4, R5.5, R5.6, R5.7_
 
-- [ ] 7. Post the release notes and a tag -a command in manual mode
+- [x] 7. Post the release notes and a tag -a command in manual mode
   - Agent: `dev` · Depends on: 6
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R6 Manual tagging with notes"; "Tests" (`test_manual_mode_posts_notes_and_tag_a_command`)

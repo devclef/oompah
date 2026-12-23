@@ -662,8 +662,18 @@ class LockGH(ReleaseGH):
         self.lock_missing = lock_text is None
         if lock_text is not None:
             self.files[("Cargo.lock", self.main_sha)] = lock_text.encode()
+        self.range_commits = []  # commit shas GET /compare/<base>...<head> pages through
+        self.closed_pulls = []  # PRs GET /pulls?state=closed pages through
 
     def call(self, method, path, body=None):
+        if method == "GET" and path.startswith("/compare/") and "?per_page=100&page=" in path:
+            self.events.append((method, path))
+            p = int(path.rpartition("&page=")[2])
+            return {"commits": [{"sha": c} for c in self.range_commits[(p - 1) * 100:p * 100]]}
+        if method == "GET" and path.startswith("/pulls?state=closed&"):
+            self.events.append((method, path))
+            p = int(path.rpartition("&page=")[2])
+            return self.closed_pulls[(p - 1) * 100:p * 100]
         if method == "POST" and path == "/git/refs" and ("Cargo.lock", body["sha"]) in self.files:
             self.files[("Cargo.lock", body["ref"].removeprefix("refs/heads/"))] = \
                 self.files[("Cargo.lock", body["sha"])]
@@ -778,6 +788,82 @@ class LockRelease(unittest.TestCase):
         self.assertEqual([(m, p) for m, p, _ in gh.bodies],
                          [("POST", "/git/refs"), ("PUT", "/contents/oompah_dispatch.py"),
                           ("POST", "/pulls")])
+
+
+class DraftNotesInBumpPR(unittest.TestCase):
+    """With release_notes on, the bump PR made by _open_bump_pr carries a draft
+    of the PRs merged since the previous tag; a found bump PR is left alone."""
+
+    VERSION = '__version__ = "1.4.2"\n'
+
+    def setUp(self):
+        self.addCleanup(d.activate, "devclef/oxidize", td.PROJECT)
+        d.activate(REPO, PROJECT)
+        cfg = routing()
+        cfg["projects"][REPO]["release"].update(release_notes=True)
+        self.rel = d.release_config(cfg, REPO)
+
+    def run_one(self, gh):
+        tick, _ = td.make_tick(gh)
+        tick.me = "local"
+        issue = {**rel_issue(20, "release", "status:ready"), "title": "Cut a release",
+                 "body": "Release notes: - Secret issue title (#99)"}
+        tick._release_one(issue, self.rel, [])
+
+    def post_body(self, gh):
+        [body] = [b for m, p, b in gh.bodies if (m, p) == ("POST", "/pulls")]
+        return body["body"]
+
+    def notes_reads(self, gh):
+        return [e for e in gh.events
+                if e[0] == "GET" and (e[1].startswith("/compare/") and "&page=" in e[1]
+                                      or e[1].startswith("/pulls?state=closed"))]
+
+    def test_draft_notes_list_merged_prs_oldest_first(self):
+        gh = LockGH(self.VERSION, refs=("tags/v1.4.2",))
+        gh.range_commits = [f"{i:040x}" for i in range(1, 151)]
+        gh.closed_pulls = [
+            {"number": 12, "title": "Add <!-- x --> y", "merged_at": "2026-12-03T00:00:00Z",
+             "merge_commit_sha": f"{5:040x}"},
+            {"number": 11, "title": "Fix z", "merged_at": "2026-12-01T00:00:00Z",
+             "merge_commit_sha": f"{140:040x}"},
+            {"number": 13, "title": "Outside", "merged_at": "2026-12-02T00:00:00Z",
+             "merge_commit_sha": "e" * 40},
+            {"number": 14, "title": "Not merged", "merged_at": None,
+             "merge_commit_sha": f"{6:040x}"},
+        ]
+        self.run_one(gh)
+        body = self.post_body(gh)
+        start, end = d.release_notes_markers()
+        notes = body.split(start + "\n", 1)[1].split("\n" + end, 1)[0]
+        self.assertEqual(notes, "- `Fix` z (#11)\n- Add <! -- x -- > y (#12)")
+        self.assertNotIn("Secret issue title", body)
+        self.assertNotIn("<!--", body.replace(start, "").replace(end, ""))
+        self.assertIn("Release notes for v1.4.3.", body)
+        self.assertEqual([e[1] for e in self.notes_reads(gh)], [
+            f"/compare/{'b' * 40}...{gh.main_sha}?per_page=100&page=1",
+            f"/compare/{'b' * 40}...{gh.main_sha}?per_page=100&page=2",
+            "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=1"])
+
+    def test_draft_notes_without_previous_tag(self):
+        gh = LockGH(self.VERSION)
+        self.run_one(gh)
+        start, end = d.release_notes_markers()
+        self.assertIn(f"{start}\nNo previous tag v1.4.2 was found, so no pull requests "
+                      f"are listed.\n{end}", self.post_body(gh))
+        self.assertEqual(self.notes_reads(gh), [])
+
+    def test_found_bump_pr_body_is_not_rewritten(self):
+        pr = {"number": 41, "state": "open", "head": {"ref": "release/v1.4.3", "sha": "d" * 40},
+              "user": {"login": "bot"}}
+        gh = LockGH(self.VERSION, refs=("tags/v1.4.2", "heads/release/v1.4.3"), pulls=[pr])
+        gh.files[("oompah_dispatch.py", "release/v1.4.3")] = b'__version__ = "1.4.3"\n'
+        gh.range_commits = ["1" * 40]
+        self.run_one(gh)
+        self.assertEqual([e for e in gh.events if e[0] == "PATCH" and e[1].startswith("/pulls")], [])
+        self.assertEqual([(m, p) for m, p, _ in gh.bodies if p.startswith("/pulls")], [])
+        self.assertEqual(self.notes_reads(gh), [])
+        self.assertNotIn(("ref", "tags/v1.4.2"), gh.events)
 
 
 class BumpPRBody(unittest.TestCase):

@@ -773,7 +773,7 @@ class LockRelease(unittest.TestCase):
         tick._lock_problem = lambda *a: calls.append(a)
         tick._release_one(self.issue(), rel, [])
         self.assertEqual(calls, [])
-        self.assertFalse([e for e in gh.events if "Cargo.lock" in e[1]])
+        self.assertFalse([e for e in gh.events if "Cargo.lock" in str(e[1])])
         self.assertEqual([(m, p) for m, p, _ in gh.bodies],
                          [("POST", "/git/refs"), ("PUT", "/contents/oompah_dispatch.py"),
                           ("POST", "/pulls")])

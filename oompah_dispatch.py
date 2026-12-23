@@ -4951,6 +4951,19 @@ class Tick:
                     "it must have exactly one.")
         return None
 
+    def _lock_found(self, rel: dict, ref: str) -> str:
+        """The versions the lock file at `ref` holds for rel["lock_package"],
+        joined with ", ". '' when the file is missing (404) or names no such
+        block; any other error is raised."""
+        lock = rel["lock_file"]
+        try:
+            text = self.gh.raw(self.gh.r(f"/contents/{urllib.parse.quote(lock)}?ref={ref}")).decode()
+        except RuntimeError as exc:
+            if "-> 404" not in str(exc):
+                raise
+            return ""
+        return ", ".join(lock_versions(text, rel["lock_package"]))
+
     def _watch_bump_pr(self, issue: dict, marker: dict, rel: dict) -> None:
         """Watch the bump PR the `release` marker names (design R3.4, R3.5). On green
         required checks, one "ready" comment on the bump PR per head commit; on a
@@ -4999,8 +5012,10 @@ class Tick:
         one `release-tag` marker; a tag on another commit blocks once and is never
         moved. Without auto_after_merge, one `release-push` comment per merge
         commit tells a human how to tag it. With it, the tag is made only when
-        main contains merge_sha, CI_CHECK is green on it and its version file holds
-        the planned version: one POST /git/refs, never PATCH or DELETE. The marker
+        main contains merge_sha, CI_CHECK is green on it, its version file holds
+        the planned version and, when lock_file is set, the lock file has exactly
+        one block for lock_package at that version (design R3); otherwise it
+        blocks once. Then one POST /git/refs, never PATCH or DELETE. The marker
         check and the ref read before the POST keep it to one tag and one notice."""
         n, tag, sha7 = issue["number"], marker["tag"], merge_sha[:7]
         tagged = all_markers(self.gh.comments(n), "release-tag")
@@ -5040,6 +5055,13 @@ class Tick:
         version = read_version(text, rel["version_pattern"])[0]
         if version != marker.get("version"):
             self.block(n, f"The version file on {sha7} holds {version or 'no version'}, "
+                          f"not {marker.get('version')}; no tag.", self.labels_for(issue))
+            return
+        if (rel["lock_file"] is not None
+                and self._lock_problem(rel, merge_sha, marker["version"]) is not None):
+            found = self._lock_found(rel, merge_sha)
+            self.block(n, f"The lock file {rel['lock_file']} on {sha7} holds "
+                          f"{found or 'no version'} for {rel['lock_package']}, "
                           f"not {marker.get('version')}; no tag.", self.labels_for(issue))
             return
         try:

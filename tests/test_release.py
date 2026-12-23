@@ -955,6 +955,99 @@ class TagRelease(unittest.TestCase):
                 self.assertEqual(gh.has("status", 20),
                                  [("status", 20, "status:blocked", ("status:in-progress",))])
 
+    def lock_cfg(self, auto=True):
+        cfg = routing()
+        cfg["projects"][REPO]["release"].update(lock_file="Cargo.lock", lock_package="oxidize",
+                                                auto_after_merge=auto)
+        return cfg
+
+    def make_lock(self, lock_version="1.4.3", auto=True):
+        """A LockGH with the merged bump PR, green CI on an 'ahead' merge commit
+        whose version file holds 1.4.3, and Cargo.lock there at `lock_version`
+        (None: the lock file read is a 404)."""
+        pr = {"number": 40, "state": "closed", "merged": True, "merge_commit_sha": self.MERGE,
+              "head": {"ref": "release/v1.4.3", "sha": "1" * 40}, "user": {"login": "bot"}}
+        gh = LockGH('__version__ = "1.4.2"\n', None if lock_version is None else LOCK, pulls=[pr])
+        gh.files[("oompah_dispatch.py", self.MERGE)] = b'__version__ = "1.4.3"\n'
+        if lock_version is not None:
+            gh.files[("Cargo.lock", self.MERGE)] = LOCK.replace(
+                'name = "oxidize"\nversion = "1.4.2"',
+                f'name = "oxidize"\nversion = "{lock_version}"').encode()
+        gh.comments_by[20] = [{"body": d.make_marker({"kind": "release", "version": "1.4.3",
+                                                      "tag": "v1.4.3", "pr": 40}), "_trusted": True}]
+        gh.ci, gh.compare = "success", "ahead"
+        cfg = self.lock_cfg(auto)
+        tick, _ = td.make_tick(gh)
+        tick.me, tick.cfg = "local", cfg
+        return gh, tick, d.release_config(cfg, REPO)
+
+    def no_tag_write(self, gh):
+        self.assertFalse([b for b in gh.bodies if b[1] in ("/git/tags", "/git/refs")])
+
+    def test_tag_waits_for_lock_file_on_merge_commit(self):
+        # Wrong lock version on the merge commit: one block comment, no tag.
+        gh, tick, rel = self.make_lock("1.4.2")
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+        self.assertIn(("raw", f"/contents/Cargo.lock?ref={self.MERGE}"), gh.events)
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("Cargo.lock", posted[0][2])
+        self.assertIn("oxidize", posted[0][2])
+        self.assertIn("holds 1.4.2", posted[0][2])
+        self.assertIn("not 1.4.3; no tag.", posted[0][2])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.no_tag_write(gh)
+        # The next tick sees the blocked request and posts nothing.
+        writes = len(gh.bodies)
+        tick.release([rel_issue(20, "release", "status:blocked")], [])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(len(gh.bodies), writes)
+        self.no_tag_write(gh)
+
+        # Right lock version: one POST /git/refs and one release-tag marker.
+        gh, tick, rel = self.make_lock("1.4.3")
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+        self.assertEqual([b for b in gh.bodies if b[1] == "/git/refs"],
+                         [("POST", "/git/refs", {"ref": "refs/tags/v1.4.3", "sha": self.MERGE})])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-tag"),
+                         [{"kind": "release-tag", "tag": "v1.4.3", "sha": self.MERGE}])
+        self.assertEqual(gh.has("status", 20), [])
+
+        # Missing lock file (404): blocks with 'no version', no tag.
+        gh, tick, rel = self.make_lock(None)
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+        posted = gh.has("comment", 20)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("Cargo.lock", posted[0][2])
+        self.assertIn("no version for oxidize", posted[0][2])
+        self.assertEqual(gh.has("status", 20),
+                         [("status", 20, "status:blocked", ("status:in-progress",))])
+        self.no_tag_write(gh)
+
+    def test_lock_file_not_read_unless_ready_to_tag(self):
+        def lock_reads(gh):
+            return [e for e in gh.events if "Cargo.lock" in str(e[1:])]
+
+        # Manual path: the release-push comment, no lock file read.
+        gh, tick, rel = self.make_lock("1.4.2", auto=False)
+        self.assertIs(rel["auto_after_merge"], False)
+        tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+        self.assertEqual(d.all_markers(gh.comments_by[20], "release-push"),
+                         [{"kind": "release-push", "sha": self.MERGE}])
+        self.assertEqual(lock_reads(gh), [])
+        self.no_tag_write(gh)
+
+        # Pending CI or a compare that is not ahead: no lock file read.
+        for ci, compare in (("pending", "ahead"), ("success", "behind"), ("success", "diverged")):
+            with self.subTest(ci=ci, compare=compare):
+                gh, tick, rel = self.make_lock("1.4.2")
+                gh.ci, gh.compare = ci, compare
+                tick._release_one(rel_issue(20, "release", "status:in-progress"), rel, [])
+                self.assertEqual(lock_reads(gh), [])
+                self.assertEqual(gh.has("comment", 20), [])
+                self.no_tag_write(gh)
+
     def test_existing_tag_on_merge_commit_gets_one_marker(self):
         gh, tick = self.make()
         gh.refs["tags/v1.4.3"] = {"ref": "refs/tags/v1.4.3",

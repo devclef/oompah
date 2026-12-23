@@ -1214,6 +1214,63 @@ class ReleaseRouting(unittest.TestCase):
             d.release_line(custom, REPO),
             "release: on (version in pkg/version.py, tag release-{version}, tag after merge: yes, rollout: yes)")
 
+    def test_new_keys_default_off(self):
+        self.assertEqual(d.RELEASE_KEYS[-3:], ("lock_file", "lock_package", "release_notes"))
+        self.assertIsNone(d.RELEASE_DEFAULTS["lock_file"])
+        self.assertIsNone(d.RELEASE_DEFAULTS["lock_package"])
+        self.assertIs(d.RELEASE_DEFAULTS["release_notes"], False)
+        release = d.release_config(self.routing({"allowed": True}), REPO)
+        self.assertIsNone(release["lock_file"])
+        self.assertIsNone(release["lock_package"])
+        self.assertIs(release["release_notes"], False)
+        self.assertTrue(d._LOCK_PACKAGE_RE.fullmatch("oompah_dispatch-2"))
+
+    def test_check_refuses_bad_lock_file(self):
+        cases = (3, "", "/abs", "a/../b")
+        for bad in cases:
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"lock_file": bad, "lock_package": "pkg"}),
+                             f"projects.{REPO}.release.lock_file")
+        with self.subTest(case="given version_file"):
+            self.refused(self.routing({"version_file": "pkg/version.py", "lock_file": "pkg/version.py",
+                                       "lock_package": "pkg"}),
+                         f"projects.{REPO}.release.lock_file")
+        with self.subTest(case="default version_file"):
+            self.refused(self.routing({"lock_file": d.RELEASE_DEFAULTS["version_file"], "lock_package": "pkg"}),
+                         f"projects.{REPO}.release.lock_file")
+
+    def test_check_refuses_bad_lock_package(self):
+        for bad in (3, "", "bad name", "a/b", None):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"lock_file": "uv.lock", "lock_package": bad}),
+                             f"projects.{REPO}.release.lock_package")
+
+    def test_check_refuses_lock_key_alone(self):
+        self.refused(self.routing({"lock_file": "uv.lock"}), f"projects.{REPO}.release.lock_package")
+        self.refused(self.routing({"lock_package": "pkg"}), f"projects.{REPO}.release.lock_file")
+
+    def test_check_refuses_non_bool_release_notes(self):
+        for bad in ("yes", 1, None):
+            with self.subTest(bad=bad):
+                self.refused(self.routing({"release_notes": bad}), f"projects.{REPO}.release.release_notes")
+
+    def test_check_accepts_lock_and_notes(self):
+        d.check_routing(self.routing({"allowed": True, "version_file": "pkg/version.py",
+                                      "lock_file": "uv.lock", "lock_package": "my-pkg",
+                                      "release_notes": True}))
+
+    def test_release_line_with_lock_and_notes(self):
+        base = "release: on (version in oompah_dispatch.py, tag v{version}, tag after merge: no, rollout: no"
+        lock = self.routing({"allowed": True, "lock_file": "uv.lock", "lock_package": "my-pkg"})
+        self.assertEqual(d.release_line(lock, REPO), base + ", lock file uv.lock (my-pkg))")
+        notes = self.routing({"allowed": True, "release_notes": True})
+        self.assertEqual(d.release_line(notes, REPO), base + ", release notes: yes)")
+        both = self.routing({"allowed": True, "lock_file": "uv.lock", "lock_package": "my-pkg",
+                             "release_notes": True})
+        self.assertEqual(d.release_line(both, REPO), base + ", lock file uv.lock (my-pkg), release notes: yes)")
+        off = self.routing({"allowed": True, "release_notes": False})
+        self.assertEqual(d.release_line(off, REPO), base + ")")
+
     def explain_lines(self, routing):
         """Run explain for REPO/dev on its own routing.json; return the stdout lines."""
         import contextlib

@@ -498,6 +498,14 @@ step and log tail. The tag stays.
 The dispatcher never merges the bump PR or the rollout PR. A human always
 merges both.
 
+The bump PR carries the labels `release` and `owner`. The rollout PR carries
+`owner` on the deployment repository. Their bodies say `Part of #n` or
+`Request: owner/repo#n` on purpose, so the request stays open until the
+dispatcher closes it. Without `Closes`, `tools/pr_policy.py` passes them only
+with `owner` from a trusted author. The dispatcher adds `owner` only to PRs
+its own login opened, also on a later tick if a run stopped before the label
+was added. It still never merges them.
+
 `rollout` needs the token to have Contents RW and Pull requests RW on the
 deployment repository.
 

@@ -5235,17 +5235,31 @@ class Tick:
         loses status:in-progress and is closed as completed. At most once per tag
         (R6.6): before any SHA or write work, a trusted marker only closes the
         request, and an existing branch or PR gets the marker and the close but
-        no new ref, file or PR."""
+        no new ref, file or PR. The rollout PR carries "owner" (its body has no
+        "Closes"); a found PR the dispatcher's login opened gets it if missing."""
         n, names, tag = issue["number"], self.labels_for(issue), release["tag_name"]
-        if all_markers(self.gh.comments(n), "release-rollout"):
-            self._close_request(issue)
-            return
         control = GitHub(self.token, control_repo())
         share_request_counts(control, self.request_counts)
+        markers = all_markers(self.gh.comments(n), "release-rollout")
+        if markers:
+            # A tick may have stopped between POST /pulls and the label write.
+            if isinstance(markers[-1].get("pr"), int):
+                try:
+                    pull = control.call("GET", control.r(f"/pulls/{markers[-1]['pr']}"))
+                except RuntimeError as exc:
+                    if "-> 404" not in str(exc):
+                        raise
+                    pull = None
+                if pull:
+                    self._label_rollout_owner(control, pull)
+            self._close_request(issue)
+            return
         branch = f"oompah/rollout-{tag}"
         owner = control.repo.split("/")[0]
         pulls = control.call("GET", control.r(f"/pulls?state=all&head={owner}:{branch}")) or []
         if pulls or control.ref(f"heads/{branch}") is not None:
+            if pulls:
+                self._label_rollout_owner(control, pulls[0])
             pr = pulls[0]["number"] if pulls else None
             where = f"{control.repo}#{pr}" if pr else f"branch {branch} on {control.repo}"
             self.gh.comment(n, f"Rollout PR already exists: {where}\n\n"
@@ -5286,11 +5300,21 @@ class Tick:
                 "Merge it yourself; the dispatcher never merges this PR.")
         pr = control.call("POST", control.r("/pulls"),
                           {"title": title, "head": branch, "base": "main", "body": body})
+        # The body has no "Closes", so tools/pr_policy.py passes it only with "owner".
+        control.add_labels(pr["number"], "owner")
         self.gh.comment(n, f"Rollout PR: {control.repo}#{pr['number']}\n\n"
                            + make_marker({"kind": "release-rollout", "tag": tag,
                                           "sha256": sha, "pr": pr["number"]}))
         self.say(f"#{n}: rollout PR {control.repo}#{pr['number']} opened for {tag}")
         self._close_request(issue)
+
+    @staticmethod
+    def _label_rollout_owner(control: "GitHub", pull: dict) -> None:
+        """Add "owner" to a rollout PR that lacks it, only when the dispatcher's own
+        login opened it. A PR by anyone else is left alone."""
+        if ((pull.get("user") or {}).get("login") == control.login()
+                and "owner" not in label_names(pull)):
+            control.add_labels(pull["number"], "owner")
 
     def _close_request(self, issue: dict) -> None:
         """Drop status:in-progress if present and close the request as completed

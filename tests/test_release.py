@@ -1885,6 +1885,17 @@ class ControlGH:
         self.branches = set()  # branches made by POST /git/refs
         self.pulls = []  # PRs made by POST /pulls
 
+    LOGIN = "oompah-bot"
+
+    def login(self):
+        return self.LOGIN
+
+    def add_labels(self, number, *labels):
+        self.events.append(("labels", number, labels))
+        for p in self.pulls:
+            if p["number"] == number:
+                p.setdefault("labels", []).extend({"name": lbl} for lbl in labels)
+
     def r(self, p):
         return f"/repos/{self.repo}{p}"
 
@@ -1901,13 +1912,20 @@ class ControlGH:
         if method == "GET" and path.startswith(self.r("/pulls?state=all&head=devclef:")):
             head = path.partition("&head=devclef:")[2]
             return [p for p in self.pulls if p["head"]["ref"] == head]
+        if method == "GET" and path.startswith(self.r("/pulls/")):
+            number = int(path.rpartition("/")[2])
+            found = [p for p in self.pulls if p["number"] == number]
+            if not found:
+                raise RuntimeError(f"GitHub GET {path} -> 404: Not Found")
+            return found[0]
         if method == "POST" and path == self.r("/git/refs"):
             self.branches.add(body["ref"].removeprefix("refs/heads/"))
             return {"ref": body["ref"]}
         if method == "PUT" and path == self.r("/contents/routing.json"):
             return {"commit": {"sha": "f" * 40}}
         if method == "POST" and path == self.r("/pulls"):
-            self.pulls.append({"number": 9 + len(self.pulls), "head": {"ref": body["head"]}})
+            self.pulls.append({"number": 9 + len(self.pulls), "head": {"ref": body["head"]},
+                               "user": {"login": self.LOGIN}, "labels": [], "body": body["body"]})
             return self.pulls[-1]
         raise AssertionError(f"unexpected control call {method} {path}")
 
@@ -1974,7 +1992,9 @@ class Rollout(unittest.TestCase):
         self.assertEqual([w[:2] for w in writes],
                          [("POST", "/repos/devclef/deploy/git/refs"),
                           ("PUT", "/repos/devclef/deploy/contents/routing.json"),
-                          ("POST", "/repos/devclef/deploy/pulls")])
+                          ("POST", "/repos/devclef/deploy/pulls"),
+                          ("labels", 9)])
+        self.assertEqual(writes[3], ("labels", 9, ("owner",)))
         self.assertEqual(writes[0][2], {"ref": f"refs/heads/oompah/rollout-{self.TAG}", "sha": "e" * 40})
         put = writes[1][2]
         self.assertEqual((put["branch"], put["sha"]), (f"oompah/rollout-{self.TAG}", "routing-blob"))
@@ -1988,6 +2008,7 @@ class Rollout(unittest.TestCase):
                          (f"oompah/rollout-{self.TAG}", "main", f"Run oompah {self.TAG} on every Crew"))
         self.assertIn(f"Release: {self.URL}", pr["body"])
         self.assertIn(f"Request: {REPO}#20", pr["body"])
+        self.assertNotIn("Closes", pr["body"])
         self.assertIn(sha, pr["body"])
         posted = gh.has("comment", 20)
         self.assertEqual(len(posted), 1)
@@ -2045,6 +2066,63 @@ class Rollout(unittest.TestCase):
                 self.assertEqual(notes, [])
         self.assertEqual(posts, {"/pulls": 1, "/git/refs": 1})
         self.assertEqual(comments, 2)  # the branch-found marker and the one real opening
+
+    def found_pull(self, login, labels=()):
+        branch = f"oompah/rollout-{self.TAG}"
+        self.control.branches.add(branch)
+        self.control.pulls.append({"number": 12, "head": {"ref": branch}, "user": {"login": login},
+                                   "labels": [{"name": lbl} for lbl in labels],
+                                   "body": f"Request: {REPO}#20"})
+
+    def assert_no_merge(self, gh):
+        every = [e[1] for e in self.control.events if len(e) > 1] + [e[1] for e in gh.events if len(e) > 1]
+        self.assertFalse([p for p in every if "/merge" in str(p)])
+
+    def test_rollout_pr_stopped_before_label_gets_owner_next_tick(self):
+        # Open stopped after POST /pulls: the PR exists, no label, no marker yet.
+        self.found_pull(ControlGH.LOGIN)
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        self.assertEqual(self.control.writes(), [("labels", 12, ("owner",))])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assertEqual(len(d.all_markers(gh.comments_by[20], "release-rollout")), 1)
+        self.tick_once(tick)  # the marker is there now: only closes again
+        self.assertEqual(self.control.writes(), [("labels", 12, ("owner",))])
+        self.assertEqual(len(gh.has("comment", 20)), 1)
+        self.assert_no_merge(gh)
+        self.assertEqual(notes, [])
+
+    def test_rollout_pr_with_owner_or_by_another_author_gets_no_label(self):
+        for name, (login, labels) in {"other author": ("someone-else", ()),
+                                      "already labelled": (ControlGH.LOGIN, ("owner",))}.items():
+            with self.subTest(name):
+                self.control = ControlGH(self.control.routing.decode())
+                self.found_pull(login, labels)
+                gh, tick, notes = self.make()
+                self.tick_once(tick)
+                self.assertEqual(self.control.writes(), [])
+                self.assertEqual(len(gh.has("comment", 20)), 1)
+                self.assert_no_merge(gh)
+
+    def test_marker_path_labels_only_the_dispatchers_pr(self):
+        marker = d.make_marker({"kind": "release-rollout", "tag": self.TAG, "pr": 12})
+        cases = {"own, unlabelled": (ControlGH.LOGIN, [("labels", 12, ("owner",))]),
+                 "other author": ("someone-else", []),
+                 "PR gone": (None, [])}
+        for name, (login, want) in cases.items():
+            with self.subTest(name):
+                self.control = ControlGH(self.control.routing.decode())
+                if login:
+                    self.found_pull(login)
+                gh, tick, notes = self.make()
+                gh.comments_by[20].append({"body": marker, "_trusted": True})
+                self.tick_once(tick)
+                self.assertEqual(self.control.writes(), want)
+                self.assertEqual(gh.has("comment", 20), [])
+                self.assertIn(("PATCH", "/issues/20", {"state": "closed", "state_reason": "completed"}),
+                              gh.bodies)
+                self.assertNotIn(("asset", 31), gh.events)
+                self.assert_no_merge(gh)
 
     def test_rollout_refused_when_new_routing_fails_check(self):
         bad = json.loads(self.control.routing)

@@ -293,11 +293,11 @@ class RolloutRouting(unittest.TestCase):
                                          "note": "Grüße, café ✓"}},
             "defaults": {"harness": "local"},
         }
-        text = json.dumps(cfg, indent=2)
+        text = json.dumps(cfg, indent=2, ensure_ascii=False)
 
         out = d.rollout_routing(text, "v0.2.0", "b" * 64)
 
-        self.assertTrue(out.endswith("\n"))
+        self.assertEqual(out, text.replace('"v0.1.0"', '"v0.2.0"').replace("a" * 64, "b" * 64))
         got = json.loads(out)
         self.assertEqual(got["oompah"]["version"], "v0.2.0")
         self.assertEqual(got["oompah"]["sha256"], "b" * 64)
@@ -319,6 +319,67 @@ class RolloutRouting(unittest.TestCase):
         not_object = json.dumps({"oompah": "v0.1.0", "projects": {}}, indent=2)
         with self.assertRaises(ValueError):
             d.rollout_routing(not_object, "v0.2.0", "b" * 64)
+
+    OLD_SHA = "a" * 64
+    NEW_SHA = "b" * 64
+
+    def test_compact_one_line_oompah_keeps_every_other_byte(self):
+        head = '{\n  "harnesses": {"local": {}, "kiro": {}},\n  "oompah": {"version": '
+        mid = ', "sha256": '
+        tail = (', "crews": {"kiro": {"version": "v0.0.9", "sha256": "' + "c" * 64 + '"}}},\n'
+                '  "projects": {"example/app": {"labels": {"dev": "agent:dev"}}}\n}\n')
+        text = head + '"v0.1.0"' + mid + f'"{self.OLD_SHA}"' + tail
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + '"v0.2.0"' + mid + f'"{self.NEW_SHA}"' + tail)
+
+    def test_multi_line_oompah_keeps_every_other_byte(self):
+        head = '{\r\n\t"oompah" :\r\n\t{\r\n\t\t"sha256"  :  '
+        mid = ' ,\r\n\t\t"repo": "example/oompah",\r\n\t\t"version":'
+        tail = '\r\n\t},\r\n\t"harnesses": {"local": {}},\r\n\t"projects": {}\r\n}'
+        text = head + f'"{self.OLD_SHA}"' + mid + '"v0.1.0"' + tail
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + f'"{self.NEW_SHA}"' + mid + '"v0.2.0"' + tail)
+
+    def test_version_and_sha256_elsewhere_stay_unchanged(self):
+        project = '{"version": "v0.1.0", "sha256": "' + self.OLD_SHA + '", "harness": "local"}'
+        head = ('{"projects": {"example/app": ' + project + '}, "note": {"oompah": '
+                '{"version": "v0.1.0", "sha256": "' + self.OLD_SHA + '"}}, "oompah": {"version": ')
+        text = head + '"v0.1.0", "sha256": "' + self.OLD_SHA + '"}, "harnesses": {"local": {}}}'
+
+        out = d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+
+        self.assertEqual(out, head + '"v0.2.0", "sha256": "' + self.NEW_SHA + '"}, "harnesses": {"local": {}}}')
+        got = json.loads(out)
+        self.assertEqual(got["projects"]["example/app"]["version"], "v0.1.0")
+        self.assertEqual(got["note"]["oompah"]["sha256"], self.OLD_SHA)
+
+    def test_unsafe_input_raises_with_the_reason(self):
+        sha = f'"{self.OLD_SHA}"'
+        cases = {
+            "no oompah": ('{"projects": {"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}}}',
+                          "no single top-level oompah object"),
+            "two oompah": ('{"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}, '
+                           '"oompah": {"version": "v0.1.0", "sha256": ' + sha + '}}',
+                           "no single top-level oompah object"),
+            "version missing": ('{"oompah": {"sha256": ' + sha + '}}',
+                                "oompah.version must appear exactly once, found 0"),
+            "version twice": ('{"oompah": {"version": "v0.1.0", "version": "v0.1.1", "sha256": ' + sha + '}}',
+                              "oompah.version must appear exactly once, found 2"),
+            "sha256 not a string": ('{"oompah": {"version": "v0.1.0", "sha256": 5}}',
+                                    "oompah.sha256 is not a string"),
+            "version null": ('{"oompah": {"version": null, "sha256": ' + sha + '}}',
+                             "oompah.version is not a string"),
+            "not JSON": ('{"oompah": {"version": "v0.1.0",}}', "not valid JSON"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as caught:
+                    d.rollout_routing(text, "v0.2.0", self.NEW_SHA)
+                self.assertIn(reason, str(caught.exception))
 
 
 REPO = "devclef/relapp"
@@ -1956,6 +2017,39 @@ class Rollout(unittest.TestCase):
         self.tick_once(tick)
         self.assert_refused(gh, notes, "The new routing.json does not pass check: "
                                        "oompah.crews names unknown harness ghost. No rollout PR.")
+
+    def test_rollout_refused_when_compact_routing_fails_check(self):
+        sha = "0" * 64
+        self.control.routing = ('{"harnesses": {"local": {}},\n"oompah": {"version": "v0.2.0", '
+                                f'"sha256": "{sha}"}},\n"projects": {{"devclef/app": '
+                                '{"harness": "ghost"}}}\n').encode()
+        gh, tick, notes = self.make()
+        self.tick_once(tick)
+        self.assert_refused(gh, notes, "The new routing.json does not pass check: ")
+        self.assertNotIn("cannot be updated safely", gh.has("comment", 20)[0][2])
+
+    def test_rollout_refused_when_values_cannot_be_replaced_safely(self):
+        sha = '"' + "0" * 64 + '"'
+        rest = '"harnesses": {"local": {}}, "projects": {}'
+        cases = {
+            "oompah missing": ("{" + rest + "}", "no single top-level oompah object"),
+            "version twice": ('{"oompah": {"version": "v0.2.0", "version": "v0.2.1", "sha256": '
+                              + sha + "}, " + rest + "}",
+                              "oompah.version must appear exactly once, found 2"),
+            "sha256 not a string": ('{"oompah": {"version": "v0.2.0", "sha256": 7}, ' + rest + "}",
+                                    "oompah.sha256 is not a string"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                self.control = ControlGH(text)
+                gh, tick, notes = self.make()
+                self.tick_once(tick)
+                self.assert_refused(gh, notes, f"routing.json cannot be updated safely: {reason}. "
+                                               "No rollout PR.")
+                self.assertEqual([e[:2] for e in self.control.events if e[0] not in ("ref",)],
+                                 [("GET", self.control.r("/pulls?state=all&head=devclef:"
+                                                         f"oompah/rollout-{self.TAG}")),
+                                  ("GET", self.control.r("/contents/routing.json?ref=main"))])
 
 
 class MergeGuard(unittest.TestCase):

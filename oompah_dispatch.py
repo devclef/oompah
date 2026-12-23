@@ -575,7 +575,9 @@ def mode_applies(mode: str, labels: set[str]) -> bool:
 
 RELEASE_BUMPS = ("patch", "minor", "major")      # release:<bump> labels
 RELEASE_WORKFLOW = "Release"
-RELEASE_KEYS = ("allowed", "version_file", "version_pattern", "tag_format", "auto_after_merge", "rollout")
+RELEASE_KEYS = ("allowed", "version_file", "version_pattern", "tag_format",
+                "auto_after_merge", "rollout", "lock_file", "lock_package",
+                "release_notes")
 RELEASE_DEFAULTS = {
     "allowed": False,
     "version_file": "oompah_dispatch.py",
@@ -583,7 +585,11 @@ RELEASE_DEFAULTS = {
     "tag_format": "v{version}",
     "auto_after_merge": False,
     "rollout": False,
+    "lock_file": None,
+    "lock_package": None,
+    "release_notes": False,
 }
+_LOCK_PACKAGE_RE = re.compile(r"[A-Za-z0-9_-]+")
 ROLLOUT_FILE = "oompah_dispatch.py"
 DEFAULT_RELEASE_REPO = "devclef/oompah"
 
@@ -5623,9 +5629,14 @@ def release_line(cfg: dict, repo: str) -> str:
     release = release_config(cfg, repo)
     if release is None:
         return "release: off"
+    extra = ""
+    if release["lock_file"] is not None:
+        extra += f", lock file {release['lock_file']} ({release['lock_package']})"
+    if release["release_notes"] is True:
+        extra += ", release notes: yes"
     return (f"release: on (version in {release['version_file']}, tag {release['tag_format']}, "
             f"tag after merge: {'yes' if release['auto_after_merge'] is True else 'no'}, "
-            f"rollout: {'yes' if release['rollout'] is True else 'no'})")
+            f"rollout: {'yes' if release['rollout'] is True else 'no'}{extra})")
 
 
 def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
@@ -5635,7 +5646,7 @@ def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
     for key in release:
         if key not in RELEASE_KEYS:
             raise ValueError(f"{where}.{key} is not a release key")
-    for key in ("allowed", "auto_after_merge", "rollout"):
+    for key in ("allowed", "auto_after_merge", "rollout", "release_notes"):
         if key in release and not isinstance(release[key], bool):
             raise ValueError(f"{where}.{key} must be true or false")
     if "version_file" in release:
@@ -5655,6 +5666,21 @@ def _check_release(where: str, release: Any, repo: str, cfg: dict) -> None:
         if (not isinstance(v, str) or v.count("{version}") != 1
                 or not re.fullmatch(r"[A-Za-z0-9._/-]*", v.replace("{version}", ""))):
             raise ValueError(f"{where}.tag_format must contain {{version}} once")
+    if "lock_file" in release:
+        v = release["lock_file"]
+        if not isinstance(v, str) or not v or v.startswith("/") or ".." in PurePosixPath(v).parts:
+            raise ValueError(f"{where}.lock_file must be a path inside the repository")
+        if v == release.get("version_file", RELEASE_DEFAULTS["version_file"]):
+            raise ValueError(f"{where}.lock_file must not be the version_file")
+    if "lock_package" in release:
+        v = release["lock_package"]
+        if not isinstance(v, str) or not _LOCK_PACKAGE_RE.fullmatch(v):
+            raise ValueError(f"{where}.lock_package must be a package name "
+                             "(letters, digits, _ and -)")
+    if "lock_file" in release and "lock_package" not in release:
+        raise ValueError(f"{where}.lock_package is needed with lock_file")
+    if "lock_package" in release and "lock_file" not in release:
+        raise ValueError(f"{where}.lock_file is needed with lock_package")
     if release.get("rollout") is True:
         if release.get("tag_format", RELEASE_DEFAULTS["tag_format"]) != "v{version}":
             raise ValueError(f"{where}.rollout needs tag_format v{{version}}")

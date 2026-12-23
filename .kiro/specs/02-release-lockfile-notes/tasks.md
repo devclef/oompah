@@ -55,7 +55,7 @@
     - New tests: class `LockFile` in `tests/test_release.py`.
   - _Requirements: R2.4_
 
-- [ ] 3. Check and commit the lock file in the bump PR
+- [x] 3. Check and commit the lock file in the bump PR
   - Agent: `dev` · Depends on: 1, 2
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 The bump PR also updates the lock file" ("`_release_one`", "`_open_bump_pr`", "The PR body"); "R1 New release keys, off by default" > "Off means off (R1.5)"; "Tests" (the tick, `LockGH`)

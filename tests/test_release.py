@@ -948,6 +948,43 @@ class ReleaseNotes(unittest.TestCase):
         self.assertEqual(d.draft_notes([{"number": 5, "title": "Add x"}], "v1.4.2", False),
                          "No previous tag v1.4.2 was found, so no pull requests are listed.")
 
+    def notes_body(self, inner):
+        start, end = d.release_notes_markers()
+        return f"Bump.\n{start}{inner}{end}\nafter"
+
+    def test_notes_text_finds_and_strips(self):
+        self.set_marker("oompah")
+        self.assertEqual(d.release_notes_text(self.notes_body("\n  - Add x (#5)\n- Fix y (#6)\n\n")),
+                         "- Add x (#5)\n- Fix y (#6)")
+
+    def test_notes_text_ignores_end_before_start(self):
+        self.set_marker("oompah")
+        start, end = d.release_notes_markers()
+        body = f"{end}\nearly\n{start}\n- Add x (#5)\n{end}\n{start}\nsecond\n{end}"
+        self.assertEqual(d.release_notes_text(body), "- Add x (#5)")
+
+    def test_notes_text_none_without_start_or_end(self):
+        self.set_marker("oompah")
+        start, end = d.release_notes_markers()
+        self.assertIsNone(d.release_notes_text("no markers here"))
+        self.assertIsNone(d.release_notes_text(f"text\n{end}"))
+        self.assertIsNone(d.release_notes_text(f"{start}\n- Add x (#5)\n"))
+        self.assertIsNone(d.release_notes_text(f"{end}\n{start}\n- Add x (#5)\n"))
+
+    def test_notes_text_none_when_empty(self):
+        self.set_marker("oompah")
+        for inner in ("", "   ", "\n\t\n"):
+            with self.subTest(inner=inner):
+                self.assertIsNone(d.release_notes_text(self.notes_body(inner)))
+
+    def test_notes_text_follows_marker(self):
+        self.set_marker("fakecrew")
+        body = self.notes_body("\n- Add x (#5)\n")
+        self.assertIn("<!-- fakecrew-release-notes -->", body)
+        self.assertEqual(d.release_notes_text(body), "- Add x (#5)")
+        self.assertIsNone(d.release_notes_text(
+            "<!-- oompah-release-notes -->\n- Add x (#5)\n<!-- /oompah-release-notes -->"))
+
 
 class WatchBumpPR(unittest.TestCase):
     """_watch_bump_pr announces a green or failed bump PR once per head commit."""

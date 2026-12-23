@@ -2401,6 +2401,20 @@ def release_notes_markers() -> tuple[str, str]:
     return f"<!-- {MARKER}-release-notes -->", f"<!-- /{MARKER}-release-notes -->"
 
 
+def release_notes_text(body: str) -> str | None:
+    """The stripped text between the first start notes marker and the first end
+    marker after it, or None when either is missing or the text is empty."""
+    start, end = release_notes_markers()
+    i = body.find(start)
+    if i < 0:
+        return None
+    i += len(start)
+    j = body.find(end, i)
+    if j < 0:
+        return None
+    return body[i:j].strip() or None
+
+
 _CLOSING_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
 
 

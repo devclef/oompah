@@ -183,6 +183,9 @@ in `defaults.dependabot`. `check_routing` refuses a `dependabot` object under an
 | `authors` | non-empty list of logins | `["dependabot[bot]"]` | Bot accounts whose PRs count as Dependabot PRs. |
 | `major` | `true`, `false` | `false` | Also merge and fix major-version bumps. |
 | `workflows` | `true`, `false` | `false` | Also merge plain action bumps in `.github/workflows/` (see below). |
+| `alerts` | `"off"`, `"on"` | `"off"` | Open tickets for open Dependabot alerts that have no pull request. |
+| `alerts_min_severity` | `"low"`, `"medium"`, `"high"`, `"critical"` | `"medium"` | Lowest alert severity that gets a ticket. |
+| `alerts_grace_hours` | whole number, `0` or more | `24` | Hours an alert waits for Dependabot's own PR before it gets a ticket. |
 
 `merge` and `fix` are read separately: `merge: "on"` with `fix: "off"` merges
 green PRs and leaves red ones alone. A PR counts as a Dependabot PR only when
@@ -215,14 +218,19 @@ Example, matching `routing.example.json`:
     "dependabot": {
       "merge": "opt-in",
       "fix": "opt-in",
-      "major": false
+      "major": false,
+      "workflows": false,
+      "alerts": "on",
+      "alerts_min_severity": "high",
+      "alerts_grace_hours": 24
     }
   }
 }
 ```
 
 `explain` prints the merged settings for the repo, for example
-`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no, workflows no`, or
+`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no, workflows no, alerts on (min high, grace 24h)`
+(`alerts off` when `alerts` is `"off"`), or
 `dependabot: off` when no layer has a `dependabot` object.
 
 ### Action bumps in workflow files

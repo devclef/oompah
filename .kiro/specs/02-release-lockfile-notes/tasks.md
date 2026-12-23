@@ -44,7 +44,7 @@
     - New tests in `ReleaseRouting`: `test_new_keys_default_off`, `test_check_refuses_bad_lock_file`, `test_check_refuses_bad_lock_package`, `test_check_refuses_lock_key_alone`, `test_check_refuses_non_bool_release_notes`, `test_check_accepts_lock_and_notes`, `test_release_line_with_lock_and_notes`.
   - _Requirements: R1.1, R1.2, R1.3, R1.4, R1.6, R1.7_
 
-- [ ] 2. Add the pure lock file helpers
+- [x] 2. Add the pure lock file helpers
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_release.py`
   - Design: "R2 The bump PR also updates the lock file" > "Pure functions"; "Tests" (`LockFile`)

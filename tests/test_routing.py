@@ -1361,5 +1361,67 @@ class ReleaseRouting(unittest.TestCase):
         self.assertGreater(lines.index(want), limits)
 
 
+class DependabotAlertsRouting(unittest.TestCase):
+    """The alerts keys of a `dependabot` object: defaults, checks and explain."""
+
+    def cfg(self, bot):
+        return {"harnesses": {"local": {}}, "defaults": {"harness": "local"},
+                "projects": {REPO: {"dependabot": bot}}}
+
+    def test_defaults(self):
+        out = d.dependabot_settings(self.cfg({}), REPO)
+        self.assertEqual((out["alerts"], out["alerts_min_severity"], out["alerts_grace_hours"]),
+                         ("off", "medium", 24))
+
+    def test_project_overrides_defaults(self):
+        cfg = self.cfg({"alerts_grace_hours": 0})
+        cfg["defaults"]["dependabot"] = {"alerts": "on", "alerts_min_severity": "low", "alerts_grace_hours": 6}
+        out = d.dependabot_settings(cfg, REPO)
+        self.assertEqual((out["alerts"], out["alerts_min_severity"], out["alerts_grace_hours"]), ("on", "low", 0))
+
+    def test_valid_values_pass(self):
+        good = [{"alerts": "off"}, {"alerts": "on"}, {"alerts_grace_hours": 0}, {"alerts_grace_hours": 168}]
+        good += [{"alerts_min_severity": s} for s in ("low", "medium", "high", "critical")]
+        for bot in good:
+            with self.subTest(bot=bot):
+                cfg = self.cfg(bot)
+                self.assertIs(d.check_routing(cfg), cfg)
+
+    def test_invalid_values_raise(self):
+        where = f"projects.{REPO}.dependabot"
+        bad = [({"alerts": "opt-in"}, "alerts must be off or on"),
+               ({"alerts": True}, "alerts must be off or on"),
+               ({"alerts": None}, "alerts must be off or on"),
+               ({"alerts_min_severity": "moderate"}, "alerts_min_severity must be low, medium, high or critical"),
+               ({"alerts_min_severity": "HIGH"}, "alerts_min_severity must be low, medium, high or critical"),
+               ({"alerts_min_severity": 2}, "alerts_min_severity must be low, medium, high or critical")]
+        bad += [({"alerts_grace_hours": v}, "alerts_grace_hours must be a whole number of hours, 0 or more")
+                for v in (-1, 1.5, "24", True, False, None)]
+        for bot, msg in bad:
+            with self.subTest(bot=bot), self.assertRaises(ValueError) as caught:
+                d.check_routing(self.cfg(bot))
+            self.assertEqual(str(caught.exception), f"{where}.{msg}")
+
+    def explain_line(self, bot):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            path.write_text(json.dumps(self.cfg(bot)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(d._explain([str(path), REPO, "dev"]), 0)
+        return next(line for line in out.getvalue().splitlines() if line.startswith("dependabot: "))
+
+    def test_explain_alerts_off(self):
+        self.assertTrue(self.explain_line({"merge": "on"}).endswith(", alerts off"))
+        self.assertTrue(self.explain_line({"alerts": "off", "alerts_grace_hours": 3}).endswith(", alerts off"))
+
+    def test_explain_alerts_on(self):
+        self.assertTrue(self.explain_line({"alerts": "on"}).endswith(", alerts on (min medium, grace 24h)"))
+        line = self.explain_line({"alerts": "on", "alerts_min_severity": "critical", "alerts_grace_hours": 0})
+        self.assertTrue(line.endswith(", alerts on (min critical, grace 0h)"))
+
+
 if __name__ == "__main__":
     unittest.main()

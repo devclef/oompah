@@ -27,14 +27,17 @@ pp = importlib.util.module_from_spec(_policy_spec)
 _policy_spec.loader.exec_module(pp)
 
 REPO = "example-org/example-repo"
+ALERTS_DEFAULT = {"alerts": "off", "alerts_min_severity": "medium", "alerts_grace_hours": 24}
 
 
 class Settings(unittest.TestCase):
     def test_constants_match_design(self):
         self.assertEqual(d.DEPENDABOT_MODES, ("off", "opt-in", "on"))
-        self.assertEqual(d.DEPENDABOT_KEYS, ("merge", "fix", "authors", "major", "workflows"))
+        self.assertEqual(d.DEPENDABOT_KEYS, ("merge", "fix", "authors", "major", "workflows",
+                                            "alerts", "alerts_min_severity", "alerts_grace_hours"))
         self.assertEqual(d.DEPENDABOT_DEFAULT,
-                         {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
+                         {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False,
+                          **ALERTS_DEFAULT})
 
     def test_none_cfg(self):
         self.assertIsNone(d.dependabot_settings(None, REPO))
@@ -47,12 +50,14 @@ class Settings(unittest.TestCase):
     def test_defaults_only(self):
         cfg = {"defaults": {"dependabot": {"merge": "on"}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "on", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
+                         {"merge": "on", "fix": "off", "authors": ["dependabot[bot]"], "major": False, "workflows": False,
+                          **ALERTS_DEFAULT})
 
     def test_project_only(self):
         cfg = {"projects": {REPO: {"dependabot": {"fix": "opt-in", "major": True}}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "off", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": True, "workflows": False})
+                         {"merge": "off", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": True, "workflows": False,
+                          **ALERTS_DEFAULT})
 
     def test_other_project_is_not_read(self):
         cfg = {"projects": {"example-org/other": {"dependabot": {"merge": "on"}}}}
@@ -62,7 +67,8 @@ class Settings(unittest.TestCase):
         cfg = {"defaults": {"dependabot": {"merge": "on", "fix": "on", "authors": ["bot-a[bot]"]}},
                "projects": {REPO: {"dependabot": {"merge": "opt-in", "authors": ["bot-b[bot]"]}}}}
         self.assertEqual(d.dependabot_settings(cfg, REPO),
-                         {"merge": "opt-in", "fix": "on", "authors": ["bot-b[bot]"], "major": False, "workflows": False})
+                         {"merge": "opt-in", "fix": "on", "authors": ["bot-b[bot]"], "major": False, "workflows": False,
+                          **ALERTS_DEFAULT})
 
     def test_workflows_defaults_to_false(self):
         for cfg in ({"defaults": {"dependabot": {}}}, {"projects": {REPO: {"dependabot": {"merge": "on"}}}}):
@@ -202,7 +208,8 @@ class CheckRouting(unittest.TestCase):
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertIs(d.check_routing(cfg), cfg)
         self.assertEqual(d.dependabot_settings(cfg, "your-org/your-repo"),
-                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False, "workflows": False})
+                         {"merge": "opt-in", "fix": "opt-in", "authors": ["dependabot[bot]"], "major": False, "workflows": False,
+                          "alerts": "on", "alerts_min_severity": "high", "alerts_grace_hours": 24})
 
 
 class Explain(unittest.TestCase):
@@ -231,26 +238,26 @@ class Explain(unittest.TestCase):
 
     def test_defaults_object_prints_every_setting(self):
         bot = {"merge": "opt-in", "fix": "on", "authors": ["a-bot", "b-bot"], "major": True}
-        self.assertIn("dependabot: merge opt-in, fix on, authors a-bot, b-bot, major yes, workflows no",
+        self.assertIn("dependabot: merge opt-in, fix on, authors a-bot, b-bot, major yes, workflows no, alerts off",
                       self.lines(self.routing(defaults={"dependabot": bot})))
 
     def test_major_false_or_missing_prints_no_and_default_authors(self):
         for bot in ({"merge": "on", "major": False}, {"merge": "on"}):
             with self.subTest(bot=bot):
-                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no, workflows no",
+                self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no, workflows no, alerts off",
                               self.lines(self.routing(defaults={"dependabot": bot})))
 
     def test_project_layer_overrides_defaults(self):
         routing = self.routing(defaults={"dependabot": {"merge": "on", "fix": "on", "major": True}},
                                project={"dependabot": {"merge": "off", "authors": ["c-bot"]}})
-        self.assertIn("dependabot: merge off, fix on, authors c-bot, major yes, workflows no", self.lines(routing))
+        self.assertIn("dependabot: merge off, fix on, authors c-bot, major yes, workflows no, alerts off", self.lines(routing))
 
     def test_workflows_prints_yes_or_no(self):
         for value, word in ((True, "yes"), (False, "no")):
             with self.subTest(value=value):
                 routing = self.routing(project={"dependabot": {"merge": "on", "workflows": value}})
                 self.assertIn("dependabot: merge on, fix off, authors dependabot[bot], major no, "
-                              f"workflows {word}", self.lines(routing))
+                              f"workflows {word}, alerts off", self.lines(routing))
 
     def test_dependabot_line_comes_after_if_down(self):
         lines = self.lines(self.routing(defaults={"dependabot": {"fix": "opt-in"}}))

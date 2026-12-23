@@ -2514,12 +2514,17 @@ APPROVALS = {  # the approval:<mode> label
     "human": {"merge": "human"},
 }
 # dependabot   {"merge": mode, "fix": mode, "authors": [login, ...], "major": bool,
-#               "workflows": bool}
+#               "workflows": bool, "alerts": "off"|"on", "alerts_min_severity": severity,
+#               "alerts_grace_hours": int >= 0}
 #              under defaults or projects.<repo>; never under roles.
 DEPENDABOT_MODES = ("off", "opt-in", "on")
-DEPENDABOT_KEYS = ("merge", "fix", "authors", "major", "workflows")
+ALERT_MODES = ("off", "on")
+ALERT_SEVERITIES = ("low", "medium", "high", "critical")  # lowest first
+DEPENDABOT_KEYS = ("merge", "fix", "authors", "major", "workflows",
+                   "alerts", "alerts_min_severity", "alerts_grace_hours")
 DEPENDABOT_DEFAULT: dict[str, Any] = {"merge": "off", "fix": "off", "authors": ["dependabot[bot]"], "major": False,
-                                      "workflows": False}
+                                      "workflows": False, "alerts": "off", "alerts_min_severity": "medium",
+                                      "alerts_grace_hours": 24}
 
 
 def _policy_layer(layer: Any) -> dict:
@@ -6019,6 +6024,12 @@ def check_dependabot(where: str, value: Any) -> None:
             raise ValueError(f"{where}.dependabot.authors must be a list of logins")
         if key in ("major", "workflows") and not isinstance(item, bool):
             raise ValueError(f"{where}.dependabot.{key} must be true or false")
+        if key == "alerts" and (not isinstance(item, str) or item not in ALERT_MODES):
+            raise ValueError(f"{where}.dependabot.alerts must be off or on")
+        if key == "alerts_min_severity" and (not isinstance(item, str) or item not in ALERT_SEVERITIES):
+            raise ValueError(f"{where}.dependabot.alerts_min_severity must be low, medium, high or critical")
+        if key == "alerts_grace_hours" and (isinstance(item, bool) or not isinstance(item, int) or item < 0):
+            raise ValueError(f"{where}.dependabot.alerts_grace_hours must be a whole number of hours, 0 or more")
 
 
 def check_routing(cfg: Any) -> dict:
@@ -6095,6 +6106,13 @@ def release_config(cfg: dict | None, repo: str) -> dict | None:
     if not isinstance(block, dict) or block.get("allowed") is not True:
         return None
     return {**RELEASE_DEFAULTS, **block}
+
+
+def alerts_text(bot: dict) -> str:
+    """The alerts part of the `dependabot:` line `explain` prints."""
+    if bot.get("alerts") != "on":
+        return "alerts off"
+    return f"alerts on (min {bot['alerts_min_severity']}, grace {bot['alerts_grace_hours']}h)"
 
 
 def release_line(cfg: dict, repo: str) -> str:
@@ -6420,7 +6438,8 @@ def _explain(argv: list[str]) -> int:
     print("dependabot: " + (
         f"merge {bot['merge']}, fix {bot['fix']}, authors {', '.join(bot['authors'])}, "
         f"major {'yes' if bot['major'] is True else 'no'}, "
-        f"workflows {'yes' if bot['workflows'] is True else 'no'}" if bot is not None else "off"))
+        f"workflows {'yes' if bot['workflows'] is True else 'no'}, {alerts_text(bot)}"
+        if bot is not None else "off"))
     print("limits:  " + "; ".join(
         f"{name}: max_runs {harness.get('max_runs', 1)}, "
         f"max_runs_per_project {harness.get('max_runs_per_project', 1)}"

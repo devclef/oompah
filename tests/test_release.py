@@ -977,6 +977,21 @@ class BumpPRBody(unittest.TestCase):
                          "merge; the tag gets this text.\n\n"
                          "<!-- oompah-release-notes -->\n- Add x (#3)\n<!-- /oompah-release-notes -->")
 
+    def test_lock_and_notes_order(self):
+        self.addCleanup(setattr, d, "MARKER", d.MARKER)
+        d.MARKER = "oompah"
+        body = d.bump_pr_body("oompah_dispatch.py", "1.4.3", 20,
+                              lock=("Cargo.lock", "oxidize"), notes="- a", tag="v1.4.3")
+        head = ("Bumps the version in oompah_dispatch.py to 1.4.3.\n"
+                "Updates the version of oxidize in Cargo.lock to 1.4.3.\n\nPart of #20")
+        self.assertTrue(body.startswith(head), body)
+        start, end = d.release_notes_markers()
+        part_of = body.index("Part of #20")
+        self.assertGreater(body.index(start), part_of)
+        self.assertGreater(body.index(end), body.index(start))
+        self.assertEqual(d.bump_pr_body("oompah_dispatch.py", "1.4.3", 20),
+                         "Bumps the version in oompah_dispatch.py to 1.4.3.\n\nPart of #20")
+
 
 class ReleaseNotes(unittest.TestCase):
     def set_marker(self, value):

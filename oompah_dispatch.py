@@ -125,7 +125,10 @@ TRANSIENT_RUN_ERRORS = ("Failed to decompose spec into tasks",)
 UNAVAILABLE_RE = re.compile(
     r"usage limit|rate limit (?:reached|exceeded|hit)|rate[- ]limited|quota (?:exceeded|exhausted)"
     r"|out of credits|insufficient credits?|credit balance is too low|no credits (?:left|remaining)"
-    r"|too many requests", re.I)
+    r"|too many requests"
+    # Claude's Task Runner error: "... 'errorKind': 'rate_limit', 'rateLimit': {...}".
+    # Anchored on the key so a file or test named rate_limit does not match.
+    r"""|['"]errorKind['"]\s*:\s*['"]rate_limit['"]""", re.I)
 # A ticket is queued again this many times for an unavailable harness before the
 # failure is treated as the ticket's own.
 MAX_UNAVAILABLE_REQUEUES = 3

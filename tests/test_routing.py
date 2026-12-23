@@ -244,6 +244,25 @@ class Health(unittest.TestCase):
                                "result": "test rate limit exceeded ... FAILED"}]}))
         self.assertFalse(d.harness_unavailable(None))
 
+    def test_claude_rate_limit_error_kind(self):
+        bare = "Claude Code returned an error result: {'errorKind': 'rate_limit'}"
+        self.assertTrue(d.harness_unavailable({"error": bare}))
+        self.assertTrue(d.harness_unavailable({"error": '{"errorKind" : "rate_limit"}'}))
+        full = ("Claude Code returned an error result: {'errorKind':'rate_limit', "
+                "'rateLimit': {'status': 'rejected'}}")
+        self.assertTrue(d.harness_unavailable(
+            {"task_details": [{"status": "failed", "error": full}]}))
+
+    def test_rate_limit_mentions_are_not_the_harness(self):
+        for text in ("tests/test_rate_limit.py failed", "error in rate_limit.py", "test_rate_limit failed"):
+            self.assertFalse(d.harness_unavailable({"error": text}), text)
+            self.assertFalse(d.harness_unavailable(
+                {"task_details": [{"status": "failed", "error": text}]}), text)
+        # Claude's text in a step's result is the agent's output, not the run error.
+        self.assertFalse(d.harness_unavailable(
+            {"task_details": [{"status": "failed", "error": "check failed",
+                               "result": "{'errorKind': 'rate_limit', 'rateLimit': {'status': 'rejected'}}"}]}))
+
 
 class Claim(Base):
     def gh(self, *labels):

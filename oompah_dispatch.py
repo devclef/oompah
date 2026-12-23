@@ -2415,6 +2415,23 @@ def release_notes_text(body: str) -> str | None:
     return body[i:j].strip() or None
 
 
+def fenced(text: str) -> str:
+    """`text` in a code fence of backticks one longer than its longest backtick
+    run, and at least three, so nothing in `text` can close the fence."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def manual_tag_comment(tag: str, sha: str, notes: str) -> str:
+    """The manual-mode tag notice with release notes, without its marker: a
+    `git tag -a` command, then the notes fenced and defanged."""
+    return (f"Bump PR merged as {sha[:7]}. Tag it with these release notes: save the "
+            f"text below as `release-notes.md`, then run "
+            f"`git tag -a {tag} {sha} -F release-notes.md && git push origin {tag}`.\n\n"
+            f"{fenced(defang_comments(notes))}\n\n")
+
+
 _CLOSING_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
 
 
@@ -5073,7 +5090,10 @@ class Tick:
         """Tag the merged bump commit (design R4). A tag already on merge_sha gets
         one `release-tag` marker; a tag on another commit blocks once and is never
         moved. Without auto_after_merge, one `release-push` comment per merge
-        commit tells a human how to tag it. With it, the tag is made only when
+        commit tells a human how to tag it; with release_notes on, that comment
+        gives a `git tag -a ... -F release-notes.md` command and the bump PR's
+        notes in a fence, and missing notes block once with no comment. With
+        auto_after_merge, the tag is made only when
         main contains merge_sha, CI_CHECK is green on it, its version file holds
         the planned version and, when lock_file is set, the lock file has exactly
         one block for lock_package at that version (design R3); otherwise it
@@ -5102,9 +5122,16 @@ class Tick:
         if rel.get("auto_after_merge") is not True:
             if marker_comments(self.gh.comments(n), "release-push", merge_sha):
                 return
-            self.gh.comment(n, f"Bump PR merged as {sha7}. Tag it to release: "
-                               f"`git tag {tag} {merge_sha} && git push origin {tag}`.\n\n"
-                               + make_marker({"kind": "release-push", "sha": merge_sha}))
+            if rel.get("release_notes") is True:
+                notes = self._notes_or_block(issue, marker)
+                if notes is None:
+                    return
+                self.gh.comment(n, manual_tag_comment(tag, merge_sha, notes)
+                                   + make_marker({"kind": "release-push", "sha": merge_sha}))
+            else:
+                self.gh.comment(n, f"Bump PR merged as {sha7}. Tag it to release: "
+                                   f"`git tag {tag} {merge_sha} && git push origin {tag}`.\n\n"
+                                   + make_marker({"kind": "release-push", "sha": merge_sha}))
             self.say(f"#{n}: bump PR merged as {sha7}; waiting for a human to tag {tag}")
             return
         cmp = self.gh.call("GET", self.gh.r(f"/compare/{merge_sha}...main"))

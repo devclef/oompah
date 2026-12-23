@@ -2393,9 +2393,43 @@ def replace_lock_version(text: str, package: str, current: str,
     return text[:s] + new + text[e:], None
 
 
+NOTES_PAGES = 5  # at most 5 pages of 100 for each read in Tick._merged_since
+
+
+def release_notes_markers() -> tuple[str, str]:
+    """The start and end notes markers for the active project's MARKER."""
+    return f"<!-- {MARKER}-release-notes -->", f"<!-- /{MARKER}-release-notes -->"
+
+
+_CLOSING_RE = re.compile(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
+
+
+def defang_comments(text: str) -> str:
+    """`text` with each "<!--" replaced by "<! --" and then each "-->" by "-- >"."""
+    return text.replace("<!--", "<! --").replace("-->", "-- >")
+
+
+def notes_title(title: str) -> str:
+    """A PR title made safe for the notes: whitespace runs become one space,
+    defang_comments is applied, and each closing keyword is put in backticks."""
+    return _CLOSING_RE.sub(r"`\1`", defang_comments(" ".join(title.split())))
+
+
+def draft_notes(pulls: list[dict], previous_tag: str, found: bool) -> str:
+    """The draft notes: one `- <notes_title(title)> (#<number>)` line per pull
+    request, in the order given. With found False, the single line
+    `No previous tag <previous_tag> was found, so no pull requests are listed.`
+    With found True and no pull requests, `No pull requests were merged since <previous_tag>.`"""
+    if not found:
+        return f"No previous tag {previous_tag} was found, so no pull requests are listed."
+    if not pulls:
+        return f"No pull requests were merged since {previous_tag}."
+    return "\n".join(f"- {notes_title(p.get('title') or '')} (#{p['number']})" for p in pulls)
+
+
 def bump_pr_body(version_file: str, version: str, n: int, *,
                  lock: tuple[str, str] | None = None,
-                 notes: str | None = None, tag: str | None = None) -> str:
+                 notes: str | None = None, tag: str = "") -> str:
     """The bump PR body. `lock` is (lock_file, lock_package); `notes` is the
     draft from draft_notes. With both None it is the v0.7.0 body."""
     body = f"Bumps the version in {version_file} to {version}."
@@ -2403,9 +2437,10 @@ def bump_pr_body(version_file: str, version: str, n: int, *,
         body += f"\nUpdates the version of {lock[1]} in {lock[0]} to {version}."
     body += f"\n\nPart of #{n}"
     if notes is not None:
-        body += (f"\n\nRelease notes for {tag or ''}. Edit them between the markers before "
+        start, end = release_notes_markers()
+        body += (f"\n\nRelease notes for {tag}. Edit them between the markers before "
                  "you merge; the tag gets this text.\n\n"
-                 f"<!-- oompah-release-notes -->\n{notes}\n<!-- /oompah-release-notes -->")
+                 f"{start}\n{notes}\n{end}")
     return body
 
 
@@ -5204,6 +5239,29 @@ class Tick:
             self.say(f"#{n}: released {tag}")
         self._close_request(issue)
 
+    def _merged_since(self, base_sha: str, head_sha: str) -> list[dict]:
+        """Pull requests merged into main whose merge_commit_sha is in the compare
+        range base_sha...head_sha, oldest merged_at first (number breaks ties).
+        At most NOTES_PAGES pages of 100 are read for each list."""
+        shas: set[str] = set()
+        for p in range(1, NOTES_PAGES + 1):
+            page = self.gh.call("GET", self.gh.r(
+                f"/compare/{base_sha}...{head_sha}?per_page=100&page={p}")) or {}
+            commits = page.get("commits") or []
+            shas.update(c["sha"] for c in commits if c.get("sha"))
+            if len(commits) < 100:
+                break
+        pulls: list[dict] = []
+        for p in range(1, NOTES_PAGES + 1):
+            page = self.gh.call("GET", self.gh.r(
+                "/pulls?state=closed&base=main&sort=updated&direction=desc"
+                f"&per_page=100&page={p}")) or []
+            pulls += [pr for pr in page
+                      if pr.get("merged_at") and pr.get("merge_commit_sha") in shas]
+            if len(page) < 100:
+                break
+        return sorted(pulls, key=lambda pr: (pr["merged_at"], pr["number"]))
+
     def _open_bump_pr(self, issue: dict, rel: dict, main_sha: str, current: str,
                       version: str, tag: str) -> None:
         """Branch, bump commit and PR for an accepted request (design R3). Each step
@@ -5248,11 +5306,17 @@ class Tick:
         if found:
             pr = found[0]["number"]
         else:
+            draft = None
+            if rel["release_notes"] is True:
+                previous = release_tag(rel["tag_format"], current)
+                base = self._tag_commit(previous)
+                pulls = self._merged_since(base, main_sha) if base is not None else []
+                draft = draft_notes(pulls, previous, base is not None)
             pr = self.gh.call("POST", self.gh.r("/pulls"),
                               {"title": f"Release {tag}", "head": branch, "base": "main",
                                "body": bump_pr_body(vfile, version, n,
                                                     lock=(lock, rel["lock_package"]) if lock else None,
-                                                    tag=tag)}
+                                                    notes=draft, tag=tag)}
                               )["number"]
             self.gh.add_labels(pr, L_RELEASE)
         self.gh.comment(n, f"Release {tag}: bump PR #{pr} opened from {branch}. "

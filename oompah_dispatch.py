@@ -125,10 +125,20 @@ TRANSIENT_RUN_ERRORS = ("Failed to decompose spec into tasks",)
 UNAVAILABLE_RE = re.compile(
     r"usage limit|rate limit (?:reached|exceeded|hit)|rate[- ]limited|quota (?:exceeded|exhausted)"
     r"|out of credits|insufficient credits?|credit balance is too low|no credits (?:left|remaining)"
-    r"|too many requests", re.I)
+    r"|too many requests"
+    # Claude's Task Runner error: "... 'errorKind': 'rate_limit', 'rateLimit': {...}".
+    # Anchored on the key so a file or test named rate_limit does not match.
+    r"""|['"]errorKind['"]\s*:\s*['"]rate_limit['"]""", re.I)
 # A ticket is queued again this many times for an unavailable harness before the
 # failure is treated as the ticket's own.
 MAX_UNAVAILABLE_REQUEUES = 3
+# A Claude usage limit can show up only as a planning failure. This many planning
+# failures in a row on one Crew (any project) count as an unavailable harness.
+PLANNING_ERROR = "Failed to decompose spec into tasks"
+PLANNING_FAILURES_TO_STAND_DOWN = 2
+PLANNING_SEEN_KEEP = 20  # failed task ids remembered, so a run is counted once
+PLANNING_REASON = ("planning failed twice in a row on this Crew, likely a usage limit "
+                   "(none was confirmed)")
 # A Dependabot fix run that stopped for an unavailable harness is not counted this many
 # times on one PR; after that the failure is the PR's own and the owner is asked.
 MAX_DEP_UNAVAILABLE = 3
@@ -3356,6 +3366,9 @@ class Tick:
     health: dict = field(default_factory=dict)  # heartbeats; empty when unknown
     standing_down: bool = False  # this harness is out of credits: start no runs
     stand_down: bool = False  # set during the tick when a run says so
+    # The Crew state file's contents, shared with run() and every project's Tick,
+    # for the planning-failure streak. None (a directly built Tick) tracks nothing.
+    crew_state: dict | None = None
     owned: dict[int, str] = field(default_factory=dict)  # in-flight item -> its Crew
     # Items whose run stopped this tick (paused on input or held at an approval
     # gate): their old status labels no longer count against the run limit, and
@@ -4078,8 +4091,12 @@ class Tick:
             problem = resumed_agent_problem(run, resumed, self.agent_for(role, marker.get("model")))
             if state == "failed" and not problem and only_noop_review_failures(run):
                 state = "passed"  # nothing to change is not a failure; the branch holds the work
-            if (state == "failed" and not problem and harness_unavailable(run)
-                    and self._requeue_unavailable(issue, marker, run, prs)):
+            unavailable = state == "failed" and not problem and harness_unavailable(run)
+            planning = (not problem and not unavailable
+                        and self._planning_streak(marker["task_id"], run, state))
+            if ((unavailable or planning)
+                    and self._requeue_unavailable(issue, marker, run, prs,
+                                                  why=PLANNING_REASON if planning else None)):
                 continue
             if state == "failed" and not problem and self._retry_transient_run(issue, marker, run, prs):
                 continue
@@ -4279,25 +4296,62 @@ class Tick:
             self.gh.comment(n, body)
             self.gh.set_status(n, L_READY, L_PROGRESS)
 
-    def _requeue_unavailable(self, issue: dict, marker: dict, run: dict | None, prs: list[dict]) -> bool:
+    def _requeue_unavailable(self, issue: dict, marker: dict, run: dict | None, prs: list[dict],
+                             why: str | None = None) -> bool:
         """The harness ran out of credits or hit its limit mid-run. That says nothing
         about the ticket: queue it again and stand this Crew down, so the ticket's
         fallback (or a later tick, once the cooldown is over) picks it up. Returns False
         once the ticket has been queued again MAX_UNAVAILABLE_REQUEUES times: the
-        failure is then handled as the ticket's own, so it cannot loop for ever."""
+        failure is then handled as the ticket's own, so it cannot loop for ever.
+        `why` replaces "out of credits or over its limit" when no limit was confirmed."""
         n = issue["number"]
         if len(all_markers(self.gh.comments(n), "unavailable")) >= MAX_UNAVAILABLE_REQUEUES:
             return False
         reason = run_failure_reason(run, 600)
+        cause = f"harness `{self.me}` is out of credits or over its limit"
+        if why:
+            cause = f"on harness `{self.me}` {why}"
         self._requeue(issue, marker, prs,
-                      f"Run `{marker['task_id']}` stopped because harness `{self.me}` is out of "
-                      "credits or over its limit. It is queued again and does not count as an "
-                      f"attempt.\n\n````text\n{reason}\n````\n\n"
+                      f"Run `{marker['task_id']}` stopped because {cause}. It is queued again "
+                      f"and does not count as an attempt.\n\n````text\n{reason}\n````\n\n"
                       + make_marker({"kind": "unavailable", "harness": self.me, "task_id": marker["task_id"]}))
         self.stand_down = True
-        self.notify(f"{NAME} #{n}: harness {self.me} is out of credits or over its limit; standing down")
+        self.notify(f"{NAME} #{n}: " + (f"harness {self.me}: {why}" if why else
+                                        f"harness {self.me} is out of credits or over its limit")
+                    + "; standing down")
         self.say(f"#{n}: harness `{self.me}` unavailable, queued again")
         return True
+
+    def _planning_streak(self, task_id: str, run: dict | None, state: str) -> bool:
+        """Count this Crew's planning failures in a row, across all projects, in the
+        Crew state file. Returns True when this run's failure makes the streak reach
+        PLANNING_FAILURES_TO_STAND_DOWN; the streak then starts again at 0. A run that
+        got past planning (it has steps, or it passed) resets it. Each failed task id
+        counts once, so a run seen on two ticks gives the same answer both times."""
+        if self.crew_state is None:
+            return False
+        streak = self.crew_state.get("plan_failures")
+        streak = streak if isinstance(streak, dict) else {}
+        count = streak.get("count") if isinstance(streak.get("count"), int) else 0
+        seen = [t for t in streak.get("seen") or [] if isinstance(t, str)]
+        steps = [s for s in ((run or {}).get("task_details") or []) if isinstance(s, dict)]
+        if state == "passed" or steps:
+            if count:
+                self.crew_state["plan_failures"] = {**streak, "count": 0}
+                write_state(self.crew_state)
+            return False
+        if state != "failed" or PLANNING_ERROR not in str((run or {}).get("error") or ""):
+            return False
+        if task_id in seen:
+            return streak.get("down") == task_id
+        count += 1
+        down = count >= PLANNING_FAILURES_TO_STAND_DOWN
+        self.crew_state["plan_failures"] = {
+            "count": 0 if down else count, "task_id": task_id,
+            "seen": (seen + [task_id])[-PLANNING_SEEN_KEEP:],
+            "down": task_id if down else streak.get("down")}
+        write_state(self.crew_state)
+        return down
 
     def fix_made_no_commits(self, issue: dict, pr: dict, marker: dict) -> None:
         """A fix run that committed nothing. It is not an attempt (the dev-result marker
@@ -4452,13 +4506,22 @@ class Tick:
             # A QA run that wrote a verdict counts, even if Task Runner marked a
             # later step failed: the verdict file is the QA agent's answer.
             text = read_verdict(base_task_id(marker["task_id"]), n)
-            if text is None and state == "failed" and harness_unavailable(run):
+            unavailable = text is None and state == "failed" and harness_unavailable(run)
+            planning = not unavailable and self._planning_streak(marker["task_id"], run, state)
+            if text is None and (unavailable or planning):
+                cause = (f"on harness `{self.me}` {PLANNING_REASON}" if planning else
+                         f"harness `{self.me}` is out of credits or over its limit")
                 self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
-                self.gh.comment(n, f"The review run `{marker['task_id']}` stopped because harness "
-                                   f"`{self.me}` is out of credits or over its limit. Queued for review again.")
+                self.gh.comment(n, f"The review run `{marker['task_id']}` stopped because {cause}. "
+                                   "Queued for review again.")
                 self.stand_down = True
-                self.notify(f"{NAME} PR #{n}: harness {self.me} is out of credits or over its limit; standing down")
+                self.notify(f"{NAME} PR #{n}: " + (f"harness {self.me}: {PLANNING_REASON}" if planning else
+                                                   f"harness {self.me} is out of credits or over its limit")
+                            + "; standing down")
                 self.say(f"PR #{n}: harness `{self.me}` unavailable, review queued again")
+                continue
+            if text is None and state == "failed" and transient_run_failure(run):
+                self._requeue_qa(pr, marker, run, comments)
                 continue
             if text is None:
                 verdict = {"verdict": "fail", "findings": [],
@@ -4477,6 +4540,30 @@ class Tick:
                 self.gh.comment(n, f"**QA requested changes.**\n\n{body}\n\n"
                                    + make_marker({"kind": "feedback", "source": "qa", "sha": marker["sha"]}))
             self.say(f"PR #{n}: QA {verdict['verdict']}")
+
+    def _requeue_qa(self, pr: dict, marker: dict, run: dict | None, comments: list[dict]) -> None:
+        """A QA run that failed inside the Task Runner (planning) is queued for review
+        again, up to MAX_RUN_RETRIES times per head commit, instead of requesting changes."""
+        n = pr["number"]
+        sha, task_id = marker["sha"], marker["task_id"]
+        err = str((run or {}).get("error") or "")
+        trusted = [c for c in comments if c.get("_trusted")]
+        earlier = [m for m in all_markers(trusted, "qa-retry") if m.get("sha") == sha]
+        # A retry after a failed label write finds its own marker and does not post again.
+        if any(m.get("task_id") == task_id for m in earlier):
+            self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
+            return
+        if len(earlier) >= MAX_RUN_RETRIES:
+            self.block_pr(pr, f"The review run `{task_id}` failed in the Task Runner: {err}. "
+                              f"It was already queued again {len(earlier)} times for this commit. "
+                              "A human needs to look at it in the Crew dashboard.")
+            self.say(f"PR #{n}: blocked, QA run failed after {len(earlier)} retries")
+            return
+        self.gh.comment(n, f"The review run `{task_id}` failed in the Task Runner: {err}. "
+                           f"Queued for review again ({len(earlier) + 1} of {MAX_RUN_RETRIES}).\n\n"
+                        + make_marker({"kind": "qa-retry", "sha": sha, "task_id": task_id}))
+        self.gh.set_status(n, L_NEEDS_QA, L_QA_RUNNING)
+        self.say(f"PR #{n}: QA run failed in planning, review queued again")
 
     # 3 ─ merge
     def merge_ready(self, prs: list[dict]) -> None:
@@ -6135,7 +6222,7 @@ def read_state() -> dict:
 
 
 def write_state(state: dict) -> None:
-    BASE.mkdir(parents=True, exist_ok=True)
+    Path(STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state) + "\n")
 
 
@@ -6241,7 +6328,7 @@ def run(ctx: Any) -> None:
             tick = Tick(gh, Crew(ctx), token, notify=lambda m: ctx.notify(m),
                         me=me, repo=repo, cfg=cfg, health=health,
                         standing_down=standing_down or waiting_a_tick, crew_total=budget,
-                        dep_cache=dep_cache, request_counts=request_counts)
+                        dep_cache=dep_cache, request_counts=request_counts, crew_state=state)
             try:
                 tick.run()
             except Exception as exc:  # noqa: BLE001 - one project must not stop the others
@@ -6250,6 +6337,9 @@ def run(ctx: Any) -> None:
             if tick.stand_down and not standing_down:
                 standing_down, down_until = True, now + COOLDOWN
                 state["down_until"] = down_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+                # The next window starts with a clean planning-failure streak.
+                if isinstance(state.get("plan_failures"), dict):
+                    state["plan_failures"]["count"] = 0
                 write_state(state)
                 health = sync_heartbeat(control, cfg, me, now, down_until, force=True,
                                         summary=summary)

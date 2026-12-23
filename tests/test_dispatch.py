@@ -2820,6 +2820,209 @@ class ResumedRuns(unittest.TestCase):
         self.assertIn(("status", 5, "status:blocked", ("status:qa-running",)), gh.events)
 
 
+class QAPlanningRetry(unittest.TestCase):
+    """A QA run that fails in planning is queued again, not turned into a fail verdict."""
+
+    RUN = {"status": "failed", "error": "Failed to decompose spec into tasks"}
+
+    def finish(self, *retry_shas, task_id="Q9"):
+        from unittest import mock
+        gh = RecGH(pulls={})
+        retries = [{"body": d.make_marker({"kind": "qa-retry", "sha": s, "task_id": f"R{i}"}),
+                    "_trusted": True} for i, s in enumerate(retry_shas)]
+        gh.comments_by[5] = retries + [
+            {"body": d.make_marker({"kind": "qa", "task_id": task_id, "sha": "sha5"}), "_trusted": True}]
+        tick, _ = make_tick(gh)
+        with mock.patch.object(d, "read_verdict", lambda *a: None):
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {task_id: dict(self.RUN)})
+        return gh
+
+    def assert_requeued(self, gh):
+        self.assertEqual(gh.has("status", 5), [("status", 5, "needs-qa", ("status:qa-running",))])
+        [comment] = gh.has("comment", 5)
+        self.assertIn('"kind": "qa-retry"', comment[2])
+        self.assertIn('"sha": "sha5"', comment[2])
+        self.assertNotIn('"kind": "feedback"', comment[2])
+        self.assertNotIn("QA requested changes", comment[2])
+        self.assertFalse([e for e in gh.events if e[0] == "status" and e[2] == "status:changes-requested"])
+
+    def test_planning_failure_is_queued_for_review_again(self):
+        self.assert_requeued(self.finish())
+
+    def test_blocks_after_max_retries_on_the_same_sha(self):
+        gh = self.finish(*["sha5"] * d.MAX_RUN_RETRIES)
+        self.assertIn(("status", 5, "status:blocked", ("status:qa-running",)), gh.events)
+        body = " ".join(e[2] for e in gh.has("comment", 5))
+        self.assertIn("Q9", body)
+        self.assertIn("Failed to decompose spec into tasks", body)
+        self.assertIn(f"{d.MAX_RUN_RETRIES} times", body)
+        self.assertNotIn('"kind": "qa-retry"', body)
+
+    def test_retries_on_an_older_sha_do_not_count(self):
+        self.assert_requeued(self.finish(*["old"] * d.MAX_RUN_RETRIES))
+
+    def test_untrusted_retry_markers_do_not_count(self):
+        from unittest import mock
+        gh = RecGH(pulls={})
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "qa-retry", "sha": "sha5", "task_id": f"R{i}"})}
+                             for i in range(d.MAX_RUN_RETRIES)]
+        gh.comments_by[5].append(
+            {"body": d.make_marker({"kind": "qa", "task_id": "Q9", "sha": "sha5"}), "_trusted": True})
+        tick, _ = make_tick(gh)
+        with mock.patch.object(d, "read_verdict", lambda *a: None):
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q9": dict(self.RUN)})
+        self.assert_requeued(gh)
+
+    def test_second_pass_for_the_same_run_posts_no_second_comment(self):
+        gh = self.finish("sha5", task_id="R0")
+        self.assertEqual(gh.has("comment", 5), [])
+        self.assertEqual(gh.has("status", 5), [("status", 5, "needs-qa", ("status:qa-running",))])
+
+
+class PlanningFailureStreak(unittest.TestCase):
+    """Two planning failures in a row on this Crew count as an unavailable harness."""
+
+    FAIL = {"status": "failed", "error": "Failed to decompose spec into tasks"}
+    PAST = {"status": "failed", "error": "Task 2 failed: tests fail",
+            "task_details": [{"title": "Step 1", "status": "failed", "error": "tests fail"}]}
+
+    def setUp(self):
+        import shutil
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patch = mock.patch.object(d, "STATE_FILE", self.tmp / "state.json")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def streak(self):
+        return d.read_state().get("plan_failures", {}).get("count")
+
+    def dev(self, task_id, run, n=105, extra=()):
+        from unittest import mock
+        gh = RecGH()
+        gh.comments_by[n] = [*extra, {"body": d.make_marker({"kind": "dev", "task_id": task_id,
+                                                             "role": "backend-dev"}), "_trusted": True}]
+        tick, notes = make_tick(gh)
+        tick.crew_state = d.read_state()  # a new tick reads the state file afresh
+        with mock.patch.object(d, "git"):
+            tick.finish_dev_runs([issue(n, ["status:in-progress", "agent:backend-dev"])], [],
+                                 {task_id: dict(run)})
+        return gh, tick, notes
+
+    def test_one_planning_failure_keeps_the_retry_path(self):
+        gh, tick, _ = self.dev("T1", self.FAIL)
+        self.assertFalse(tick.stand_down)
+        self.assertIn('"kind": "run-retry"', gh.has("comment", 105)[0][2])
+        self.assertEqual(self.streak(), 1)
+
+    def test_two_in_a_row_stand_down_without_a_run_retry(self):
+        self.dev("T1", self.FAIL)
+        gh, tick, notes = self.dev("T2", self.FAIL, n=106)
+        self.assertTrue(tick.stand_down)
+        [comment] = gh.has("comment", 106)
+        self.assertIn('"kind": "unavailable"', comment[2])
+        self.assertNotIn('"kind": "run-retry"', comment[2])
+        self.assertIn("likely a usage limit", comment[2])
+        self.assertNotIn("out of credits", comment[2])
+        self.assertIn("likely a usage limit", notes[0])
+        self.assertIn(("status", 106, "status:ready", ("status:in-progress",)), gh.events)
+        self.assertEqual(self.streak(), 0)
+
+    def test_requeue_limit_still_applies(self):
+        self.dev("T1", self.FAIL)
+        used = [{"body": d.make_marker({"kind": "unavailable", "task_id": f"U{i}"}), "_trusted": True}
+                for i in range(d.MAX_UNAVAILABLE_REQUEUES)]
+        gh, tick, _ = self.dev("T2", self.FAIL, n=106, extra=used)
+        self.assertFalse(tick.stand_down)
+        self.assertIn('"kind": "run-retry"', gh.has("comment", 106)[0][2])
+
+    def test_a_run_past_planning_in_between_resets_the_streak(self):
+        self.dev("T1", self.FAIL)
+        self.dev("T2", self.PAST, n=106)
+        self.assertEqual(self.streak(), 0)
+        _, tick, _ = self.dev("T3", self.FAIL, n=107)
+        self.assertFalse(tick.stand_down)
+
+    def test_the_same_failed_run_on_two_ticks_counts_once(self):
+        self.dev("T1", self.FAIL)
+        _, tick, _ = self.dev("T1", self.FAIL)
+        self.assertFalse(tick.stand_down)
+        self.assertEqual(self.streak(), 1)
+
+    def test_qa_runs_count_and_stand_down_without_a_qa_retry(self):
+        from unittest import mock
+        self.dev("T1", self.FAIL)
+        gh = RecGH(pulls={})
+        gh.comments_by[5] = [{"body": d.make_marker({"kind": "qa", "task_id": "Q9", "sha": "sha5"}),
+                              "_trusted": True}]
+        tick, notes = make_tick(gh)
+        tick.crew_state = d.read_state()
+        with mock.patch.object(d, "read_verdict", lambda *a: None):
+            tick.finish_qa_runs([pr_item(5, "status:qa-running")], {"Q9": dict(self.FAIL)})
+        self.assertTrue(tick.stand_down)
+        [comment] = gh.has("comment", 5)
+        self.assertIn("likely a usage limit", comment[2])
+        self.assertNotIn('"kind": "qa-retry"', comment[2])
+        self.assertEqual(gh.has("status", 5), [("status", 5, "needs-qa", ("status:qa-running",))])
+        self.assertIn("likely a usage limit", notes[0])
+
+    def test_two_projects_in_one_tick_stand_the_crew_down(self):
+        import os
+        from datetime import datetime, timezone
+        from unittest import mock
+        now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        repos = ["devclef/alpha", "devclef/beta"]
+        cfg = {"harnesses": {"local": {}}, "defaults": {"harness": "local", "review": False},
+               "projects": {r: {"name": r.rsplit("/", 1)[-1]} for r in repos}}
+        gh = RecGH()
+        for n in (105, 106):
+            gh.comments_by[n] = [{"body": d.make_marker({"kind": "dev", "task_id": f"T{n}",
+                                                         "role": "backend-dev"}), "_trusted": True}]
+        heartbeats = []
+        fail = self.FAIL
+
+        class PlanTick(d.Tick):
+            def run(self):
+                n = 105 if self.repo == repos[0] else 106
+                self.finish_dev_runs([issue(n, ["status:in-progress", "agent:backend-dev"])], [],
+                                     {f"T{n}": dict(fail)})
+
+        class FakeCrew:
+            def runs(self):
+                return {}
+
+        def sync_heartbeat(control, cfg, me, now, down_until, force=False, summary=None):
+            heartbeats.append({"down_until": down_until, "force": force})
+            return {}
+
+        patches = [
+            mock.patch.dict(os.environ, {d.TOKEN_ENV: "tok", "OOMPAH_CREW": "local",
+                                         "OOMPAH_CONTROL_REPO": "devclef/control"}),
+            mock.patch.object(d, "GitHub", lambda token, repo=None: gh),
+            mock.patch.object(d, "Crew", lambda ctx: FakeCrew()),
+            mock.patch.object(d, "Tick", PlanTick),
+            mock.patch.object(d, "activate", lambda repo, project=None: None),
+            mock.patch.object(d, "load_routing", lambda *a: cfg),
+            mock.patch.object(d, "sync_heartbeat", sync_heartbeat),
+            mock.patch.object(d, "rejoining", lambda *a: False),
+            mock.patch.object(d, "_now", lambda: now),
+            mock.patch.object(d, "_monotonic", lambda: 0.0),
+            mock.patch.object(d, "git"),
+            mock.patch("builtins.print"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        d.run(mock.Mock())
+        self.assertIn('"kind": "run-retry"', gh.has("comment", 105)[0][2])
+        self.assertIn('"kind": "unavailable"', gh.has("comment", 106)[0][2])
+        self.assertEqual(heartbeats[-1], {"down_until": now + d.COOLDOWN, "force": True})
+        state = d.read_state()
+        self.assertEqual(state["down_until"], (now + d.COOLDOWN).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertEqual(state["plan_failures"]["count"], 0)
+
+
 
 class ScopeAwareSpecs(unittest.TestCase):
     """#169: QA asked backend-dev for paths it doesn't own, and the agent stopped to ask

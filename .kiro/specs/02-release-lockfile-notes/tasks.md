@@ -32,7 +32,7 @@
   `__version__`. Those are listed under `## For the owner` in
   `requirements.md`.
 
-- [ ] 1. Add the lock_file, lock_package and release_notes release keys
+- [x] 1. Add the lock_file, lock_package and release_notes release keys
   - Agent: `dev` · Depends on: none
   - Scope: `oompah_dispatch.py`, `tests/test_routing.py`
   - Design: "R1 New release keys, off by default" ("Constants", "`_check_release`", "`release_line`", "Labels"); "Tests" (`ReleaseRouting`)

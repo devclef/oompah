@@ -2315,6 +2315,84 @@ def replace_version(text: str, pattern: str, new: str) -> str:
     return text[:m.start(1)] + new + text[m.end(1):]
 
 
+_LOCK_VERSION_LINE = re.compile(r'version = "([^"]*)"')
+
+
+def _lock_lines(text: str, start: int, end: int) -> list[tuple[int, str]]:
+    """(offset, line without its line ending) of every line in text[start:end]."""
+    out, pos = [], start
+    for line in text[start:end].splitlines(keepends=True):
+        out.append((pos, line.rstrip("\r\n")))
+        pos += len(line)
+    return out
+
+
+def lock_blocks(text: str) -> list[tuple[int, int]]:
+    """(start, end) character offsets of every lock block in `text`: from the
+    start of a line equal to `[[package]]` to the start of the next line that
+    starts with `[`, or len(text)."""
+    blocks: list[tuple[int, int]] = []
+    start: int | None = None
+    for pos, line in _lock_lines(text, 0, len(text)):
+        if start is not None and line.startswith("["):
+            blocks.append((start, pos))
+            start = None
+        if line == "[[package]]":
+            start = pos
+    if start is not None:
+        blocks.append((start, len(text)))
+    return blocks
+
+
+def lock_versions(text: str, package: str) -> list[str]:
+    """The `version` value of every lock block whose `name = "<package>"` line
+    is present, in file order. A block with no `version = "..."` line adds
+    nothing."""
+    name_line = f'name = "{package}"'
+    out: list[str] = []
+    for start, end in lock_blocks(text):
+        lines = [line for _, line in _lock_lines(text, start, end)]
+        if name_line not in lines:
+            continue
+        for line in lines:
+            m = _LOCK_VERSION_LINE.fullmatch(line)
+            if m:
+                out.append(m.group(1))
+                break
+    return out
+
+
+def lock_version_spans(text: str, package: str, version: str) -> list[tuple[int, int]]:
+    """(start, end) offsets of the version value (inside the quotes) of every
+    lock block that has both a line equal to `name = "<package>"` and a line
+    equal to `version = "<version>"`."""
+    name_line, version_line = f'name = "{package}"', f'version = "{version}"'
+    spans: list[tuple[int, int]] = []
+    for start, end in lock_blocks(text):
+        lines = _lock_lines(text, start, end)
+        if not any(line == name_line for _, line in lines):
+            continue
+        for pos, line in lines:
+            if line == version_line:
+                s = pos + len('version = "')
+                spans.append((s, s + len(version)))
+                break
+    return spans
+
+
+def replace_lock_version(text: str, package: str, current: str,
+                         new: str) -> tuple[str | None, str | None]:
+    """(new text, None) when exactly one lock block has `name = "<package>"`
+    and `version = "<current>"`: that one value replaced by `new`, every other
+    character unchanged. (None, reason) otherwise."""
+    spans = lock_version_spans(text, package, current)
+    if len(spans) != 1:
+        return None, (f"{len(spans)} [[package]] blocks have name {package!r} "
+                      f"and version {current}; exactly one must.")
+    s, e = spans[0]
+    return text[:s] + new + text[e:], None
+
+
 # ── Routing (pure; unit tested) ──────────────────────────────────────────────
 #
 # A policy says how one ticket is handled. It is built from layers, each

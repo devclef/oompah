@@ -1193,7 +1193,10 @@ class ReleaseRouting(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "routing.example.json"
         example = json.loads(json.dumps(ROUTING))
         self.assertEqual(example["projects"]["your-org/your-repo"]["release"],
-                         {"allowed": False, "version_file": "oompah_dispatch.py", "tag_format": "v{version}"})
+                         {"allowed": False, "version_file": "Cargo.toml",
+                          "version_pattern": "^version = \"(\\d+\\.\\d+\\.\\d+)\"$",
+                          "tag_format": "v{version}", "lock_file": "Cargo.lock",
+                          "lock_package": "your-repo", "release_notes": True})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = d.main(["check", str(path)])

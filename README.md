@@ -183,6 +183,9 @@ in `defaults.dependabot`. `check_routing` refuses a `dependabot` object under an
 | `authors` | non-empty list of logins | `["dependabot[bot]"]` | Bot accounts whose PRs count as Dependabot PRs. |
 | `major` | `true`, `false` | `false` | Also merge and fix major-version bumps. |
 | `workflows` | `true`, `false` | `false` | Also merge plain action bumps in `.github/workflows/` (see below). |
+| `alerts` | `"off"`, `"on"` | `"off"` | Open tickets for open Dependabot alerts that have no pull request. |
+| `alerts_min_severity` | `"low"`, `"medium"`, `"high"`, `"critical"` | `"medium"` | Lowest alert severity that gets a ticket. |
+| `alerts_grace_hours` | whole number, `0` or more | `24` | Hours an alert waits for Dependabot's own PR before it gets a ticket. |
 
 `merge` and `fix` are read separately: `merge: "on"` with `fix: "off"` merges
 green PRs and leaves red ones alone. A PR counts as a Dependabot PR only when
@@ -215,14 +218,19 @@ Example, matching `routing.example.json`:
     "dependabot": {
       "merge": "opt-in",
       "fix": "opt-in",
-      "major": false
+      "major": false,
+      "workflows": false,
+      "alerts": "on",
+      "alerts_min_severity": "high",
+      "alerts_grace_hours": 24
     }
   }
 }
 ```
 
 `explain` prints the merged settings for the repo, for example
-`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no, workflows no`, or
+`dependabot: merge opt-in, fix opt-in, authors dependabot[bot], major no, workflows no, alerts on (min high, grace 24h)`
+(`alerts off` when `alerts` is `"off"`), or
 `dependabot: off` when no layer has a `dependabot` object.
 
 ### Action bumps in workflow files
@@ -238,6 +246,47 @@ patch) makes the dispatcher ask a human, once per head commit: a
 `dependabot-ask` comment with why `workflows` that names the file or line. The
 verdict is cached per head SHA, so the patches are read once. The dispatcher's
 token needs Workflows read and write for these merges.
+
+### Alerts without a pull request
+
+Some Dependabot alerts never get a PR, for example when a lock-file entry
+has no manifest line to bump. With `alerts: "on"` (default `"off"`) the
+dispatcher opens a ticket for them. `alerts_min_severity` (default
+`"medium"`) and `alerts_grace_hours` (default `24`) set which alerts count.
+
+- **Hourly read.** Only the Crew that routing sends the project's work to
+  reads alerts, at most once an hour per repo. The time of the last read is
+  kept in that Crew's state file. It reads every page of
+  `GET /repos/<repo>/dependabot/alerts?state=open`.
+- **Filters.** An alert counts when its severity is at or above
+  `alerts_min_severity` (an unknown severity is dropped), it has been open for
+  at least `alerts_grace_hours`, and no open Dependabot PR changes its
+  manifest file.
+- **Grouping.** Alerts are grouped by ecosystem, package and manifest path.
+  Each group gets one ticket.
+- **Ticket.** The title names the package and the highest first patched
+  version of the group (or says none is published yet). The body lists every
+  alert: number, GHSA ID, severity, vulnerable range and first patched
+  version. It says what the dispatcher can read in the manifest that stops
+  Dependabot (an npm `resolutions` pin, or a lock-file-only entry), the scope
+  and what to do. A hidden `dependabot-alerts` marker holds the repo,
+  ecosystem, package, manifest path and alert numbers.
+- **Role.** When exactly one role owns the manifest path, the ticket gets
+  `agent:<role>` and `status:ready`. With no owner, several owners or an
+  owner-only path, it gets `owner` and waits for you.
+- **Update and close.** The dispatcher only touches issues it opened in this
+  repo with a well-formed marker. A new alert in a group is added to the open
+  ticket's body and marker, with one comment naming the new alerts. When every
+  alert on a ticket is fixed or dismissed, and no PR closes the ticket and it
+  is not `status:in-progress`, the dispatcher closes it with one comment.
+- **What the agent does.** The agent first checks whether the vulnerable code
+  is built or shipped. If it is not, or no fixing version fits the current
+  version limits, it changes no code and writes its findings; the run makes
+  no commits and the ticket is blocked for you. Otherwise it updates the
+  package and keeps the lock file in step. Agents never dismiss an alert.
+- **Token.** The token needs read access to Dependabot alerts. On a 403 or
+  404 the dispatcher logs the reason once per repo per dispatcher run and
+  skips alerts for that repo.
 
 ### When a Dependabot PR needs a human
 
@@ -295,7 +344,8 @@ These need changes no role may make (`tools/pr_policy.py`, `.github/**` and
 4. **Check the token's permissions.** Merging a PR that changes
    `.github/workflows` needs Workflows read and write on the token. With
    `workflows: false` (the default) the dispatcher leaves such PRs to you. Set
-   `workflows: true` only once the token has that permission.
+   `workflows: true` only once the token has that permission. With
+   `alerts: "on"`, the token also needs Dependabot alerts read access.
 5. **Cut the release yourself.** `oompah_loader.py` needs no change. A release
    with this feature is cut by you (`__version__`, tag), not by a task.
 

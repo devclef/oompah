@@ -84,7 +84,10 @@
         "merge": "opt-in",
         "fix": "opt-in",
         "major": false,
-        "workflows": false
+        "workflows": false,
+        "alerts": "on",
+        "alerts_min_severity": "high",
+        "alerts_grace_hours": 24
       }
     }
   }

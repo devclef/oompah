@@ -2440,5 +2440,165 @@ class AlertGroups(_MergeCase):
         self.assertIn("403 or 404", logs[0])
 
 
+class TicketGH(AlertsGH):
+    """AlertsGH that records issue creates and edits with their bodies."""
+
+    def call(self, method, path, body=None):
+        if method == "POST" and path == "/issues":
+            self.events.append((method, path, body))
+            return {"number": 900}
+        if method == "PATCH" and path.startswith("/issues/"):
+            self.events.append((method, path, body))
+            return {}
+        return super().call(method, path, body)
+
+    def writes(self):
+        return [e for e in self.events if e[0] in ("POST", "PATCH", "comment", "label+", "status")]
+
+    def created(self):
+        return [e[2] for e in self.events if e[:2] == ("POST", "/issues")]
+
+
+def ticket_marker(body):
+    return d.latest_marker([{"body": body}], d.ALERT_TICKET_KIND)
+
+
+class AlertTickets(_MergeCase):
+    tick = AlertGroups.tick
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        super().setUp()
+        self.now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+        for patch in (mock.patch.object(d, "_now", lambda: self.now),
+                      mock.patch.object(d, "write_state"),
+                      mock.patch.object(d, "ALERTS_UNAVAILABLE", set())):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.state = {}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / ".github").mkdir()
+        self.agents({"dev": ["src/**"], "web": ["web/**"]})
+        patch = mock.patch.object(d, "DEV_CLONE", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def agents(self, roles, **extra):
+        (self.root / ".github" / "agents.json").write_text(json.dumps({"roles": roles, **extra}))
+
+    def ticket(self, n, numbers, manifest="package-lock.json", login="bot", repo=REPO, labels=()):
+        group = {"ecosystem": "npm", "package": "react-router", "manifest": manifest,
+                 "alerts": [alert(a, manifest=manifest) for a in numbers]}
+        with mock.patch.object(d, "REPO", repo):
+            body = d.alert_ticket_body(group, numbers, [])
+        return {"number": n, "title": "t", "body": body, "user": {"login": login},
+                "labels": [{"name": lbl} for lbl in labels]}
+
+    def run_tick(self, gh, issues=(), pulls=()):
+        tick = self.tick(gh, alerts_cfg())
+        tick.pulls.update({p["number"]: p for p in pulls})
+        tick.dependabot_alert_tickets(list(issues), list(gh.open_list))
+        return tick
+
+    def test_one_ticket_per_group(self):
+        first = {**alert(1), "html_url": f"https://github.com/{REPO}/security/dependabot/1"}
+        gh = TicketGH([first, alert(2), alert(3, package="lodash")])
+        self.run_tick(gh)
+        made = gh.created()
+        self.assertEqual([ticket_marker(m["body"])["package"] for m in made], ["lodash", "react-router"])
+        rr = made[1]
+        self.assertEqual(rr["title"], "Dependabot alerts: update react-router in package-lock.json to 7.5.2")
+        self.assertEqual(ticket_marker(rr["body"]),
+                         {"kind": "dependabot-alerts", "repo": REPO, "ecosystem": "npm",
+                          "package": "react-router", "manifest": "package-lock.json", "alerts": [1, 2]})
+        for text in (f"[#1](https://github.com/{REPO}/security/dependabot/1)", "GHSA-fake-0002",
+                     "| high | &lt; 7.5.2 | 7.5.2 |", "built or shipped", "Never dismiss an alert",
+                     "blocked for the owner"):
+            self.assertIn(text, rr["body"])
+
+    def test_new_alert_updates_the_existing_ticket(self):
+        gh = TicketGH([alert(1), alert(2)])
+        self.run_tick(gh, [self.ticket(50, [1])])
+        self.assertEqual(gh.created(), [])
+        patch = next(e for e in gh.events if e[0] == "PATCH")
+        self.assertEqual(patch[1], "/issues/50")
+        self.assertEqual(ticket_marker(patch[2]["body"])["alerts"], [1, 2])
+        self.assertIn("GHSA-fake-0002", patch[2]["body"])
+        self.assertEqual(gh.has("comment", 50),
+                         [("comment", 50, "New Dependabot alerts were added to this ticket: #2.")])
+
+    def test_one_owning_role_gets_the_ticket_ready(self):
+        gh = TicketGH([alert(1, manifest="web/package-lock.json")])
+        self.run_tick(gh)
+        self.assertEqual(gh.created()[0]["labels"], ["agent:web", d.L_READY])
+
+    def test_unowned_or_shared_manifest_goes_to_the_owner(self):
+        cases = [({"dev": ["src/**"]}, {}), ({"dev": ["**"], "web": ["**"]}, {}),
+                 ({"dev": ["**"]}, {"owner_only": ["package-lock.json"]})]
+        for roles, extra in cases:
+            with self.subTest(roles=roles, extra=extra):
+                self.agents(roles, **extra)
+                self.state.clear()
+                gh = TicketGH([alert(1)])
+                self.run_tick(gh)
+                self.assertEqual(gh.created()[0]["labels"], ["owner"])
+
+    def test_closes_when_all_alerts_are_fixed_or_dismissed(self):
+        gh = TicketGH([alert(9, package="lodash", severity="low")])
+        self.run_tick(gh, [self.ticket(50, [1, 2])])
+        self.assertIn(("PATCH", "/issues/50", {"state": "closed", "state_reason": "completed"}), gh.events)
+        self.assertEqual(len(gh.has("comment", 50)), 1)
+        self.assertIn("#1, #2", gh.has("comment", 50)[0][2])
+        self.assertEqual(gh.created(), [])
+
+    def test_stays_open_while_one_alert_is_open_or_a_pr_or_run_is_on_it(self):
+        pr = {"number": 7, "body": "Closes #50", "labels": []}
+        cases = [([alert(2, severity="low")], [], ()), ([], [pr], ()), ([], [], (d.L_PROGRESS,))]
+        for alerts, pulls, labels in cases:
+            with self.subTest(alerts=alerts, pulls=pulls, labels=labels):
+                self.state.clear()
+                gh = TicketGH(alerts)
+                self.run_tick(gh, [self.ticket(50, [1, 2], labels=labels)], pulls)
+                self.assertEqual(gh.writes(), [])
+
+    def test_rerun_posts_nothing_new(self):
+        from datetime import timedelta
+        gh = TicketGH([alert(1), alert(2)])
+        self.run_tick(gh)
+        made = gh.created()[0]
+        issue = {"number": 900, "title": made["title"], "body": made["body"], "user": {"login": "bot"},
+                 "labels": [{"name": lbl} for lbl in made["labels"]]}
+        for step in (timedelta(0), timedelta(hours=1)):
+            self.now += step
+            gh.events.clear()
+            self.run_tick(gh, [issue])
+            self.assertEqual(gh.writes(), [])
+
+    def test_other_authors_and_repos_are_never_touched(self):
+        others = [self.ticket(50, [1], login="someone"), self.ticket(51, [1], repo="example-org/other"),
+                  self.ticket(52, [7])]
+        others[2]["pull_request"] = {}
+        gh = TicketGH([])
+        self.run_tick(gh, others)
+        self.assertEqual(gh.writes(), [])
+
+    def test_blockers_name_resolutions_and_lock_only_entries(self):
+        web = self.root / "web"
+        web.mkdir()
+        (web / "package.json").write_text(json.dumps({"resolutions": {"**/react-router": "7.0.0"}}))
+        (web / "package-lock.json").write_text(json.dumps({"packages": {
+            "": {"dependencies": {"lodash": "^4"}}, "node_modules/react-router": {"version": "7.0.0"},
+            "node_modules/lodash": {"version": "4.0.0"}}}))
+        found = d.alert_blockers("npm", "react-router", "web/package-lock.json", self.root)
+        self.assertEqual(len(found), 2)
+        self.assertIn("Yarn `resolutions` in `web/package.json`", found[0])
+        self.assertIn("only a lock-file entry", found[1])
+        self.assertEqual(d.alert_blockers("npm", "lodash", "web/package-lock.json", self.root), [])
+        self.assertEqual(d.alert_blockers("npm", "react-router", "../web/package-lock.json", self.root), [])
+        self.assertEqual(d.alert_blockers("pip", "react-router", "web/package-lock.json", self.root), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1226,6 +1226,129 @@ def group_alerts(alerts: list[dict]) -> list[dict]:
             for key, items in sorted(groups.items())]
 
 
+ALERT_TICKET_KIND = "dependabot-alerts"
+
+
+def _plain(value: Any) -> str:
+    """One line of alert text with no backticks, pipes or link brackets, and `<` and
+    `>` escaped, so GitHub data can't break the table or add HTML."""
+    text = re.sub(r"[`|\[\]\r\n]+", " ", str(value or "")).strip()
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _alert_vuln(alert: dict) -> dict:
+    vuln = alert.get("security_vulnerability")
+    return vuln if isinstance(vuln, dict) else {}
+
+
+def alert_patched(alert: dict) -> str:
+    """The alert's first patched version, or "" when there is none yet."""
+    fixed = _alert_vuln(alert).get("first_patched_version")
+    return _plain(fixed.get("identifier")) if isinstance(fixed, dict) else ""
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
+def group_patched(alerts: list[dict]) -> str:
+    """The version that fixes every alert of a group: the highest first patched one."""
+    found = [v for v in (alert_patched(a) for a in alerts) if v]
+    return max(found, key=_version_key) if found else ""
+
+
+def alert_blockers(ecosystem: str, package: str, manifest: str, root: Path) -> list[str]:
+    """What the manifest shows that stops Dependabot from opening a PR, read from the
+    dispatcher's clone of main at `root`. Unreadable files mean nothing is known."""
+    if ecosystem != "npm" or not manifest or manifest.startswith("/") or ".." in manifest.split("/"):
+        return []
+    folder = Path(manifest).parent
+    out = []
+
+    def load(name: str) -> dict:
+        try:
+            data = json.loads((root / folder / name).read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    pins = load("package.json").get("resolutions")
+    if isinstance(pins, dict) and any(k == package or k.endswith("/" + package) for k in pins):
+        out.append(f"Yarn `resolutions` in `{(folder / 'package.json').as_posix()}` pins `{package}`; "
+                   "Dependabot does not change `resolutions`.")
+    if Path(manifest).name == "package-lock.json":
+        entries = load("package-lock.json").get("packages")
+        entries = entries if isinstance(entries, dict) else {}
+        present = any(k.endswith("node_modules/" + package) for k in entries)
+        needed = any(isinstance(e, dict) and isinstance(e.get(field), dict) and package in e[field]
+                     for e in entries.values()
+                     for field in ("dependencies", "devDependencies", "optionalDependencies",
+                                   "peerDependencies"))
+        if present and not needed:
+            out.append(f"`{package}` is only a lock-file entry in `{manifest}`: no other package "
+                       "needs it, so Dependabot has no manifest line to bump.")
+    return out
+
+
+def alert_ticket_title(group: dict) -> str:
+    fixed = group_patched(group["alerts"])
+    where = f"{_plain(group['package'])} in {_plain(group['manifest'])}"
+    return f"Dependabot alerts: update {where} to {fixed}" if fixed else \
+        f"Dependabot alerts: {where} has no patched version yet"
+
+
+def alert_ticket_body(group: dict, numbers: list[int], blockers: list[str]) -> str:
+    """The ticket for one alert group. Its trusted marker holds the repo, ecosystem,
+    package, manifest and alert numbers the dispatcher matches on later ticks."""
+    pkg, manifest = _plain(group["package"]), _plain(group["manifest"])
+    fixed = group_patched(group["alerts"])
+    rows = []
+    for a in group["alerts"]:
+        url = a.get("html_url") if isinstance(a.get("html_url"), str) else ""
+        num = f"#{a.get('number')}"
+        rows.append("| " + " | ".join([
+            f"[{num}]({url})" if url.startswith("https://github.com/") else num,
+            _plain(a["security_advisory"].get("ghsa_id")
+                   if isinstance(a.get("security_advisory"), dict) else "") or "-",
+            alert_severity(a) or "-", _plain(_alert_vuln(a).get("vulnerable_version_range")) or "-",
+            alert_patched(a) or "none yet"]) + " |")
+    marker = make_marker({"kind": ALERT_TICKET_KIND, "repo": REPO, "ecosystem": group["ecosystem"],
+                          "package": group["package"], "manifest": group["manifest"],
+                          "alerts": sorted(numbers)})
+    known = [f"- {b}" for b in blockers] or ["- Nothing the dispatcher can read in the manifest."]
+    target = f"`{fixed}` or later" if fixed else "a patched version (none is published yet)"
+    return "\n".join([
+        marker,
+        f"Dependabot has open security alerts for `{pkg}` ({_plain(group['ecosystem'])}) in "
+        f"`{manifest}` and no open pull request fixes them.", "",
+        "| Alert | Advisory | Severity | Vulnerable | First patched |", "|---|---|---|---|---|",
+        *rows, "", "## What blocks Dependabot", *known, "",
+        "## Scope", f"- `{manifest}` and the package manifest next to it", "",
+        "## What to do",
+        "1. First check whether the vulnerable code is built or shipped: is the package in a "
+        "runtime dependency path of what this project builds or ships?",
+        f"2. If it is not, or no version of `{pkg}` that fixes the alerts fits the current version "
+        "limits, change no code. Write your findings in your final message; the run then makes "
+        "no commits and this ticket is blocked for the owner.",
+        f"3. Otherwise update `{pkg}` to {target} within the current version limits, and keep "
+        "the lock file in step with the manifest.",
+        "", "Never dismiss an alert. The dispatcher closes this ticket when every alert above is "
+        "fixed or dismissed."])
+
+
+def alert_ticket_marker(issue: dict, login: str) -> dict | None:
+    """The ticket's alert marker, only when the dispatcher opened it in this repo and the
+    marker is well formed. Anyone else's issue, or another repo's marker, is None."""
+    if "pull_request" in issue or (issue.get("user") or {}).get("login") != login:
+        return None
+    data = latest_marker([{"body": issue.get("body") or ""}], ALERT_TICKET_KIND)
+    if not data or data.get("repo") != REPO or not isinstance(data.get("alerts"), list):
+        return None
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in data["alerts"]):
+        return None
+    return data
+
+
 def trusted_fix_shas(comments: list[dict]) -> set[str]:
     """SHAs pushed by this dispatcher's own fix runs, from trusted
     `dependabot-fix-result` markers with `commits: true`. A comment whose
@@ -4073,7 +4196,7 @@ class Tick:
         self.merge_ready(prs)
         self.merge_dependabot(prs)
         try:
-            self.dependabot_alert_groups(prs)
+            self.dependabot_alert_tickets(issues, prs)
         except RuntimeError as exc:
             if not self.transient("Dependabot alerts", exc):
                 self.say(f"Dependabot alerts: read failed: {http_reason(exc)}")
@@ -4765,6 +4888,75 @@ class Tick:
         handles this project, the hourly throttle holds, or GitHub refused the read.
         Only the Crew routing sends the project's work to reads alerts, at most once
         an hour per repo, so two Crews never act on the same alert."""
+        read = self._read_alerts()
+        return None if read is None else self._alert_groups(read[0], read[1], prs)
+
+    def dependabot_alert_tickets(self, issues: list[dict], prs: list[dict]) -> None:
+        """Open one ticket per alert group, add new alerts to its open ticket, and close
+        a ticket once all its alerts are fixed or dismissed. Only issues the dispatcher
+        opened in this repo with a well-formed marker are touched. Every write puts the
+        new state in the marker first, so a rerun or a later tick posts nothing twice."""
+        read = self._read_alerts()
+        if read is None:
+            return
+        bot, alerts = read
+        groups = self._alert_groups(bot, alerts, prs)
+        login = self.gh.login()
+        tickets: dict[tuple, tuple[dict, dict]] = {}
+        for issue in sorted(issues, key=lambda i: i["number"]):
+            data = alert_ticket_marker(issue, login)
+            if data is not None:
+                key = (data.get("ecosystem"), data.get("package"), data.get("manifest"))
+                tickets.setdefault(key, (issue, data))
+        open_numbers = {a.get("number") for a in alerts}
+        for group in groups:
+            key = (group["ecosystem"], group["package"], group["manifest"])
+            if key in tickets:
+                self._update_alert_ticket(*tickets[key], group, alerts)
+            else:
+                self._open_alert_ticket(group)
+        busy = {closes_issue(p.get("body")) for p in [*self.pulls.values(), *prs]}
+        for issue, data in tickets.values():
+            n = issue["number"]
+            if open_numbers & set(data["alerts"]) or n in busy or L_PROGRESS in label_names(issue):
+                continue
+            self.gh.call("PATCH", self.gh.r(f"/issues/{n}"), {"state": "closed", "state_reason": "completed"})
+            self.gh.comment(n, "Every Dependabot alert on this ticket ("
+                               + ", ".join(f"#{a}" for a in sorted(data["alerts"]))
+                               + ") is fixed or dismissed, so the dispatcher closed it.")
+            self.say(f"#{n}: Dependabot alerts all fixed or dismissed; ticket closed")
+
+    def _open_alert_ticket(self, group: dict) -> None:
+        """Open the ticket for a group. One role owning the manifest gets it ready to
+        claim; with none or several, or an owner-only manifest, the owner decides."""
+        role, _ = fix_role_for([group["manifest"]], read_agents_json())
+        labels = [f"agent:{role}", L_READY] if role else ["owner"]
+        numbers = [a["number"] for a in group["alerts"]]
+        blockers = alert_blockers(group["ecosystem"], group["package"], group["manifest"], DEV_CLONE)
+        made = self.gh.call("POST", self.gh.r("/issues"), {
+            "title": alert_ticket_title(group), "labels": labels,
+            "body": alert_ticket_body(group, numbers, blockers)})
+        self.say(f"#{(made or {}).get('number')}: opened for Dependabot alerts on "
+                 f"{group['package']} in {group['manifest']} ({', '.join(labels)})")
+
+    def _update_alert_ticket(self, issue: dict, data: dict, group: dict, alerts: list[dict]) -> None:
+        """Add a group's new alerts to its open ticket; nothing when none is new."""
+        new = sorted(a["number"] for a in group["alerts"] if a.get("number") not in data["alerts"])
+        if not new:
+            return
+        numbers = sorted(set(data["alerts"]) | set(new))
+        listed = {**group, "alerts": [a for a in alerts if a.get("number") in numbers
+                                      and alert_package(a) == alert_package(group["alerts"][0])]}
+        blockers = alert_blockers(group["ecosystem"], group["package"], group["manifest"], DEV_CLONE)
+        n = issue["number"]
+        self.gh.call("PATCH", self.gh.r(f"/issues/{n}"), {
+            "title": alert_ticket_title(listed), "body": alert_ticket_body(listed, numbers, blockers)})
+        self.gh.comment(n, "New Dependabot alerts were added to this ticket: "
+                           + ", ".join(f"#{a}" for a in new) + ".")
+        self.say(f"#{n}: added Dependabot alerts {', '.join(f'#{a}' for a in new)}")
+
+    def _read_alerts(self) -> tuple[dict, list[dict]] | None:
+        """(settings, every open alert) when this Crew may read alerts now, else None."""
         bot = dependabot_settings(self.cfg, REPO)
         if not bot or bot.get("alerts", "off") != "on":
             return None
@@ -4788,8 +4980,13 @@ class Tick:
                 self.say("Dependabot alerts: GitHub refused the read (403 or 404); give the "
                          "token Dependabot alerts read access or turn alerts on for the repo")
             return None
+        return bot, alerts
+
+    def _alert_groups(self, bot: dict, alerts: list[dict], prs: list[dict]) -> list[dict]:
+        """The alerts past the severity floor and grace time that no open Dependabot PR
+        covers, grouped."""
         alerts = alerts_at_least(alerts, bot["alerts_min_severity"])
-        alerts = alerts_past_grace(alerts, int(bot["alerts_grace_hours"]), now)
+        alerts = alerts_past_grace(alerts, int(bot["alerts_grace_hours"]), _now())
         authors = list(bot.get("authors") or [])
         covered: set[str] = set()
         for pr in list(self.pulls.values()) or prs:

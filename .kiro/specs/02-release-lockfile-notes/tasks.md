@@ -120,7 +120,7 @@
     - New tests: `fenced` case in `ReleaseNotes`, `test_manual_mode_posts_notes_and_tag_a_command`.
   - _Requirements: R6.1, R6.2, R6.3, R6.4, R6.5_
 
-- [ ] 8. Document the new release keys and show them in the example
+- [x] 8. Document the new release keys and show them in the example
   - Agent: `dev` · Depends on: 1
   - Scope: `README.md`, `routing.example.json`
   - Design: "R7 Documentation and the example"

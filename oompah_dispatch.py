@@ -4943,7 +4943,8 @@ class Tick:
         except RuntimeError as exc:
             if "-> 404" not in str(exc):
                 raise
-            return f"The lock file {lock} could not be read at {ref[:7]}."
+            return (f"The lock file {lock} could not be read at {ref[:7]}, so it has 0 "
+                    f"[[package]] blocks for {package} {version}; it must have exactly one.")
         k = len(lock_version_spans(text, package, version))
         if k != 1:
             return (f"The lock file {lock} has {k} [[package]] blocks for {package} {version}; "

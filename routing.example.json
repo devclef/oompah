@@ -73,12 +73,8 @@
       "targeted_checks": "`cargo test <filter>`, `npx vitest run <file>`",
       "release": {
         "allowed": false,
-        "version_file": "Cargo.toml",
-        "version_pattern": "^version = \"(\\d+\\.\\d+\\.\\d+)\"$",
-        "tag_format": "v{version}",
-        "lock_file": "Cargo.lock",
-        "lock_package": "your-repo",
-        "release_notes": true
+        "version_file": "oompah_dispatch.py",
+        "tag_format": "v{version}"
       },
       "dependabot": {
         "merge": "opt-in",

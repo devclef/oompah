@@ -132,6 +132,82 @@ class ReplaceVersion(unittest.TestCase):
             d.replace_version(text, PATTERN, "1.3.0")
 
 
+LOCK_HEAD = "# fake lock\nversion = 3\n\n"
+LOCK_OXIDIZE = ('[[package]]\nname = "oxidize"\nversion = "1.4.2"\n'
+                'source = "fake"\n\n')
+LOCK_OTHER = ('[[package]]\nname = "other"\nversion = "1.4.2"\n'
+              'dependencies = [\n "oxidize 1.4.2",\n]\n\n')
+LOCK_META = '[metadata]\n"fake" = "x"\n'
+LOCK = LOCK_HEAD + LOCK_OXIDIZE + LOCK_OTHER + LOCK_META
+
+
+class LockFile(unittest.TestCase):
+    def test_blocks_offsets_stop_before_metadata(self):
+        a = len(LOCK_HEAD)
+        b = a + len(LOCK_OXIDIZE)
+        c = b + len(LOCK_OTHER)
+        self.assertEqual(d.lock_blocks(LOCK), [(a, b), (b, c)])
+        self.assertTrue(LOCK[c:].startswith("[metadata]"))
+
+    def test_block_runs_to_end_of_text(self):
+        text = LOCK_HEAD + LOCK_OXIDIZE
+        self.assertEqual(d.lock_blocks(text), [(len(LOCK_HEAD), len(text))])
+
+    def test_spans_zero_one_two(self):
+        self.assertEqual(d.lock_version_spans(LOCK, "oxidize", "9.9.9"), [])
+        self.assertEqual(d.lock_version_spans(LOCK, "missing", "1.4.2"), [])
+        [(s, e)] = d.lock_version_spans(LOCK, "oxidize", "1.4.2")
+        self.assertEqual(LOCK[s:e], "1.4.2")
+        self.assertEqual(s, len(LOCK_HEAD) + LOCK_OXIDIZE.index("1.4.2"))
+        dup = LOCK_HEAD + LOCK_OXIDIZE + LOCK_OXIDIZE + LOCK_META
+        spans = d.lock_version_spans(dup, "oxidize", "1.4.2")
+        self.assertEqual(len(spans), 2)
+        self.assertTrue(all(dup[s:e] == "1.4.2" for s, e in spans))
+
+    def test_replace_changes_only_one_value(self):
+        [(s, e)] = d.lock_version_spans(LOCK, "oxidize", "1.4.2")
+        out, why = d.replace_lock_version(LOCK, "oxidize", "1.4.2", "1.5.0")
+        self.assertIsNone(why)
+        self.assertEqual(out, LOCK[:s] + "1.5.0" + LOCK[e:])
+        self.assertIn('name = "other"\nversion = "1.4.2"\n', out)
+        self.assertIn(' "oxidize 1.4.2",\n', out)
+        self.assertEqual(len(out) - len(LOCK), len("1.5.0") - len("1.4.2"))
+        self.assertEqual(d.lock_versions(out, "other"), ["1.4.2"])
+
+    def test_replace_keeps_crlf(self):
+        text = LOCK.replace("\n", "\r\n")
+        out, why = d.replace_lock_version(text, "oxidize", "1.4.2", "1.10.0")
+        self.assertIsNone(why)
+        self.assertEqual(out.count("\r\n"), text.count("\r\n"))
+        self.assertNotIn("\n", out.replace("\r\n", ""))
+        [(s, e)] = d.lock_version_spans(text, "oxidize", "1.4.2")
+        self.assertEqual(out, text[:s] + "1.10.0" + text[e:])
+        self.assertEqual(len(out) - len(text), 1)
+
+    def test_replace_zero_matches(self):
+        out, why = d.replace_lock_version(LOCK, "oxidize", "9.9.9", "1.5.0")
+        self.assertIsNone(out)
+        self.assertTrue(why.startswith("0 [[package]]"))
+        self.assertIn("oxidize", why)
+        self.assertIn("9.9.9", why)
+
+    def test_replace_two_matches(self):
+        dup = LOCK_HEAD + LOCK_OXIDIZE + LOCK_OXIDIZE + LOCK_META
+        out, why = d.replace_lock_version(dup, "oxidize", "1.4.2", "1.5.0")
+        self.assertIsNone(out)
+        self.assertTrue(why.startswith("2 [[package]]"))
+        self.assertIn("oxidize", why)
+        self.assertIn("1.4.2", why)
+
+    def test_versions_in_order_skip_missing(self):
+        no_version = '[[package]]\nname = "oxidize"\nsource = "fake"\n\n'
+        newer = LOCK_OXIDIZE.replace("1.4.2", "2.0.0")
+        text = LOCK_HEAD + newer + no_version + LOCK_OXIDIZE + LOCK_OTHER
+        self.assertEqual(d.lock_versions(text, "oxidize"), ["2.0.0", "1.4.2"])
+        self.assertEqual(d.lock_versions(text, "other"), ["1.4.2"])
+        self.assertEqual(d.lock_versions(text, "missing"), [])
+
+
 class ReleaseTag(unittest.TestCase):
     def test_placeholder_replaced(self):
         self.assertEqual(d.release_tag("v{version}", "1.2.3"), "v1.2.3")

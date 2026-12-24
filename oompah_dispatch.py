@@ -4817,7 +4817,15 @@ class Tick:
             # New commits after QA: review again.
             self.gh.set_status(pr["number"], L_NEEDS_QA, L_QA_PASSED)
             return
-        if self.gh.ci_state(full["head"]["sha"]) != "success":
+        ci = self.gh.ci_state(full["head"]["sha"])
+        if ci == "pending":
+            # A PR that conflicts with main gets no CI run, so its checks never finish.
+            fresh = self._conflicts_now(pr)
+            if fresh is not None:
+                self._flag_conflict(pr, (fresh.get("head") or {}).get("sha") or full["head"]["sha"],
+                                    L_QA_PASSED)
+            return
+        if ci != "success":
             return
         if not self.auto_merge(policy or self.pr_policy(pr)):
             self._announce_ready(pr, full["head"]["sha"])
@@ -4831,7 +4839,7 @@ class Tick:
                 if again.get("merged") or again.get("state") == "closed":
                     return  # merged or closed in the meantime; nothing is wrong
                 if again.get("state") == "open" and again.get("mergeable") is False:
-                    self._flag_conflict(pr, again["head"]["sha"], L_QA_PASSED)
+                    self._flag_conflict(pr, again["head"]["sha"], L_QA_PASSED, refused=True)
                     return
                 self.block_pr(pr, f"Can't merge: {http_reason(exc)}. Needs a rebase or a human.")
                 return
@@ -4847,16 +4855,16 @@ class Tick:
             self.notify(f"{NAME} PR #{pr['number']} merged, but its issue was not closed: "
                         f"{http_reason(exc)}. Close it as completed by hand.")
 
-    def _flag_conflict(self, pr: dict, sha: str, from_label: str) -> None:
+    def _flag_conflict(self, pr: dict, sha: str, from_label: str, refused: bool = False) -> None:
         """Send a PR that conflicts with main to its fix run: changes-requested in place of
-        `from_label`, and one conflict feedback comment per head commit."""
+        `from_label`, and one conflict feedback comment per head commit. `refused` says
+        GitHub refused a merge; otherwise the checks are waiting on a run that never starts."""
         n = pr["number"]
         self.gh.set_status(n, L_CHANGES, from_label)
         conflict = any(m.get("source") == "conflict" and m.get("sha") == sha
                        for m in all_markers(self.gh.comments(n), "feedback"))
         if not conflict:
-            why = ("GitHub refused the merge" if from_label == L_QA_PASSED
-                   else "its required checks cannot run")
+            why = "GitHub refused the merge" if refused else "its required checks cannot run"
             self.gh.comment(n, f"This PR conflicts with main, so {why}. "
                                "The branch needs to merge main and resolve the conflicts "
                                "before it can merge.\n\n"

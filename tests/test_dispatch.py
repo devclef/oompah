@@ -1543,6 +1543,54 @@ class MergeReady(unittest.TestCase):
         self.assertEqual(gh.has("comment"), [])
         self.assertIn(("status", 1, "status:changes-requested", ("status:qa-passed",)), gh.events)
 
+    def pending_gh(self, mergeable):
+        """A qa-passed PR whose checks are pending and whose mergeable is `mergeable`."""
+        gh = RecGH()
+        gh.ci_state = lambda sha: "pending"
+        real = gh.call
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                gh.events.append((method, path))
+                return {**fake_pr(1), "state": "open", "mergeable": mergeable}
+            return real(method, path, body)
+
+        gh.call = call
+        return gh
+
+    def test_pending_checks_on_a_conflicting_pr_request_changes_without_merging(self):
+        gh = self.pending_gh(False)
+        tick, notes = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(gh.has("status", 1),
+                         [("status", 1, "status:changes-requested", ("status:qa-passed",))])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("conflicts with main", comments[0][2])
+        self.assertIn("required checks cannot run", comments[0][2])
+        feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+        self.assertEqual(feedback, {"kind": "feedback", "source": "conflict", "sha": "sha1"})
+        self.assertEqual(gh.has("PUT"), [])
+        self.assertEqual(notes, [])
+
+    def test_pending_checks_with_unknown_mergeable_keep_waiting(self):
+        gh = self.pending_gh(None)
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(gh.has("status"), [])
+        self.assertEqual(gh.has("comment"), [])
+        self.assertEqual(gh.has("PUT"), [])
+
+    def test_pending_conflict_posts_no_second_comment_on_the_same_head(self):
+        gh = self.pending_gh(False)
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        gh.comments_by[1] = [{"body": c[2], "_trusted": True} for c in gh.has("comment", 1)]
+        tick, _ = make_tick(gh)
+        tick.merge_ready([pr_item(1, "status:qa-passed")])
+        self.assertEqual(len(gh.has("comment", 1)), 1)
+        self.assertEqual(gh.has("PUT"), [])
+
     def test_other_feedback_for_the_same_head_does_not_hide_a_conflict(self):
         marker = {"body": d.make_marker({"kind": "feedback", "source": "qa", "sha": "sha1"}),
                   "_trusted": True}

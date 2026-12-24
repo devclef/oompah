@@ -1406,6 +1406,63 @@ class Claim(unittest.TestCase):
             tick.crew.start.assert_called_once()
 
 
+class PendingConflict(unittest.TestCase):
+    """A needs-qa PR whose checks wait because it conflicts with main goes to its fix run."""
+
+    def gh_with(self, mergeable):
+        gh = RecGH()
+        gh.ci_state = lambda sha: "pending"
+        real = gh.call
+
+        def call(method, path, body=None):
+            if method == "GET" and path == "/pulls/1":
+                gh.events.append((method, path))
+                return {**fake_pr(1), "state": "open", "mergeable": mergeable}
+            return real(method, path, body)
+
+        gh.call = call
+        return gh
+
+    def run_tick(self, gh):
+        tick, notes = make_tick(gh)
+        self.assertFalse(tick.start_qa([pr_item(1, "needs-qa")], []))
+        tick.crew.start.assert_not_called()
+        return notes
+
+    def test_conflict_requests_changes_with_one_feedback_comment(self):
+        gh = self.gh_with(False)
+        self.run_tick(gh)
+        self.assertEqual(gh.has("status", 1),
+                         [("status", 1, "status:changes-requested", ("needs-qa",))])
+        comments = gh.has("comment", 1)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("conflicts with main", comments[0][2])
+        feedback = d.latest_marker([{"body": comments[0][2], "_trusted": True}], "feedback")
+        self.assertEqual(feedback, {"kind": "feedback", "source": "conflict", "sha": "sha1"})
+
+    def test_unknown_or_clean_mergeable_keeps_waiting(self):
+        for mergeable in (None, True):
+            with self.subTest(mergeable=mergeable):
+                gh = self.gh_with(mergeable)
+                self.run_tick(gh)
+                self.assertEqual(gh.has("status"), [])
+                self.assertEqual(gh.has("comment"), [])
+
+    def test_second_tick_on_the_same_head_posts_no_second_comment(self):
+        gh = self.gh_with(False)
+        self.run_tick(gh)
+        gh.comments_by[1] = [{"body": c[2], "_trusted": True} for c in gh.has("comment", 1)]
+        self.run_tick(gh)
+        self.assertEqual(len(gh.has("comment", 1)), 1)
+
+    def test_a_pr_the_dispatcher_did_not_open_is_left_alone(self):
+        gh = self.gh_with(False)
+        tick, _ = make_tick(gh)
+        tick.start_qa([{**pr_item(1, "needs-qa"), "body": "no ticket"}], [])
+        self.assertEqual(gh.has("status"), [])
+        self.assertEqual(gh.has("comment"), [])
+
+
 class MergeReady(unittest.TestCase):
     """Auto-merge mode (OXIDIZE_AUTO_MERGE=1)."""
 

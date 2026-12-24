@@ -4831,17 +4831,7 @@ class Tick:
                 if again.get("merged") or again.get("state") == "closed":
                     return  # merged or closed in the meantime; nothing is wrong
                 if again.get("state") == "open" and again.get("mergeable") is False:
-                    n = pr["number"]
-                    sha = again["head"]["sha"]
-                    self.gh.set_status(n, L_CHANGES, L_QA_PASSED)
-                    conflict = any(m.get("source") == "conflict" and m.get("sha") == sha
-                                   for m in all_markers(self.gh.comments(n), "feedback"))
-                    if not conflict:
-                        self.gh.comment(n, "This PR conflicts with main, so GitHub refused the merge. "
-                                           "The branch needs to merge main and resolve the conflicts "
-                                           "before it can merge.\n\n"
-                                        + make_marker({"kind": "feedback", "source": "conflict", "sha": sha}))
-                    self.say(f"PR #{n}: conflicts with main; fix run requested")
+                    self._flag_conflict(pr, again["head"]["sha"], L_QA_PASSED)
                     return
                 self.block_pr(pr, f"Can't merge: {http_reason(exc)}. Needs a rebase or a human.")
                 return
@@ -4856,6 +4846,31 @@ class Tick:
             self.say(f"PR #{pr['number']}: could not close its issue: {http_reason(exc)}")
             self.notify(f"{NAME} PR #{pr['number']} merged, but its issue was not closed: "
                         f"{http_reason(exc)}. Close it as completed by hand.")
+
+    def _flag_conflict(self, pr: dict, sha: str, from_label: str) -> None:
+        """Send a PR that conflicts with main to its fix run: changes-requested in place of
+        `from_label`, and one conflict feedback comment per head commit."""
+        n = pr["number"]
+        self.gh.set_status(n, L_CHANGES, from_label)
+        conflict = any(m.get("source") == "conflict" and m.get("sha") == sha
+                       for m in all_markers(self.gh.comments(n), "feedback"))
+        if not conflict:
+            why = ("GitHub refused the merge" if from_label == L_QA_PASSED
+                   else "its required checks cannot run")
+            self.gh.comment(n, f"This PR conflicts with main, so {why}. "
+                               "The branch needs to merge main and resolve the conflicts "
+                               "before it can merge.\n\n"
+                            + make_marker({"kind": "feedback", "source": "conflict", "sha": sha}))
+        self.say(f"PR #{n}: conflicts with main; fix run requested")
+
+    def _conflicts_now(self, pr: dict) -> dict | None:
+        """The fresh PR when GitHub says it is open and conflicts with main, else None.
+        One GET of the PR itself: the open-list entry has no `mergeable` field, and
+        GitHub reports None while it is still working that out."""
+        fresh = self.gh.call("GET", self.gh.r(f"/pulls/{pr['number']}")) or {}
+        if fresh.get("state") == "open" and fresh.get("mergeable") is False:
+            return fresh
+        return None
 
     def _announce_ready(self, pr: dict, sha: str) -> None:
         """Human-merge mode: say once per commit that the PR is ready, and notify."""
@@ -5949,6 +5964,10 @@ class Tick:
         sha = full["head"]["sha"]
         ci = self.gh.ci_state(sha)
         if ci == "pending":
+            # A PR that conflicts with main gets no CI run, so its checks never finish.
+            fresh = self._conflicts_now(pr)
+            if fresh is not None:
+                self._flag_conflict(pr, (fresh.get("head") or {}).get("sha") or sha, L_NEEDS_QA)
             return False
         if ci == "failure":
             if self._ci_failure_already_sent(pr["number"], sha):

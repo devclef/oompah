@@ -65,6 +65,13 @@ Labels that override the policy for one ticket (put them on the issue):
 
 A label that names an unknown harness or mode is ignored.
 
+`harnesses.<name>.label` gives a harness another name in the `harness:`,
+`reviewer:`, `escalate:` and `fallback:` labels. Use it when another GitHub app
+reacts to the harness's own name in a label: with `"kiro": {"label": "k"}` the
+label is `harness:k`, and `tools/sync_labels.py` creates that one. Labels with
+the harness's own name keep working, and everything else (policies, the Crew
+file) still uses that name. Labels made before are not renamed or removed.
+
 **A red main holds new tickets.** Before claiming a ticket, the dispatcher reads
 the CI gate check (`ci_check`) on main's head commit. When it failed, no new dev
 run starts, because the Task Runner runs the check command after every step and

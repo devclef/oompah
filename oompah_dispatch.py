@@ -2764,20 +2764,32 @@ def _label_models(cfg: dict) -> set[str] | None:
     return out
 
 
+def harness_aliases(cfg: dict | None) -> dict[str, str]:
+    """Label name to harness name, from each harness's optional `label`. Only
+    labels use it: everything else in routing.json, the Crew file and the
+    markers name the harness itself."""
+    return {h["label"]: name for name, h in ((cfg or {}).get("harnesses") or {}).items()
+            if isinstance(h, dict) and isinstance(h.get("label"), str)}
+
+
 def label_overrides(labels: set[str], harnesses: set[str], fix_runs: int = MAX_FIX_ATTEMPTS,
-                    models: set[str] | None = None) -> dict:
+                    models: set[str] | None = None, aliases: dict[str, str] | None = None) -> dict:
     """What the labels on a ticket change in its policy. A label that names an
     unknown harness or mode is ignored, so a typo never strands a ticket.
 
       harness:<name>    reviewer:<name>    approval:auto|review|human
       escalate:<name>|none                 fallback:<name>|none
       model:<name>      a model some harness lists in `models` (`models` None: any)
+
+    Where a label names a harness, `aliases` (see harness_aliases) works too.
     """
     out: dict[str, Any] = {}
     for label in sorted(labels):
         key, _, value = label.partition(":")
         if not value:
             continue
+        if key in ("harness", "reviewer", "escalate", "fallback") and value not in harnesses:
+            value = (aliases or {}).get(value, value)
         if key in ("harness", "reviewer") and value in harnesses:
             out[key] = value
         elif key == "approval" and value in APPROVALS:
@@ -2806,7 +2818,8 @@ def resolve_policy(cfg: dict | None, repo: str, role: str | None, labels: set[st
                   project, (project.get("roles") or {}).get(role)):
         policy.update(_policy_layer(layer))
     harnesses = set(cfg.get("harnesses") or {}) | {LEGACY_CREW}
-    over = label_overrides(labels, harnesses, int(policy["fix_runs"]), _label_models(cfg))
+    over = label_overrides(labels, harnesses, int(policy["fix_runs"]), _label_models(cfg),
+                           harness_aliases(cfg))
     to = over.pop("fallback_to", None)
     # model layers, highest first; a harness that rejects one uses the next (model_for)
     def layer_model(layer: Any) -> Any:
@@ -6376,6 +6389,16 @@ def check_routing(cfg: Any) -> dict:
         if isinstance(budget, bool) or not isinstance(budget, int) or budget < TICK_BUDGET_MIN_SECS:
             raise ValueError(f"harnesses.{name}.tick_budget_secs must be a whole number of at least "
                              f"{TICK_BUDGET_MIN_SECS} seconds")
+    # GitHub label names ignore case, so clashes are compared that way
+    taken = {n.lower(): n for n in known | {LEGACY_CREW}}
+    for name, harness in cfg["harnesses"].items():
+        if "label" not in harness:
+            continue
+        label = harness["label"]
+        if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", label) or label.lower() == "none":
+            raise ValueError(f"harnesses.{name}.label must be letters, digits, '.', '_' or '-', and not none")
+        if taken.setdefault(label.lower(), name) != name:
+            raise ValueError(f"harnesses.{name}.label {label!r} is already used by harness {taken[label.lower()]}")
     if not isinstance(defaults, dict):
         raise ValueError("defaults must be an object")
     for repo, project in cfg["projects"].items():

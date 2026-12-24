@@ -6,7 +6,8 @@
 
 The loop's own labels (status:*, needs-qa, owner), one agent:<role> label per
 role in the project's .github/agents.json on its default branch, one label per
-harness for each of harness:, reviewer:, escalate: and fallback:, one
+harness for each of harness:, reviewer:, escalate: and fallback: (named after
+the harness's `label` in routing.json, or the harness itself), one
 model:<name> label per model a harness lists in `models`, plus the
 three approval modes, the two `none` labels and the two dependabot labels
 (dependabot:auto, dependabot:skip). The four release labels
@@ -57,12 +58,13 @@ def labels(routing: dict, roles: list[str] | tuple[str, ...] = (),
            repo: str | None = None) -> list[tuple[str, str, str]]:
     out = list(LOOP) if roles else []
     out += [(f"agent:{r}", "5319e7", f"Worked by the {r} agent") for r in roles]
-    for name in routing["harnesses"]:
+    for name, harness in routing["harnesses"].items():
+        label = (harness.get("label") if isinstance(harness, dict) else None) or name
         out += [
-            (f"harness:{name}", "1d76db", f"Route this ticket's work to the {name} harness"),
-            (f"reviewer:{name}", "5319e7", f"Have the {name} harness review this ticket's PR"),
-            (f"escalate:{name}", "d93f0b", f"After the fix runs fail, escalate to the {name} harness"),
-            (f"fallback:{name}", "fbca04", f"If the routed harness is down, let {name} take it"),
+            (f"harness:{label}", "1d76db", f"Route this ticket's work to the {name} harness"),
+            (f"reviewer:{label}", "5319e7", f"Have the {name} harness review this ticket's PR"),
+            (f"escalate:{label}", "d93f0b", f"After the fix runs fail, escalate to the {name} harness"),
+            (f"fallback:{label}", "fbca04", f"If the routed harness is down, let {name} take it"),
         ]
     models = sorted({m for h in routing["harnesses"].values() if isinstance(h, dict)
                      for m in h.get("models") or [] if isinstance(m, str)})

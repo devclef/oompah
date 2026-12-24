@@ -89,6 +89,31 @@ class ResolvePolicy(unittest.TestCase):
         policy = d.resolve_policy(cfg(), REPO, "backend-dev", {"harness:gpt", "approval:maybe", "escalate:x"})
         self.assertEqual(policy, d.resolve_policy(cfg(), REPO, "backend-dev", set()))
 
+    def test_a_harness_label_alias_routes_like_the_harness_name(self):
+        routing = cfg(fix_runs=2)
+        routing["harnesses"]["kiro"]["label"] = "k"
+        d.check_routing(routing)
+        for key in ("harness", "reviewer", "escalate", "fallback"):
+            alias = d.resolve_policy(routing, REPO, "backend-dev", {f"{key}:k"})
+            self.assertEqual(alias, d.resolve_policy(routing, REPO, "backend-dev", {f"{key}:kiro"}), key)
+            self.assertNotEqual(alias, d.resolve_policy(routing, REPO, "backend-dev", set()), key)
+            self.assertEqual(d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {f"{key}:k"}),
+                             d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", set()), key)
+        self.assertEqual(d.resolve_policy(routing, REPO, "backend-dev", {"harness:k"})["harness"], "kiro")
+
+    def test_check_refuses_a_bad_harness_label(self):
+        for label in ("claude", "Claude", "local", "none", "", "a b", "a:b", 1, None):
+            routing = cfg()
+            routing["harnesses"]["kiro"]["label"] = label
+            with self.assertRaises(ValueError, msg=repr(label)):
+                d.check_routing(routing)
+        routing = cfg()
+        routing["harnesses"]["kiro"]["label"] = routing["harnesses"]["claude"]["label"] = "k"
+        with self.assertRaises(ValueError):
+            d.check_routing(routing)
+        routing["harnesses"]["claude"]["label"] = "claude"
+        d.check_routing(routing)
+
     def test_escalate_label_names_one_harness_with_the_policy_fix_runs(self):
         policy = d.resolve_policy(cfg(fix_runs=2), REPO, "backend-dev", {"escalate:claude"})
         self.assertEqual(d.tiers(policy), [("local", 2), ("claude", 2)])
@@ -1086,6 +1111,11 @@ class SyncLabels(unittest.TestCase):
         names = [n for n, _c, _d in sync_labels.labels(routing)]
         self.assertEqual(sorted(n for n in names if n.startswith("model:")), ["model:opus", "model:sonnet"])
         self.assertIn("harness:c", names)
+        routing["harnesses"]["c"]["label"] = "x"
+        names = [n for n, _c, _d in sync_labels.labels(routing)]
+        for key in ("harness", "reviewer", "escalate", "fallback"):
+            self.assertIn(f"{key}:x", names)
+            self.assertNotIn(f"{key}:c", names)
         self.assertEqual(len(names), len(set(names)))
 
 

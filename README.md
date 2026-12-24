@@ -108,6 +108,12 @@ To see what a ticket would do without creating it:
   an automatic fix run that merges `main` and resolves the conflicts; a
   successful fix goes back through QA, while an empty or unfinished conflict
   fix is blocked for a human.
+  The dispatcher also does this before review. A `needs-qa` PR whose
+  required checks never start because GitHub reports it can't merge
+  (`mergeable: false`) gets `status:changes-requested`, one conflict
+  feedback comment per head commit, and the conflict fix run. The same
+  applies to a `qa-passed` PR waiting on checks. A PR GitHub has not
+  checked yet (`mergeable: null`) keeps waiting.
 - **Different harnesses for different roles.** Set `harness` under
   `defaults.roles.<role>` or `projects.<repo>.roles.<role>`.
 
